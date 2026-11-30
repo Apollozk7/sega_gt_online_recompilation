@@ -135,19 +135,19 @@ jobs:
           Expand-Archive -LiteralPath $dxcZip -DestinationPath .local\ci-tools\dxc -Force
           Remove-Item $dxcZip -Force
 
-      - name: Add shader compilers (dxc + glslangValidator) to PATH
+      - name: Add shader compilers (dxc + glslang) to PATH
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $glslang = Get-ChildItem '.local\ci-tools\glslang' -Recurse -Filter 'glslangValidator.exe' | Select-Object -First 1
-          if (-not $glslang) { throw 'glslangValidator.exe not found in cached archive' }
+          $glslang = Get-ChildItem '.local\ci-tools\glslang' -Recurse -Include 'glslangValidator.exe', 'glslang.exe' | Select-Object -First 1
+          if (-not $glslang) { throw 'glslang / glslangValidator not found in cached archive' }
           $glslang.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
           $dxc = Get-ChildItem '.local\ci-tools\dxc' -Recurse -Filter 'dxc.exe' |
             Where-Object { $_.FullName -like '*\x64\dxc.exe' } | Select-Object -First 1
           if (-not $dxc) { throw 'x64 dxc.exe not found in cached archive' }
           $dxc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          Write-Output "Using glslangValidator: $($glslang.FullName)"
+          Write-Output "Using glslang: $($glslang.FullName)"
           Write-Output "Using DXC: $($dxc.FullName)"
 
       - name: Fetch private build inputs from Dropbox secret (BUILD_INPUTS_URL)
@@ -207,8 +207,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $launcherDir = (Resolve-Path '.local\ci-inputs\unpacked\launcher').Path
           $x86Dir = (Resolve-Path '.local\ci-inputs\unpacked\tools\x86').Path
+          $pythonExe = (Get-Command python).Source
           cmake -S . -B .local\build-ci -G "${{ steps.vs.outputs.generator }}" -A x64 `
             -DSGT_PUBLISH=OFF `
+            "-DPython3_EXECUTABLE=$pythonExe" `
             "-DSGT_VERSION=${{ steps.version.outputs.version }}" `
             "-DRECOMPILATIONS_LAUNCHER_DIR=$launcherDir" `
             "-DRECOMPILATIONS_X86_DIR=$x86Dir"

@@ -144,7 +144,7 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT sega_gt_online)
 # --- Shader compilation (DXIL for Direct3D 12 + SPIR-V for Vulkan) ---
 
 find_program(DXC_EXECUTABLE dxc REQUIRED)
-find_program(GLSLANG_EXECUTABLE glslangValidator REQUIRED)
+find_program(GLSLANG_EXECUTABLE NAMES glslangValidator glslang REQUIRED)
 
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders")
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
