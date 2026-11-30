@@ -61,6 +61,8 @@ public:
     // showroom turntable assembly (car, platform, railing/fence, signs, reflection, shadow)
     // in lockstep while keeping the surrounding room walls and ceiling stationary.
     void apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr, uint32_t caller_16f8a0);
+    float active_turntable_yaw();
+    static void rotate_world_matrix_y(Cpu& c, uint32_t world_matrix_addr, float yaw);
 
     // Publish transient prompt from XboxInput (e.g. Unused Cars on maker grid, Quick Retry on results).
     void set_action_prompt(const char* action_tag, bool active, uint64_t now_ms);

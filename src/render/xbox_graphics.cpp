@@ -1203,6 +1203,18 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     scene_depths.clear();
     shadow_casters.clear();
     shadow_casters_target = nullptr;
+    // Wrap dynamic vertex/index ring buffers cleanly between frames before they cross
+    // half capacity so shadow casters recorded early in a frame are never invalidated mid-frame.
+    if (!mesh_mapped && mesh_capacity && mesh_cursor > mesh_capacity / 2u)
+    {
+        mesh_cursor = 0;
+        ++mesh_generation;
+    }
+    if (!strip_index_mapped && strip_index_cursor > 256u * 1024u)
+    {
+        strip_index_cursor = 0;
+        ++strip_index_generation;
+    }
     frame_mirror_view = {};
     cached_color_target = nullptr;
     cached_color_target_depth_ready = false;
@@ -1459,6 +1471,7 @@ XboxGraphics::~XboxGraphics()
     if (point_shadow_atlas) SDL_ReleaseGPUTexture(device, point_shadow_atlas);
     if (headlight_shadow_atlas) SDL_ReleaseGPUTexture(device, headlight_shadow_atlas);
     if (shadow_compare_sampler) SDL_ReleaseGPUSampler(device, shadow_compare_sampler);
+    release_course_shadow_cache();
     for (const auto& entry : shadow_depth_pipelines) if (entry.second) SDL_ReleaseGPUGraphicsPipeline(device, entry.second);
     if (clear_histogram) SDL_ReleaseGPUComputePipeline(device, clear_histogram);
     if (build_histogram) SDL_ReleaseGPUComputePipeline(device, build_histogram);
@@ -1548,7 +1561,7 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
         surface_pitches[i] = ((extent >> 24) + 1) * 64;
         auto& desc = request.desc[i];
         desc.type = SDL_GPU_TEXTURETYPE_2D;
-        desc.format = depth ? SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT : rgba_target_format;
+        desc.format = depth ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT : rgba_target_format;
         desc.usage = depth ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER :
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
         desc.width = (extent & 0xfff) + 1;
@@ -1567,7 +1580,7 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
             auto desc = r.desc[i];
             if (!desc.width) continue;
             if (i == 3 && !SDL_GPUTextureSupportsFormat(g.device, desc.format, desc.type, desc.usage))
-                desc.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+                desc.format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
             r.desc[i].format = desc.format;
             const auto limit = SDL_GetNumberProperty(SDL_GetRendererProperties(g.renderer),
                                                       SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
@@ -1720,12 +1733,12 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
     cpu.wr32(0x214eec, cpu.rd32(pp + 0x30));
     const auto requested_hz = cpu.rd32(pp + 0x2c);
     display_refresh_hz = requested_hz == 50 ? 50u : 60u;
-    // The last Clear in 0x20ab20 initializes depth to 1 and stencil to 0.
+    // The last Clear in 0x20ab20 initializes depth to 1 (0 in reversed-Z) and stencil to 0.
     if (surfaces[3])
     {
         SDL_GPUDepthStencilTargetInfo target{};
         target.texture = surfaces[3];
-        target.clear_depth = 1.0f;
+        target.clear_depth = display_reversed_depth() ? 0.0f : 1.0f;
         target.load_op = target.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
         target.store_op = target.stencil_store_op = SDL_GPU_STOREOP_STORE;
         auto* commands = acquire_commands();
@@ -2502,8 +2515,9 @@ SDL_FColor XboxGraphics::unpack_clear_color() const
 
 float XboxGraphics::unpack_clear_depth() const
 {
-    return depth_format == SDL_GPU_TEXTUREFORMAT_D16_UNORM ? (clear_zstencil & 65535) / 65535.f :
-                                                           (clear_zstencil >> 8) / 16777215.f;
+    const float z = depth_format == SDL_GPU_TEXTUREFORMAT_D16_UNORM ? (clear_zstencil & 65535) / 65535.f :
+                                                                      (clear_zstencil >> 8) / 16777215.f;
+    return reversed_depth() ? 1.f - z : z;
 }
 
 void XboxGraphics::set_scene_viewport(Cpu& cpu, std::ostream& log)

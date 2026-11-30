@@ -130,7 +130,7 @@ void main(uint2 pixel : SV_DispatchThreadID)
     if (!gotMaterial && hasBaseline)
     {
         float4 car = baseline.Load(int3(fullPx, 0));
-        if (car.a >= 0.0 && abs(car.a - rawDepth) <= 1e-4)
+        if (car.a >= 0.0 && abs(car.a - rawDepth) <= max(1e-6, rawDepth * 1e-3))
         {
             float strength = saturate(max(car.r, max(car.g, car.b)));
             if (strength >= 0.01)

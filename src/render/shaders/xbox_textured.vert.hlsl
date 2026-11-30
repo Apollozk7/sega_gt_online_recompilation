@@ -128,7 +128,8 @@ Output main(DrawVertex v
 #ifdef XBOX_TEXTURE_TABLE
     o.drawIndex = drawIndex;
 #endif
-    o.position = float4(xy * float2(2, -2) + float2(-1, 1), p.z, 1) / p.w;
+    float z0 = fixedTransform.y < 0 ? (1.0 - p.z) : p.z;
+    o.position = float4(xy * float2(2, -2) + float2(-1, 1), z0, 1) / p.w;
     o.eyePos = 0;
     o.eyeNormal = 0;
     o.currUVClip = 0;
@@ -163,8 +164,10 @@ Output main(DrawVertex v
         float3 projected = float3(dot(p, composite[0]), dot(p, composite[1]), w);
         float3 screen = projected * composite[2].xyz / w + viewportOffset.xyz;
         screen.xy = trunc(screen.xy * 16) / 16;
+        float zNorm = screen.z / abs(fixedTransform.y);
+        float zOut = fixedTransform.y < 0 ? (1.0 - zNorm) : zNorm;
         o.position = float4((screen.xy / sizeScale.xy * float2(2,-2) + float2(-1,1)) * w,
-                            screen.z / fixedTransform.y * w, w);
+                            zOut * w, w);
     }
 #ifndef XBOX_TEXTURE_TABLE
     else if (fixedTransform.x == 3 || fixedTransform.x == 5)
@@ -178,8 +181,10 @@ Output main(DrawVertex v
         float3 screen = clip.xyz * float3(sizeScale.zw, fixedTransform.w) * rw + viewportOffset.xyz;
         float diameter = min(max(bias.x * rw * fixedTransform.z, bias.y), bias.z);
         screen.xy = trunc(screen.xy * 16) / 16 + (v.texcoord.xy - .5) * diameter;
+        float zNorm = screen.z / abs(fixedTransform.y);
+        float zOut = fixedTransform.y < 0 ? (1.0 - zNorm) : zNorm;
         o.position = float4((screen.xy / sizeScale.xy * float2(2,-2) + float2(-1,1)) * clip.w,
-                            screen.z / fixedTransform.y * clip.w, clip.w);
+                            zOut * clip.w, clip.w);
     }
 #endif
     o.color = v.color;
@@ -206,8 +211,10 @@ Output main(DrawVertex v
                              dot(world, composite[2]), dot(world, composite[3]));
         float3 screen = clip.xyz * bias.xyz * clampedReciprocal(clip.w) + viewportOffset.xyz;
         screen.xy = trunc(screen.xy * 16) / 16;
+        float zNorm = screen.z / abs(fixedTransform.y);
+        float zOut = fixedTransform.y < 0 ? (1.0 - zNorm) : zNorm;
         o.position = float4((screen.xy / sizeScale.xy * float2(2,-2) + float2(-1,1)) * clip.w,
-                            screen.z / fixedTransform.y * clip.w, clip.w);
+                            zOut * clip.w, clip.w);
         o.color = v.color * projectedInputs[1].wzyx;
         o.uvq = float3((clip.xy * projectedUV[0].xy / clip.w + projectedUV[1].xy) * fixedTransform.zw, 1);
         o.secondaryColor = 0;
@@ -222,8 +229,10 @@ Output main(DrawVertex v
                              dot(world, composite[2]), dot(world, composite[3]));
         float3 screen = clip.xyz * inverseModel[3].xyz * clampedReciprocal(clip.w) + viewportOffset.xyz;
         screen.xy = trunc(screen.xy * 16) / 16;
+        float zNorm = screen.z / abs(fixedTransform.y);
+        float zOut = fixedTransform.y < 0 ? (1.0 - zNorm) : zNorm;
         o.position = float4((screen.xy / sizeScale.xy * float2(2,-2) + float2(-1,1)) * clip.w,
-                            screen.z / fixedTransform.y * clip.w, clip.w);
+                            zOut * clip.w, clip.w);
         o.color = v.color * inverseModel[1].wzyx;
         o.uvq = float3((clip.xy * dt.texmat0[0].xy / clip.w + dt.texmat0[1].xy) * fixedTransform.zw, 1);
         o.secondaryColor = 0;

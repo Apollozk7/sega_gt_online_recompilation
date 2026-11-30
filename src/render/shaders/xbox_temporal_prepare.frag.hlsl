@@ -39,6 +39,7 @@ Inputs main(float4 position : SV_Position, float2 uv : TEXCOORD0)
     float4 vel = dimensions.w != 0 ? sceneVelocity.SampleLevel(velocitySampler, uv, 0) : float4(0, 0, 0, 0);
     if (dimensions.z != 0 && dimensions.w != 0)
     {
+        bool revZ = dimensions.z < 0;
         float nearest = result.depth;
         float2 bestUV = uv;
         bool moved = false;
@@ -50,7 +51,7 @@ Inputs main(float4 position : SV_Position, float2 uv : TEXCOORD0)
             float2 tapUV = saturate(uv + float2(x, y) * stepUV);
             if (inMirror(tapUV)) continue;
             float z = sceneDepth.SampleLevel(depthSampler, tapUV, 0);
-            if (z < nearest)
+            if (revZ ? (z > nearest) : (z < nearest))
             {
                 nearest = z;
                 bestUV = tapUV;

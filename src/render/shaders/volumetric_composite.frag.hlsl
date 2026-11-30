@@ -34,7 +34,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (inShaftMirror(uv)) return color;
     float rawDepth = sceneDepth.SampleLevel(depthSampler, uv, 0);
     float z = shaftDepth(rawDepth);
-    bool isSky = rawDepth <= 0.0 || rawDepth >= 0.9995;
+    float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
+    bool isSky = rawDepth <= 0.0 || rawDepth >= 1.0 || z >= maxRange - 0.5;
     uint flags = uint(viewSign.w + 0.5);
     bool hdr = (flags & 4u) != 0u;
 

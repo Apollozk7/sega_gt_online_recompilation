@@ -5,14 +5,11 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
 #include <ostream>
 #include <sstream>
-#include <unordered_set>
 #include <windows.h>
 
 namespace host = sgt::host;
@@ -700,110 +697,64 @@ void XboxQol::update_showroom_comparison(Cpu& c, uint32_t shop_obj)
     overlay.comparison = cmp;
 }
 
+float XboxQol::active_turntable_yaw()
+{
+    const uint64_t now = SDL_GetTicks();
+    std::lock_guard guard(lock);
+    const bool in_room = showroom_room_ms && (now - showroom_room_ms <= k_active_window_ms);
+    const bool in_shop = showroom_active_ms && (now - showroom_active_ms <= k_active_window_ms);
+    if (!turntable_world_active || !(in_room || in_shop))
+        return 0.f;
+    return turntable_world_yaw;
+}
+
+void XboxQol::rotate_world_matrix_y(Cpu& c, uint32_t world_matrix_addr, float yaw)
+{
+    if (std::abs(yaw) < 1e-6f) return;
+    // Post-multiply row-vector D3D8 world matrix M by Sega GT's Y-rotation matrix Ry(yaw)
+    // matching 0x13810 so every part (including translated wheels) rotates in lockstep around world Y=0.
+    auto* m = reinterpret_cast<float*>(c.host(world_matrix_addr));
+    const float cy = std::cos(yaw);
+    const float sy = std::sin(yaw);
+    for (int r = 0; r < 4; ++r)
+    {
+        const float x = m[r * 4 + 0];
+        const float z = m[r * 4 + 2];
+        m[r * 4 + 0] = x * cy + z * sy;
+        m[r * 4 + 2] = -x * sy + z * cy;
+    }
+}
+
 void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr, uint32_t caller_16f8a0)
 {
     const uint64_t now = SDL_GetTicks();
-    static const bool trace_tt = std::getenv("SGT_TRACE_TURNTABLE") != nullptr;
     if (caller_16f8a0 == 0x5ddbau)
     {
-        // 0x5dbe0 pass 3 draws the circular display floor (10516) and queues the safety railing/fence (10515).
+        // 0x5dbe0 pass 3 draws the stationary showroom building (0x5721a8: walls, pillars,
+        // ceiling, outer floor) and queues the tiled floor (0x572198 via 0x5d070).
+        // Refresh showroom activity here, but do NOT rotate 0x5ddba itself so the room stays stationary.
         std::lock_guard guard(lock);
         showroom_room_ms = now;
-        if (trace_tt)
-        {
-            static std::unordered_set<uint32_t> dumped_models;
-            auto dump_model = [&](const char* tag, uint32_t slot_addr)
-            {
-                const uint32_t mptr = c.rd32(slot_addr);
-                if (!mptr || !dumped_models.insert(mptr).second) return;
-                const int32_t mcnt = int32_t(c.rd32(mptr + 0x24u));
-                const uint32_t marr = c.rd32(mptr + 0x28u);
-                std::fprintf(stderr, "[TT_MESH] %s (0x%x) ptr=0x%x mats=%d\n", tag, slot_addr, mptr, mcnt);
-                for (int32_t i = 0; i < mcnt && i < 64; ++i)
-                {
-                    const uint32_t mat = marr + uint32_t(i) * 0xe8u;
-                    const uint32_t fl = c.rd32(mat + 4u);
-                    const float sx = c.rdf32(mat + 8u), sy = c.rdf32(mat + 12u), sz = c.rdf32(mat + 16u), sr = c.rdf32(mat + 20u);
-                    const uint32_t tex0 = c.rd32(mat + 0x94u);
-                    const int32_t rcnt = int32_t(c.rd32(mat + 0x78u));
-                    const uint32_t rtab = c.rd32(mat + 0x7cu);
-                    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f, minz = 1e9f, maxz = -1e9f, minr = 1e9f, maxr = 0.f;
-                    int vseen = 0;
-                    for (int32_t k = 0; k < rcnt && k < 32; ++k)
-                    {
-                        const uint32_t rec = rtab + uint32_t(k) * 0x48u;
-                        const bool alt = c.rd32(rec + 0x14u) == 0xffffffffu;
-                        const uint32_t vb_obj = c.rd32(rec + (alt ? 0x38u : 0x20u));
-                        const uint32_t ib_obj = c.rd32(rec + (alt ? 0x3cu : 0x24u));
-                        const uint32_t stride = c.rd32(rec + 0x2cu);
-                        const uint32_t prims = c.rd32(rec + 0x34u);
-                        const uint32_t istart = alt ? 0u : c.rd32(rec + 0x18u);
-                        if (!vb_obj || !ib_obj || stride < 12 || stride > 128) continue;
-                        const uint32_t vdata = c.rd32(vb_obj + 0xcu);
-                        const uint32_t idata = c.rd32(ib_obj + 0xcu);
-                        if (!vdata || !idata) continue;
-                        const uint32_t icnt = prims + 2u;
-                        for (uint32_t j = 0; j < icnt && j < 40000u; ++j)
-                        {
-                            const uint16_t vi = c.rd16(idata + (istart + j) * 2u);
-                            const uint32_t va = vdata + uint32_t(vi) * stride;
-                            const float x = c.rdf32(va) * 0.1f, y = c.rdf32(va + 4u) * 0.1f, z = c.rdf32(va + 8u) * 0.1f;
-                            minx = (std::min)(minx, x); maxx = (std::max)(maxx, x);
-                            miny = (std::min)(miny, y); maxy = (std::max)(maxy, y);
-                            minz = (std::min)(minz, z); maxz = (std::max)(maxz, z);
-                            const float rr = std::sqrt(x * x + z * z);
-                            minr = (std::min)(minr, rr); maxr = (std::max)(maxr, rr);
-                            ++vseen;
-                        }
-                    }
-                    std::fprintf(stderr, "  mat[%02d] fl=0x%08x tex0=0x%x recs=%d v=%d sph=(%.2f,%.2f,%.2f r=%.2f) x=[%.2f..%.2f] y=[%.2f..%.2f] z=[%.2f..%.2f] R=[%.2f..%.2f]\n",
-                                 i, fl, tex0, rcnt, vseen, sx * 0.1f, sy * 0.1f, sz * 0.1f, sr * 0.1f,
-                                 minx, maxx, miny, maxy, minz, maxz, minr, maxr);
-                }
-                std::fflush(stderr);
-            };
-            dump_model("ROOM_A8", 0x5721a8u);
-            dump_model("FLOOR_98", 0x572198u);
-            dump_model("REFL_B0", 0x5721b0u);
-            dump_model("SKY_C8", 0x5721c8u);
-            dump_model("SIGN_90", 0x572190u);
-            dump_model("SHAD_88", 0x572188u);
-        }
+        return;
     }
 
-    bool active = false;
-    float yaw = 0.f;
-    {
-        std::lock_guard guard(lock);
-        const bool in_room = showroom_room_ms && (now - showroom_room_ms <= k_active_window_ms);
-        const bool in_shop = showroom_active_ms && (now - showroom_active_ms <= k_active_window_ms);
-        active = turntable_world_active && (in_room || in_shop);
-        yaw = turntable_world_yaw;
-        if (trace_tt && (in_room || in_shop))
-        {
-            static std::unordered_set<uint32_t> seen_callers;
-            if (seen_callers.insert(caller_16f8a0).second)
-            {
-                std::fprintf(stderr, "[TT_WORLD] caller=0x%x active=%d yaw=%.4f in_room=%d in_shop=%d\n",
-                             caller_16f8a0, int(active), yaw, int(in_room), int(in_shop));
-                std::fflush(stderr);
-            }
-        }
-    }
-    if (!active || std::abs(yaw) < 1e-6f) return;
+    const float yaw = active_turntable_yaw();
+    if (std::abs(yaw) < 1e-6f) return;
 
     // Exact fresh world-matrix submission sites for the showroom turntable assembly.
-    // Surrounding showroom walls (0x5dd24), ceiling/sky (0x5dca1), and deferred replays
-    // (0x3f204 sorted car queue, 0x172690 deferred railing) are intentionally excluded so
-    // the room stays stationary and deferred draws never rotate twice.
+    // Surrounding showroom building (0x5ddba -> 0x5721a8), envmap walls/ceiling (0x5dd24, 0x5dca1),
+    // and deferred replays (0x3f204 sorted car queue, 0x172690) are excluded so the room stays
+    // stationary and deferred draws never rotate twice.
     bool is_turntable_part = false;
     switch (caller_16f8a0)
     {
-    case 0x5ddbau: // 0x5dbe0 pass 3: circular display floor (10516) + deferred railing/fence (10515)
-    case 0x50493u: // 0x50420 pass 0x14: restricted-car signs (0x572190)
+    case 0x50493u: // 0x50420 pass 0x14: circular platform rim, railing/bars & restricted-car signs (0x572190)
     case 0x7a4cau: // 0x7a2c0 pass 0x13: circular floor reflection mask (0x2914)
-    case 0x7a5aau: // 0x7a2c0 pass 3: flat contact shadow (10514)
+    case 0x7a5aau: // 0x7a2c0 pass 3: flat contact shadow (0x572188)
     case 0x7a417u: // 0x7a2c0 pass 0x13: mirrored car root
+    case 0x16262au: // 0x162330 pass 0x13: circular floor reflection mask (0x2914)
+    case 0x162700u: // 0x162330 pass 3: flat contact shadow (0x572188)
+    case 0x16259cu: // 0x162330 pass 0x13: mirrored car root
     case 0x3f8eau: // 0x3f850: mirrored car body
     case 0x3f993u: // 0x3f850: mirrored car wing
     case 0x3fad4u: // 0x3f850: mirrored car caliper
@@ -819,23 +770,11 @@ void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr
     }
     if (!is_turntable_part) return;
 
-    // Post-multiply row-vector D3D8 world matrix M by Sega GT's Y-rotation matrix Ry(yaw)
-    // matching 0x13810 so every part (including translated wheels) rotates in lockstep around world Y=0.
-    auto* m = reinterpret_cast<float*>(c.host(world_matrix_addr));
-    const float cy = std::cos(yaw);
-    const float sy = std::sin(yaw);
-    for (int r = 0; r < 4; ++r)
-    {
-        const float x = m[r * 4 + 0];
-        const float z = m[r * 4 + 2];
-        m[r * 4 + 0] = x * cy + z * sy;
-        m[r * 4 + 2] = -x * sy + z * cy;
-    }
+    rotate_world_matrix_y(c, world_matrix_addr, yaw);
 }
 
 void XboxQol::update_showroom_camera(Cpu& c)
 {
-    static const bool trace_tt = std::getenv("SGT_TRACE_TURNTABLE") != nullptr;
     const uint32_t caller = c.rd32(c.r[4]);
     if (caller < 0x8ed50u || caller > 0x90290u) return;
     const uint32_t cam = c.r[6];
@@ -865,27 +804,13 @@ void XboxQol::update_showroom_camera(Cpu& c)
         }
     }
 
-    if (trace_tt)
-    {
-        static uint64_t last_log_ms = 0;
-        if (now - last_log_ms > 500)
-        {
-            last_log_ms = now;
-            std::fprintf(stderr,
-                         "[TT_CAM] caller=0x%x cam=0x%x mode=0x%x in_tt=%d use_tt=%d inspect=%d phase=%.3f yaw=%.3f r0=0x%x r1=0x%x r3=0x%x r5=0x%x r6=0x%x r7=0x%x\n",
-                         caller, cam, c.rd32(cam + 0x720u), int(in_turntable_scene), int(use_turntable), int(inspect_on),
-                         phase, turntable_world_yaw, c.r[0], c.r[1], c.r[3], c.r[5], c.r[6], c.r[7]);
-            std::fflush(stderr);
-        }
-    }
-
     if (!in_turntable_scene || (!use_turntable && !inspect_on))
         return;
 
     const uint32_t mode = c.rd32(cam + 0x720u);
 
-    // Showroom camera modes: 0x2d/0x2e (New Car Shop), 0x2f/0x30 (car select showroom), 0x27..0x2c (angles).
-    if (mode < 0x27u || mode > 0x30u)
+    // Showroom camera modes: 0x23 (showroom orbit), 0x2d/0x2e (New Car Shop), 0x2f/0x30 (car select showroom), 0x27..0x2c (angles).
+    if (mode != 0x23u && (mode < 0x27u || mode > 0x30u))
     {
         std::lock_guard guard(lock);
         turntable_world_active = false;

@@ -9,7 +9,7 @@ namespace sgt::host
 void render_contact_shadows(SDL_GPUCommandBuffer* command, SDL_GPUComputePipeline* pipeline,
                             SDL_GPUTexture* depth, SDL_GPUSampler* sampler,
                             SDL_GPUTexture* visibility, float light_projection[4],
-                            int width, int height, const OcclusionSettings& occlusion)
+                            int width, int height, const OcclusionSettings& occlusion, bool reversed_depth)
 {
     // Clear uncovered pixels to fully lit, including sky and dispatch-boundary gaps.
     SDL_GPUColorTargetInfo clear{};
@@ -81,7 +81,7 @@ void render_contact_shadows(SDL_GPUCommandBuffer* command, SDL_GPUComputePipelin
             {list.LightCoordinate_Shader[0], list.LightCoordinate_Shader[1],
              list.LightCoordinate_Shader[2], list.LightCoordinate_Shader[3]},
             {d.WaveOffset_Shader[0], d.WaveOffset_Shader[1], 0, 0},
-            {1.f / width, 1.f / height, 0, 1},
+            {1.f / width, 1.f / height, reversed_depth ? 1.f : 0.f, reversed_depth ? 0.f : 1.f},
             {occlusion.screen_space_shadows_surface_thickness,
              occlusion.screen_space_shadows_bilinear_threshold,
              occlusion.screen_space_shadows_contrast, 0},

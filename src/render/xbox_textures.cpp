@@ -274,6 +274,7 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
             factors[i] = {(c & 255) / 255.f, (c >> 24) / 255.f, 0, 0};
         }
         factors[3][2] = float(1u << (combiners[3].rgb_outputs >> 16));
+        factors[4][2] = display_reversed_depth() ? 1.f : 0.f;
         SDL_PushGPUFragmentUniformData(command, 0, factors.data(), sizeof(factors));
     }
     else SDL_PushGPUFragmentUniformData(command, 0, settings, sizeof(settings));

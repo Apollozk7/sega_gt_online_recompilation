@@ -29,7 +29,7 @@ static const float shaftRange = 260.0;
 float shaftDepth(float d)
 {
     float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
-    if (d <= 0.0 || d >= 0.9995) return maxRange;
+    if (d <= 0.0 || d >= 1.0) return maxRange;
     float denom = d * clipZW.y - clipZW.x;
     if (abs(denom) <= 1e-7) return maxRange;
     return min(maxRange, abs((clipZW.z - d * clipZW.w) / denom));

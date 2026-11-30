@@ -366,14 +366,37 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         draw_depth.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
         draw_depth.enable_depth_write = true;
     }
+    const bool rev_z = depth_target && reversed_depth();
+    if (rev_z)
+    {
+        switch (draw_depth.compare_op)
+        {
+        case SDL_GPU_COMPAREOP_LESS:             draw_depth.compare_op = SDL_GPU_COMPAREOP_GREATER; break;
+        case SDL_GPU_COMPAREOP_LESS_OR_EQUAL:    draw_depth.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL; break;
+        case SDL_GPU_COMPAREOP_GREATER:          draw_depth.compare_op = SDL_GPU_COMPAREOP_LESS; break;
+        case SDL_GPU_COMPAREOP_GREATER_OR_EQUAL: draw_depth.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL; break;
+        default: break;
+        }
+    }
     auto draw_raster = rasterizer;
     if (paint)
     {
         const bool reverse = draw_depth.compare_op == SDL_GPU_COMPAREOP_GREATER ||
                              draw_depth.compare_op == SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
         draw_raster.enable_depth_bias = true;
-        draw_raster.depth_bias_constant_factor = reverse ? 4.f : -4.f;
-        draw_raster.depth_bias_slope_factor = reverse ? .5f : -.5f;
+        draw_raster.depth_bias_constant_factor = reverse ? (rev_z ? 2000.f : 4.f) : -4.f;
+        draw_raster.depth_bias_slope_factor = reverse ? (rev_z ? 1.5f : .5f) : -.5f;
+    }
+    else if (rev_z && draw_raster.enable_depth_bias)
+    {
+        // Reversed-Z flips depth bias sign so negative guest polygon offsets push toward
+        // the camera (higher depth). On D32_FLOAT, the constant factor scales by the local
+        // float32 ULP (~1.19e-7 * z), so Xbox W-buffer 100x offsets (e.g. -600) map directly
+        // to ~0.07 mm/m without pulling decals through geometry, while non-W-buffer offsets
+        // (-1..-6) scale up by 100x.
+        if (draw_raster.depth_bias_constant_factor != 0.f)
+            draw_raster.depth_bias_constant_factor *= perspective_depth ? -1.f : -100.f;
+        draw_raster.depth_bias_slope_factor = -draw_raster.depth_bias_slope_factor;
     }
     else if (perspective_depth && draw_raster.enable_depth_bias && draw_raster.depth_bias_constant_factor != 0.f)
     {
@@ -1177,14 +1200,68 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     constants.size_scale = {float(surface_clip.w), float(surface_clip.h)};
     std::memcpy(&constants.size_scale[2], vertex_constants[0].data(), 8);
     std::memcpy(constants.bias.data(), vertex_constants[1].data(), 8);
+    std::array<float, 16> draw_composite = composite_matrix;
     if (fixed)
     {
+        if (rev_z)
+        {
+            const double dscale = double(depth_clip[1]);
+            bool built_from_mv = false;
+            const uint32_t dev = cpu.rd32(0x214f88);
+            if (dev && depth_clip[0] == 0.f)
+            {
+                const uint32_t proj = dev + 0xca0;
+                const float m10 = cpu.rdf32(proj + 40);
+                const float m11 = cpu.rdf32(proj + 44);
+                const float m14 = cpu.rdf32(proj + 56);
+                const float m15 = cpu.rdf32(proj + 60);
+                if (m11 != 0.f && m15 == 0.f && std::isfinite(m10) && std::isfinite(m11) && std::isfinite(m14))
+                {
+                    // Reconstruct reversed-Z row directly from model_view and projection in double
+                    // precision so small near planes (e.g. 0.001 in garage/showroom W-buffer scenes)
+                    // avoid catastrophic float32 cancellation inside composite_matrix.
+                    bool matches = true;
+                    for (unsigned k = 0; k < 4; ++k)
+                    {
+                        const double exp_w = double(m11) * double(model_view[0][8 + k]);
+                        const double exp_z = (double(m10) * double(model_view[0][8 + k]) +
+                                              double(m14) * double(model_view[0][12 + k])) * dscale;
+                        const double tol_w = 1e-3 * (std::max)(1.0, std::abs(exp_w));
+                        const double tol_z = 1e-3 * (std::max)(dscale, std::abs(exp_z));
+                        if (std::abs(double(composite_matrix[12 + k]) - exp_w) > tol_w ||
+                            std::abs(double(composite_matrix[8 + k]) - exp_z) > tol_z)
+                        {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if (matches)
+                    {
+                        const double a_rev = double(m11) - double(m10);
+                        const double b_rev = -double(m14);
+                        for (unsigned k = 0; k < 4; ++k)
+                            draw_composite[8 + k] = float((a_rev * double(model_view[0][8 + k]) +
+                                                           b_rev * double(model_view[0][12 + k])) * dscale);
+                        built_from_mv = true;
+                    }
+                }
+            }
+            if (!built_from_mv)
+            {
+                for (unsigned k = 0; k < 4; ++k)
+                    draw_composite[8 + k] = float(double(composite_matrix[12 + k]) * dscale - double(composite_matrix[8 + k]));
+            }
+        }
         if (!direct_table)
         {
-            constants.composite = composite_matrix;
+            constants.composite = draw_composite;
             constants.offset = viewport_offset;
         }
         constants.fixed_transform = {1, depth_clip[1], points ? point_size : 0.f, 0};
+    }
+    else if (rev_z)
+    {
+        constants.fixed_transform[1] = -1.f;
     }
     // Initialize scene camera and Halton projection jitter before the first 3D
     // draw of the frame so every 3D vertex shares the same subpixel offset and
@@ -1432,7 +1509,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         std::memcpy(constants.projected.uv.data(), vertex_constants[112].data(), 2 * 16);
         std::memcpy(constants.bias.data(), vertex_constants[58].data(), 16);
         std::memcpy(constants.offset.data(), vertex_constants[59].data(), 16);
-        constants.fixed_transform = {4, depth_clip[1], pitched ? 1.f / unit.width : 1.f,
+        constants.fixed_transform = {4, rev_z ? -depth_clip[1] : depth_clip[1], pitched ? 1.f / unit.width : 1.f,
                                     pitched ? 1.f / unit.height : 1.f};
         if (!(depth_clip[1] > 0)) cpu.stop(cpu.eip, "Xbox projected texture depth range");
     }
@@ -1442,7 +1519,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         std::memcpy(constants.offset.data(), vertex_constants[59].data(), 16);
         std::memcpy(constants.size_scale.data() + 2, vertex_constants[58].data(), 8);
         std::memcpy(constants.bias.data(), vertex_constants[104].data(), 16);
-        constants.fixed_transform = {3, depth_clip[1], 0, 0};
+        constants.fixed_transform = {3, rev_z ? -depth_clip[1] : depth_clip[1], 0, 0};
         std::memcpy(&constants.fixed_transform[2], vertex_constants[105].data(), 4);
         std::memcpy(&constants.fixed_transform[3], &vertex_constants[58][2], 4);
         const int lights = point_program_light_count(cpu);
@@ -1464,7 +1541,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         std::memcpy(constants.composite.data() + 4, vertex_constants[97].data(), 16);
         std::memcpy(constants.composite.data() + 8, vertex_constants[58].data(), 16);
         std::memcpy(constants.offset.data(), vertex_constants[59].data(), 16);
-        constants.fixed_transform = {2, depth_clip[1], 0, 0};
+        constants.fixed_transform = {2, rev_z ? -depth_clip[1] : depth_clip[1], 0, 0};
         std::memcpy(&constants.fixed_transform[2], &vertex_constants[112][3], sizeof(float));
         if (!(constants.fixed_transform[2] > 0 && depth_clip[1] > 0))
             cpu.stop(cpu.eip, "Xbox preview shader clip W or depth range");
@@ -2017,13 +2094,18 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool capture_baseline = use_ssr && (!use_pbr || check_geometry) && opaque_car_reflection &&
         depth_target && draw_depth.enable_depth_write && !draw_raster.enable_depth_bias && surface_clip.w >= 640 &&
         ssr_scene_ok;
-    const bool capture_pbr_spec = (use_gtao || use_ssgi || use_ssr) && use_pbr && (texture_table || reflection_table) &&
-        !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass) && (mask & 7) == 7 && !mirror_active &&
+    const bool aux_owned_by_scene =
+        (pbr_spec_source && pbr_spec_source != color_target && pbr_spec_depth == depth_target &&
+         scene_depths.find(pbr_spec_source) != scene_depths.end()) ||
+        (ssr_surface_source && ssr_surface_source != color_target && ssr_surface_depth == depth_target &&
+         scene_depths.find(ssr_surface_source) != scene_depths.end());
+    const bool capture_pbr_spec = (use_gtao || use_ssgi || use_ssr) && use_pbr && fixed && (texture_table || reflection_table) &&
+        !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass) && (mask & 7) == 7 && !mirror_active &&
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
         !draw_raster.enable_depth_bias && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
         color_format == rgba_target_format;
     const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_ssr) &&
-        !mirror_active && !count_visibility && !feedback && depth_target &&
+        !aux_owned_by_scene && !mirror_active && !count_visibility && !feedback && depth_target &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         color_format == rgba_target_format;
     const bool capture_velocity = want_scene_velocity &&
@@ -2746,7 +2828,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             entry.bias = {constants.bias[0], constants.bias[1], constants.origin[0], constants.origin[1]};
             if (fixed || preview || projected_texture)
             {
-                entry.composite = direct_table ? composite_matrix : constants.composite;
+                entry.composite = (fixed && direct_table) ? draw_composite : constants.composite;
                 entry.viewport_offset = direct_table ? viewport_offset : constants.offset;
             }
             entry.fixed_transform = constants.fixed_transform;
@@ -2990,6 +3072,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     {
         const uint32_t scene_id = cpu.rd32(0x51fc60);
         const bool is_sky = !indexed_car && scene_id == 3 && !fog_enabled;
+        const bool baked_static_course = !indexed_car && scene_id == 3 && course_shadow_cache.valid &&
+            indexed_material && course_shadow_cache.baked_materials.count(indexed_material) != 0;
         const auto& mv = model_view[0];
         const float det3 = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9]) -
                            mv[1] * (mv[4] * mv[10] - mv[6] * mv[8]) +
@@ -3002,7 +3086,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                        cv[1] * (cv[4] * cv[10] - cv[6] * cv[8]) +
                        cv[2] * (cv[4] * cv[9]  - cv[5] * cv[8]);
         }
-        if (!is_sky && det3 * view_det > 0.f && count > 0)
+        if (!is_sky && !baked_static_course && det3 * view_det > 0.f && count > 0)
         {
             if (shadow_casters_target != color_target)
             {
@@ -3215,8 +3299,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             auto z = depth;
             z.texture = trial_depth.get();
             z.load_op = z.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
-            z.clear_depth = depth_stencil.compare_op == SDL_GPU_COMPAREOP_GREATER ||
-                            depth_stencil.compare_op == SDL_GPU_COMPAREOP_GREATER_OR_EQUAL ? 0.f : 1.f;
+            z.clear_depth = draw_depth.compare_op == SDL_GPU_COMPAREOP_GREATER ||
+                            draw_depth.compare_op == SDL_GPU_COMPAREOP_GREATER_OR_EQUAL ? 0.f : 1.f;
             SDL_GPUColorTargetInfo targets[]{c, c};
             targets[1].texture = baseline;
             auto* pass = SDL_BeginGPURenderPass(cmd, targets, baseline ? 2 : 1, z.texture ? &z : nullptr);
@@ -3497,8 +3581,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             // D3DDevice_GetTransform(1) reads the SDK projection after 0x16f650
             // has applied the Xbox Z convention. Keep it paired with this image.
             const uint32_t projection = cpu.rd32(0x214f88) + 0xca0;
-            const std::array<float, 4> clip_z_w{cpu.rdf32(projection + 40), cpu.rdf32(projection + 44),
-                                                cpu.rdf32(projection + 56), cpu.rdf32(projection + 60)};
+            const float m10 = cpu.rdf32(projection + 40), m11 = cpu.rdf32(projection + 44);
+            const float m14 = cpu.rdf32(projection + 56), m15 = cpu.rdf32(projection + 60);
+            const std::array<float, 4> clip_z_w = rev_z
+                ? std::array<float, 4>{float(double(m11) - double(m10)), m11, float(double(m15) - double(m14)), m15}
+                : std::array<float, 4>{m10, m11, m14, m15};
             if ((race || parked_car) && clip_z_w[1] && !clip_z_w[3])
             {
                 if (race && !logged_scene_extent)
@@ -3581,7 +3668,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     std::array<float, 4> offset, fixed_transform, origin, motion_jitter;
                 } wheel_constants{
                     constants.size_scale, constants.bias,
-                    direct_table ? composite_matrix : constants.composite,
+                    direct_table ? draw_composite : constants.composite,
                     direct_table ? viewport_offset : constants.offset,
                     constants.fixed_transform, constants.origin, constants.motion_jitter};
                 const auto plane = sample_wheel_mask(pipeline_for(packed_normal, true), depth, bounds, clip,

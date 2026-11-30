@@ -2506,7 +2506,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         }
         if (graphics && c.eip == 0x16fa00)
             graphics->set_scene_viewport(c, log);
-        if (graphics && c.eip == 0x2cf90) graphics->observe_course_draw();
+        if (graphics && c.eip == 0x2cf90) graphics->observe_course_draw(c);
         if (trace_title && graphics && c.eip == 0x70ff0) graphics->observe_menu_draw(c);
         if (trace_title && c.eip == 0x6ee50)
             log << "Original scene 3 constructor entered.\n" << std::flush;
@@ -3086,6 +3086,8 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             input->qol->observe(c, input->is_unused_selected(), input->unused_showroom, log);
         if (input && (c.eip == 0x15655 || c.eip == 0x17657))
             input->camera(c, virtual_memory, log);
+        if (input && (c.eip == 0x411f0 || c.eip == 0x6a3ed))
+            input->car_visibility(c, log);
     };
     FastDispatchTable fast_dispatch;
     for_each_xbox_platform_service([](uint32_t address, XboxPlatformService fn, void* ctx) {
@@ -3094,8 +3096,8 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     if (graphics) fast_dispatch.add_tag(0x2078f0, 2);
     for (uint32_t pc : {
         0x1461au, 0x15655u, 0x17657u, 0x2cf90u, 0x2fa90u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
-        0x3fd90u, 0x40180u, 0x40600u,
-        0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x97ca0u, 0x9852bu,
+        0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
+        0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x97ca0u, 0x9852bu,
         0xa46c0u, 0xa9c60u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
         0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x189beeu
     }) fast_dispatch.add_tag(pc, 1);

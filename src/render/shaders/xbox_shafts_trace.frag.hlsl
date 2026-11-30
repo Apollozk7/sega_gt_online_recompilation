@@ -50,7 +50,7 @@ float sampleScreenSpaceOcclusion(float3 samplePos, float3 sunView, float z)
         if (any(tap < 0.0) || any(tap >= 1.0)) break;
         if (inShaftMirror(tap)) continue;
         float d = sceneDepth.SampleLevel(pointClamp, tap, 0);
-        if (d > 0.0 && d < 0.9995 && shaftDepth(d) + max(0.12, probe.z * 0.006) < probe.z)
+        if (d > 0.0 && d < 1.0 && shaftDepth(d) + max(0.12, probe.z * 0.006) < probe.z)
             return 0.0;
     }
     return 1.0;

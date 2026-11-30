@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 class XboxVirtualMemory;
 class XboxQol;
@@ -450,6 +451,8 @@ class XboxGraphics
     SDL_FColor unpack_clear_color() const;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUTextureFormat display_depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    bool reversed_depth() const { return depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT; }
+    bool display_reversed_depth() const { return display_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT; }
     float unpack_clear_depth() const;
     std::map<uint32_t, SDL_GPUGraphicsPipeline*> clear_pipelines;
     void clear_region(uint32_t mask, int aux_target = 0);
@@ -739,7 +742,7 @@ class XboxGraphics
     struct RaceCamera
     {
         std::array<float, 16> view, projection;
-        uint32_t actor, mode;
+        uint32_t actor, mode, slot;
         int width, height;
         unsigned tick_rate;
         bool valid = false;
@@ -927,6 +930,34 @@ class XboxGraphics
     FrameShadows frame_shadows{};
     FrameHeadlights sampled_headlights{};
     FrameHeadlights frame_headlights{};
+    struct CourseShadowChunk
+    {
+        uint32_t first_index = 0;
+        uint32_t index_count = 0;
+        std::array<float, 3> wmin{};
+        std::array<float, 3> wmax{};
+        bool alpha_tested = false;
+        SDL_GPUTexture* alpha_texture = nullptr;
+        SDL_GPUSampler* alpha_sampler = nullptr;
+    };
+    struct CourseShadowCache
+    {
+        bool valid = false;
+        uint32_t course_id = UINT32_MAX;
+        uint32_t course_desc = 0;
+        uint8_t night_flag = 0;
+        uint64_t fingerprint = 0;
+        SDL_GPUBuffer* opaque_vb = nullptr;
+        SDL_GPUBuffer* opaque_ib = nullptr;
+        SDL_GPUBuffer* alpha_vb = nullptr;
+        SDL_GPUBuffer* alpha_ib = nullptr;
+        std::vector<CourseShadowChunk> opaque_chunks;
+        std::vector<CourseShadowChunk> alpha_chunks;
+        std::unordered_set<uint32_t> baked_materials;
+    };
+    CourseShadowCache course_shadow_cache{};
+    void build_course_shadow_cache(Cpu& cpu);
+    void release_course_shadow_cache();
     bool use_modern_headlights() const { return use_mirror && use_projector; }
     SDL_GPUGraphicsPipeline* shadow_depth_pipeline(uint32_t stride, uint32_t uv_offset, bool strip, bool alpha_tested);
     void sample_race_headlights(Cpu& cpu);
@@ -1158,7 +1189,7 @@ public:
     void observe_ending_ramp() { ending_ramp_pending = true; }
     void observe_result_row(bool local = false) { pending_result_frame = !verified_result_frame; local_result_frame = local; }
     void set_scene_viewport(Cpu& cpu, std::ostream& log);
-    void observe_course_draw() { course_renderer_entered = true; }
+    void observe_course_draw(Cpu& cpu);
     void reserve_push_buffer(Cpu& cpu, XboxVirtualMemory& memory);
     void reset_course_paint() { paint_strips.clear(); }
     void begin_indexed_material(Cpu& cpu, bool car, const XboxCarMesh& mesh);

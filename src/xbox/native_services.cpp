@@ -2533,29 +2533,6 @@ uint32_t set_device_transform(Cpu& cpu, XboxFiles&, XboxGraphics*, XboxInput* in
     x86_movs<4>(cpu, 1);
     if (slot == 6 && ret_16f8a0 && input && input->qol)
         input->qol->apply_turntable_world_transform(cpu, device + 0xc60 + 6 * 64, ret_16f8a0);
-    if (slot == 0)
-    {
-        static const bool trace_tt = std::getenv("SGT_TRACE_TURNTABLE") != nullptr;
-        if (trace_tt)
-        {
-            const auto* m = reinterpret_cast<const float*>(cpu.host(device + 0xc60));
-            const bool non_id = std::abs(m[12]) > 0.01f || std::abs(m[14]) > 0.01f || std::abs(m[2]) > 0.01f;
-            if (non_id)
-            {
-                static uint64_t last_view_ms = 0;
-                const uint64_t now = SDL_GetTicks();
-                if (now - last_view_ms > 500)
-                {
-                    last_view_ms = now;
-                    std::fprintf(stderr, "[TT_VIEW] ret205920=0x%x stack=[+12:0x%x +16:0x%x +20:0x%x +24:0x%x +28:0x%x +32:0x%x +36:0x%x +40:0x%x] m00=%.3f m02=%.3f m30=%.3f m32=%.3f\n",
-                                 ret_205920, cpu.rd32(cpu.r[4] + 12u), cpu.rd32(cpu.r[4] + 16u), cpu.rd32(cpu.r[4] + 20u),
-                                 cpu.rd32(cpu.r[4] + 24u), cpu.rd32(cpu.r[4] + 28u), cpu.rd32(cpu.r[4] + 32u),
-                                 cpu.rd32(cpu.r[4] + 36u), cpu.rd32(cpu.r[4] + 40u), m[0], m[2], m[12], m[14]);
-                    std::fflush(stderr);
-                }
-            }
-        }
-    }
     cpu.r[1] = cpu.rd32(0x212c50 + 4 * slot);
     cpu.r[6] = cpu.rd32(0x214ae8) | cpu.r[1];
     cpu.wr32(0x214ae8, cpu.r[6]);
@@ -4824,6 +4801,10 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             if (bail) return bail;
         }
     }
+    const uint32_t showroom_floor_mesh = cpu.rd32(0x572198);
+    const float showroom_floor_yaw = (showroom_floor_mesh && mesh_ptr == showroom_floor_mesh && input && input->qol)
+                                         ? input->qol->active_turntable_yaw()
+                                         : 0.f;
     const int32_t count = int32_t(cpu.rd32(mesh_ptr + 0x24));
     cpu.wr32(frame_esp + 0x14, 0);
     for (int32_t i = 0; i < count; ++i)
@@ -4838,6 +4819,28 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             return 0x172bd0;
         }
         const uint32_t material = cpu.rd32(mesh_ptr + 0x28) + mat_offset;
+        // For showroom floor 0x572198, mat[00] (tex0==0) is the stationary outer border ring
+        // while mat[01] (tex0!=0, R<=6.25m) is the circular tiled turntable floor.
+        const bool rotate_floor_mat = std::abs(showroom_floor_yaw) >= 1e-6f && cpu.rd32(material + 0x94u) != 0;
+        uint32_t saved_world_addr = 0;
+        uint8_t saved_world[64];
+        const auto apply_floor_rot = [&]()
+        {
+            if (!rotate_floor_mat) return;
+            const uint32_t dev = cpu.rd32(0x214f88);
+            saved_world_addr = dev + 0xc60u + 6u * 64u;
+            std::memcpy(saved_world, cpu.host(saved_world_addr), 64);
+            XboxQol::rotate_world_matrix_y(cpu, saved_world_addr, showroom_floor_yaw);
+            cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
+            if (cpu.rd32(0x498c30) != 0) cpu.wr32(0x5f5f40, 0);
+        };
+        const auto restore_floor_rot = [&]()
+        {
+            if (!saved_world_addr) return;
+            std::memcpy(cpu.host(saved_world_addr), saved_world, 64);
+            cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
+            saved_world_addr = 0;
+        };
         const bool override_mode = (cpu.rd8(0x628d19) != 0);
         const uint32_t mat_flags = cpu.rd32(material + 4);
         if (override_mode || (mat_flags & 0x40u))
@@ -4848,6 +4851,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
                 if (bail) return bail;
                 first_material = false;
             }
+            apply_floor_rot();
             cpu.r[3] = (cpu.r[3] & ~0xffu) | (first_material ? 1u : 0u);
             cpu.r[5] = mat_offset;
             cpu.r[6] = material;
@@ -4856,6 +4860,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             cpu.push32(0x172d30);
             cpu.eip = 0x172220;
             const uint32_t next = transparent_material_draw(cpu, files, graphics, input, audio, log);
+            restore_floor_rot();
             if (next != 0x172d30) return next;
             cpu.r[4] += 4;
             continue;
@@ -4890,6 +4895,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
         }
         // Populate registers matching 0x172d06: PUSH ESI; CALL 0x171db0 so any
         // interior bailout from begin_material_draw returns seamlessly to 0x172d0c.
+        apply_floor_rot();
         cpu.r[3] = (cpu.r[3] & ~0xffu) | (first_material ? 1u : 0u);
         cpu.r[5] = mat_offset;
         cpu.r[6] = material;
@@ -4898,6 +4904,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
         cpu.push32(0x172d0c);
         cpu.eip = 0x171db0;
         const uint32_t next = begin_material_draw(cpu, files, graphics, input, audio, log);
+        restore_floor_rot();
         if (next != 0x172d0c) return next;
         cpu.r[4] += 4; // pop material arg
     }

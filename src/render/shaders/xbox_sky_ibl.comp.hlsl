@@ -146,8 +146,10 @@ void main(uint3 tid : SV_GroupThreadID)
             if (!inMirror)
             {
                 float depth = sceneDepth.SampleLevel(depthSampler, float2(u, v), 0);
-                // Skybox and cleared far backdrop sit at depth == 0 or depth >= 0.9995.
-                if (depth >= 0.9995 || depth <= 0.00001)
+                bool revZ = focalAndFlags.z > 1.5;
+                // Skybox and cleared far backdrop sit at far plane (near 0 in reversed-Z, near 1 in forward-Z).
+                bool isSky = revZ ? (depth <= 0.0005 || depth >= 0.99999) : (depth >= 0.9995 || depth <= 0.00001);
+                if (isSky)
                 {
                     float3 raw = sceneColor.SampleLevel(colorSampler, float2(u, v), 0).rgb;
                     float3 lin = decodeSRGB(isHdr ? max(raw, 0) : saturate(raw));
@@ -172,7 +174,9 @@ void main(uint3 tid : SV_GroupThreadID)
         {
             float v = lerp(0.68, 0.92, (float(gy - 6u) + 0.5) / 2.0);
             float depth = sceneDepth.SampleLevel(depthSampler, float2(u, v), 0);
-            if (depth > 0.0001 && depth < 0.9995)
+            bool revZ = focalAndFlags.z > 1.5;
+            bool isGnd = revZ ? (depth > 0.0005 && depth < 0.9999) : (depth > 0.0001 && depth < 0.9995);
+            if (isGnd)
             {
                 float3 raw = sceneColor.SampleLevel(colorSampler, float2(u, v), 0).rgb;
                 float3 lin = decodeSRGB(isHdr ? max(raw, 0) : saturate(raw));

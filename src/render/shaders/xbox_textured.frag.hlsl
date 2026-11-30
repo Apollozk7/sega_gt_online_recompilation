@@ -453,13 +453,17 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     {
 #ifdef XBOX_REFLECTION_MASK
         bool hasTexAlbedo = true;
-        float authoredStrength = saturate((dotFactor.a + dotFactor.b) * 2.2);
+        float authoredStrength = saturate(max((dotFactor.a + dotFactor.b) * 2.5, 0.65));
         float envMask = saturate(reflectionMask.Sample(maskSampler, maskUV.xy / maskUV.z).r) * authoredStrength;
 #else
         bool hasTexAlbedo = (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
                              alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 5 || reflectionBlend.z == 6);
-        float envMask = hasTexAlbedo ? saturate(dotFactor.a * 1.8 + dotFactor.b * 1.8)
-                                     : saturate((dotFactor.a + dotFactor.b) * 2.2);
+        bool additiveCube = (alphaTest.w == 3 && (reflectionBlend.x == 0 || reflectionBlend.y == 0)) ||
+                            alphaTest.w == 14 || alphaTest.w == 25 || alphaTest.w == 36;
+        float envMask = additiveCube
+            ? 1.0
+            : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 2.4, 0.55))
+                           : saturate(max((dotFactor.a + dotFactor.b) * 2.8, 0.65));
 #endif
         float litAlpha = 1;
         float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, hasTexAlbedo,

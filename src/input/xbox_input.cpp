@@ -458,7 +458,7 @@ uint32_t XboxInput::dispatch(Cpu& c, std::ostream& log)
         }
         else if (c.eip == 0x292a0c) // XInputGetState
         {
-            const uint32_t packet = pad.packet;
+            uint32_t packet = pad.packet;
             auto report = pad.report;
             auto* host_qol = qol;
             guard.unlock();
@@ -1288,17 +1288,48 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
     if (!body) return;
     if (hood && mode == 1 && cpu.rd32(actor + 0x774) == 3)
     {
-        const auto forward = sgt::driver_camera_vectors({int(cpu.rd32(actor + 0x1c)),
+        const auto basis = sgt::driver_camera_vectors({int(cpu.rd32(actor + 0x1c)),
             int(cpu.rd32(actor + 0x20)), int(cpu.rd32(actor + 0x24))});
-        // Measure along the chassis from the original driver eye towards its front axle.
-        const float offset = cpu.rdf32(body + 0x44c) * .2f;
-        if (verify_camera && !hood_reported && std::abs(offset) > .001f)
+        const float front_z = cpu.rdf32(body + 0x44c);
+        const uint32_t slot = cpu.rd32(actor + 0x1e0);
+        const uint32_t car_id = slot < 16u ? cpu.rd32(0x523338u + slot * 4u) : 0u;
+        const auto read_driver_offset = [&](uint32_t id) -> std::array<float, 3>
         {
-            log << "Fourth camera moved the driver eye by " << offset << " chassis units.\n" << std::flush;
+            const uint32_t meta = cpu.rd32(0x2adc50u + id * 4u);
+            const uint32_t flag = (meta && (cpu.rd8(meta + 8u) & 8u)) ? 1u : 0u;
+            const uint32_t base = 0x2a3bc0u + id * 12u;
+            const uint32_t add = 0x4062f8u + flag * 0x48u;
+            return {cpu.rdf32(base) + cpu.rdf32(add),
+                    cpu.rdf32(base + 4u) + cpu.rdf32(add + 4u),
+                    cpu.rdf32(base + 8u) + cpu.rdf32(add + 8u)};
+        };
+        const auto driver = read_driver_offset(car_id);
+        // Reproduce FUN_0001d3b0's bumper eye height so the vertical shift matches every car's chassis.
+        const float high_y = read_driver_offset(0x5fu)[1];
+        const float low_y = read_driver_offset(0x12u)[1];
+        const float ref_y = cpu.rdf32(actor + 0x738u);
+        const float span_y = high_y - low_y;
+        const float bumper_y = std::abs(span_y) > 1e-4f
+            ? (high_y - (high_y - driver[1]) * ((high_y - ref_y) / span_y))
+            : driver[1];
+        const float bumper_z = front_z * 0.8f;
+        // Position the camera above the cowl / rear of the hood (clearing hood scoops) looking forward over the bonnet.
+        const float hood_y = driver[1] + 0.42f;
+        const float hood_z = std::clamp((std::max)(driver[2] + 0.75f, front_z * 0.22f), front_z * 0.18f, front_z * 0.45f);
+        const float dy = hood_y - bumper_y;
+        const float dz = hood_z - bumper_z;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            cpu.wrf32(actor + 0x10 + 4 * i,
+                      cpu.rdf32(actor + 0x10 + 4 * i) + basis[i] * dz + basis[3 + i] * dy);
+        }
+        // Gentle downward tilt (~4.5 deg) so the hood frames cleanly in the lower viewport.
+        cpu.wr32(actor + 0x1c, cpu.rd32(actor + 0x1c) - 820u);
+        if (verify_camera && !hood_reported && (std::abs(dz) > .001f || std::abs(dy) > .001f))
+        {
+            log << "Fourth camera moved the driver eye by " << dz << " chassis units (up " << dy << ").\n" << std::flush;
             hood_reported = true;
         }
-        for (unsigned i = 0; i < 3; ++i)
-            cpu.wrf32(actor + 0x10 + 4*i, cpu.rdf32(actor + 0x10 + 4*i) + forward[i] * offset);
     }
     if (!orbit || orbit_actor != actor || (mode != 2 && mode != 3)) orbit_angle = 0;
     orbit_actor = actor;
@@ -1322,6 +1353,45 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
     cpu.wrf32(actor + 0x10, cx + cosine * dx + sine * dz);
     cpu.wrf32(actor + 0x18, cz - sine * dx + cosine * dz);
     cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle * 65536.f / tau)));
+}
+
+void XboxInput::car_visibility(Cpu& cpu, std::ostream&)
+{
+    if (cpu.eip == 0x6a3edu)
+    {
+        if (hood_visibility_actor)
+        {
+            if (cpu.rd32(hood_visibility_actor + 0x770u) == 2u)
+            {
+                cpu.wr32(hood_visibility_actor + 0x770u, 1u);
+            }
+            hood_visibility_actor = 0;
+        }
+        return;
+    }
+    if (cpu.eip != 0x411f0u || cpu.rd32(0x5230d0u) != 5u || cpu.rd32(0x4e42e8u) != 0u || cpu.rd32(0x52326cu) == 5u)
+    {
+        return;
+    }
+    const auto actor = cpu.rd32(0x4aad78u);
+    if (!actor || cpu.rd32(actor + 0x1e8u) != cpu.rd32(0x4e3f38u) ||
+        cpu.rd32(actor + 0x770u) != 1u || cpu.rd32(actor + 0x774u) != 3u)
+    {
+        return;
+    }
+    bool hood = false;
+    {
+        std::lock_guard guard(lock);
+        hood = hood_enabled;
+    }
+    if (!hood)
+    {
+        return;
+    }
+    // FUN_000411f0 culls the player's own car when camera mode == 1; temporarily unmask it for the
+    // main 3D pass (0x5230d0 == 5) while keeping the rear-view mirror (8) and look-back (0x21) hidden.
+    cpu.wr32(actor + 0x770u, 2u);
+    hood_visibility_actor = actor;
 }
 
 void verify_xbox_input(std::ostream& log)

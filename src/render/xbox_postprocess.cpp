@@ -573,7 +573,7 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         {stage_lighting.fallback_sky_linear[0], stage_lighting.fallback_sky_linear[1], stage_lighting.fallback_sky_linear[2], stage_lighting.sun_strength},
         {stage_lighting.fallback_ground_linear[0], stage_lighting.fallback_ground_linear[1], stage_lighting.fallback_ground_linear[2], float(hdr_output)},
         mirror_rect,
-        {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), (scene_color && depth_tex && race_depth) ? 1.0f : 0.0f, stage_lighting.is_night ? 1.0f : 0.0f}};
+        {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), (scene_color && depth_tex && race_depth) ? (display_reversed_depth() ? 2.0f : 1.0f) : 0.0f, stage_lighting.is_night ? 1.0f : 0.0f}};
 
     auto* cmd = draw_commands();
     const SDL_GPUStorageBufferReadWriteBinding output{stage_ibl_buffer, false};
@@ -617,6 +617,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
     camera.tick_rate = cpu.rd32(0x4e4320);
     camera.actor = actor;
     camera.mode = actor ? cpu.rd32(actor + 0x770) : 0;
+    camera.slot = actor ? cpu.rd32(actor + 0x774) : 0;
     camera.width = surface_clip.w;
     camera.height = surface_clip.h;
     camera.valid = true;
@@ -667,8 +668,8 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         if (std::fabs(a[8] - b[8]) > 0.1f || std::fabs(a[9] - b[9]) > 0.1f) return false;
         return true;
     };
-    if (!old.valid || old.actor != actor || old.mode != camera.mode || old.width != camera.width ||
-        old.height != camera.height || !projection_continuous(old.projection, camera.projection))
+    if (!old.valid || old.actor != actor || old.mode != camera.mode || old.slot != camera.slot ||
+        old.width != camera.width || old.height != camera.height || !projection_continuous(old.projection, camera.projection))
     {
         if (race) exposure_cut_pending = true;
         return;
@@ -690,7 +691,18 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         }
         return;
     }
-    const auto projection = matrix(camera.projection);
+    const auto proj_for_depth = [&](const std::array<float, 16>& p) {
+        auto out = p;
+        if (display_reversed_depth())
+        {
+            out[2]  = float(double(p[3])  - double(p[2]));
+            out[6]  = float(double(p[7])  - double(p[6]));
+            out[10] = float(double(p[11]) - double(p[10]));
+            out[14] = float(double(p[15]) - double(p[14]));
+        }
+        return matrix(out);
+    };
+    const auto projection = proj_for_depth(camera.projection);
     const auto view_to_old = curr_inv_view_m * matrix(old.view);
     // A discontinuous camera cut has no exposure connecting the two shots.
     if (XMVectorGetX(XMVector3Length(view_to_old.r[3])) > 10.f || XMVectorGetZ(view_to_old.r[2]) < .9f)
@@ -699,7 +711,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         return;
     }
     if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off") return;
-    const auto transform = XMMatrixInverse(nullptr, projection) * view_to_old * matrix(old.projection);
+    const auto transform = XMMatrixInverse(nullptr, projection) * view_to_old * proj_for_depth(old.projection);
     if (XMMatrixIsNaN(transform) || XMMatrixIsInfinite(transform)) return;
     XMFLOAT4X4 values;
     XMStoreFloat4x4(&values, transform);
@@ -739,9 +751,9 @@ bool XboxGraphics::ensure_temporal(unsigned width, unsigned height, std::ostream
         temporal_width = width;
         temporal_height = height;
         temporal_frame = 0;
-        // Xbox Sega GT Online uses finite forward-Z depth (0 = near, 1 = far).
+        // Reversed-Z D32_FLOAT_S8_UINT uses inverted depth (1 = near, 0 = far).
         temporal = std::make_unique<sgt::host::TemporalUpscaler>(
-            device, width, height, true, temporal_provider, temporal_mode, false, false);
+            device, width, height, true, temporal_provider, temporal_mode, display_reversed_depth(), false);
         if (!temporal->active())
         {
             log << temporal_provider << " unavailable. Using configured spatial filtering.\n" << std::flush;
@@ -805,7 +817,7 @@ SDL_GPUTexture* XboxGraphics::reconstruct_scene(SDL_GPUTexture* color, SDL_GPUTe
     struct { std::array<float,16> transform; std::array<float,4> dimensions; std::array<float,4> mirror_rect; } constants{
         camera_continuous ? previous_clip : identity,
         {float(temporal->render_width()), float(temporal->render_height()),
-         dilate_velocity ? 1.f : 0.f, has_velocity ? 1.f : 0.f},
+         dilate_velocity ? (display_reversed_depth() ? -1.f : 1.f) : 0.f, has_velocity ? 1.f : 0.f},
         mirror_rect};
     auto* command = draw_commands();
     SDL_GPUColorTargetInfo targets[4]{};
@@ -875,7 +887,7 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
     p.rasterizer_state.enable_depth_bias = true;
     p.rasterizer_state.depth_bias_constant_factor = 1.5f;
     p.rasterizer_state.depth_bias_slope_factor = 2.0f;
-    p.rasterizer_state.enable_depth_clip = true;
+    p.rasterizer_state.enable_depth_clip = false;
     p.depth_stencil_state.enable_depth_test = true;
     p.depth_stencil_state.enable_depth_write = true;
     p.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
@@ -893,6 +905,570 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
     }
     shadow_depth_pipelines.emplace(key, pipeline);
     return pipeline;
+}
+
+void XboxGraphics::release_course_shadow_cache()
+{
+    if (course_shadow_cache.opaque_vb) SDL_ReleaseGPUBuffer(device, course_shadow_cache.opaque_vb);
+    if (course_shadow_cache.opaque_ib) SDL_ReleaseGPUBuffer(device, course_shadow_cache.opaque_ib);
+    if (course_shadow_cache.alpha_vb) SDL_ReleaseGPUBuffer(device, course_shadow_cache.alpha_vb);
+    if (course_shadow_cache.alpha_ib) SDL_ReleaseGPUBuffer(device, course_shadow_cache.alpha_ib);
+    course_shadow_cache = {};
+}
+
+void XboxGraphics::observe_course_draw(Cpu& cpu)
+{
+    course_renderer_entered = true;
+    if (!use_shadows || !guest_memory) return;
+    if (cpu.rd32(0x5230d0u) != 3u) return;
+    build_course_shadow_cache(cpu);
+}
+
+void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
+{
+    const auto readable = [&](uint32_t addr, uint32_t bytes) -> bool
+    {
+        return addr >= 0x10000u && addr < 0xf0000000u && uint64_t(addr) + bytes <= 0xf0000000ull;
+    };
+    const uint32_t obj = cpu.r[1];
+    if (!readable(obj + 0x34u, 4u)) return;
+    const uint32_t course_id = cpu.rd32(obj + 0x34u);
+    if (course_id >= 64u) return;
+    const uint32_t course_desc = cpu.rd32(0x447ea8u + course_id * 0x1cu);
+    const uint8_t night_flag = cpu.rd8(0x59cf18u);
+
+    // Quick fingerprint of loaded course model slots so course reloads always rebuild cleanly.
+    const uint32_t pvs_entry = 0x3e18d0u + course_id * 0x24u;
+    const uint32_t range_array = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry) : 0u;
+    const uint32_t pvs_grid = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry + 4u) : 0u;
+    const uint32_t pvs_lists = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry + 8u) : 0u;
+
+    std::vector<uint32_t> static_model_indices;
+    std::unordered_set<uint32_t> seen_models;
+    const auto collect_range = [&](uint32_t first, uint32_t last, uint32_t flags)
+    {
+        // Match 0x2cf90 flags: bit 3 (0x8) = skybox/camera-attached backdrop,
+        // bit 2 (0x4) = depth-disabled overlay, bit 5 (0x20) = hidden when night_flag != 0.
+        if (flags & 0x0cu) return;
+        if ((flags & 0x20u) && night_flag != 0u) return;
+        if (first > last || last >= 0x8000u) return;
+        for (uint32_t idx = first; idx <= last; ++idx)
+        {
+            if (seen_models.insert(idx).second) static_model_indices.push_back(idx);
+        }
+    };
+
+    if (pvs_grid && pvs_lists && range_array && readable(pvs_grid, 4u) && readable(pvs_lists, 4u))
+    {
+        const uint32_t gx = cpu.rd32(pvs_entry + 0x1cu);
+        const uint32_t gz = cpu.rd32(pvs_entry + 0x20u);
+        int max_sector = 0;
+        std::unordered_set<int> sectors;
+        if (gx > 0u && gz > 0u && gx <= 512u && gz <= 512u && readable(pvs_grid, gx * gz))
+        {
+            for (uint32_t i = 0; i < gx * gz; ++i)
+            {
+                const int8_t s = static_cast<int8_t>(cpu.rd8(pvs_grid + i));
+                if (s >= 0)
+                {
+                    sectors.insert(int(s));
+                    if (int(s) > max_sector) max_sector = int(s);
+                }
+            }
+        }
+        // Include diagonal/split sub-sectors returned by 0x2c100 for negative grid cells.
+        int special_max = 0;
+        switch (course_id)
+        {
+        case 4: case 0x15: special_max = 24; break;
+        case 7: case 0x18: special_max = 16; break;
+        case 9: case 0x1a: special_max = 17; break;
+        case 10: case 0x1b: special_max = 5; break;
+        case 0xc: case 0x1d: special_max = 16; break;
+        case 0xf: case 0x20: special_max = 16; break;
+        case 0x13: special_max = 13; break;
+        case 0x14: case 0x22: special_max = 12; break;
+        default: break;
+        }
+        if (special_max > max_sector) max_sector = special_max;
+        for (int s = 0; s <= max_sector; ++s) sectors.insert(s);
+
+        std::unordered_set<uint16_t> seen_ranges;
+        for (int s : sectors)
+        {
+            if (!readable(pvs_lists + uint32_t(s) * 4u, 4u)) continue;
+            const uint32_t list_ptr = cpu.rd32(pvs_lists + uint32_t(s) * 4u);
+            if (!readable(list_ptr, 2u)) continue;
+            for (uint32_t k = 0; k < 512u; ++k)
+            {
+                if (!readable(list_ptr + k * 2u, 2u)) break;
+                const int16_t ridx = static_cast<int16_t>(cpu.rd16(list_ptr + k * 2u));
+                if (ridx < 0) break;
+                if (!seen_ranges.insert(uint16_t(ridx)).second) continue;
+                const uint32_t rec = range_array + uint32_t(ridx) * 16u;
+                if (!readable(rec, 16u)) continue;
+                collect_range(cpu.rd16(rec), cpu.rd16(rec + 2u), cpu.rd32(rec + 12u));
+            }
+        }
+    }
+    else if (course_desc && readable(course_desc, 0x30u) && cpu.rd32(course_desc + 0x10u))
+    {
+        uint32_t group = course_desc + 0x24u;
+        for (uint32_t g = 0; g < 64u; ++g)
+        {
+            if (!readable(group - 0x14u, 4u)) break;
+            const uint32_t pu = cpu.rd32(group - 0x14u);
+            if (!pu || !readable(pu, 16u)) break;
+            for (uint32_t k = 0; k < 512u; ++k)
+            {
+                const uint32_t rec = pu + k * 16u;
+                if (!readable(rec, 16u)) break;
+                const uint16_t first = cpu.rd16(rec);
+                if (first == 0xffffu) break;
+                collect_range(first, cpu.rd16(rec + 2u), cpu.rd32(rec + 12u));
+            }
+            if (!readable(group + 0x1cu, 4u) || cpu.rd32(group + 0x1cu) == 0u) break;
+            group += 0x30u;
+        }
+    }
+
+    uint64_t fp = 14695981039346656037ull;
+    const auto mix = [&](uint64_t v) { fp ^= v; fp *= 1099511628211ull; };
+    mix(course_id);
+    mix(course_desc);
+    mix(night_flag);
+    mix(static_model_indices.size());
+    for (size_t i = 0; i < static_model_indices.size(); i += (std::max<size_t>)(1, static_model_indices.size() / 64u))
+    {
+        const uint32_t idx = static_model_indices[i];
+        mix(idx);
+        mix(cpu.rd32(0x55d8f8u + idx * 8u));
+    }
+    if (course_shadow_cache.valid && course_shadow_cache.course_id == course_id &&
+        course_shadow_cache.course_desc == course_desc && course_shadow_cache.night_flag == night_flag &&
+        course_shadow_cache.fingerprint == fp)
+        return;
+
+    release_course_shadow_cache();
+
+    struct OpaqueVert { float x, y, z; };
+    struct AlphaVert { float x, y, z, u, v; };
+    std::vector<OpaqueVert> opaque_verts;
+    std::vector<uint32_t> opaque_indices;
+    std::vector<AlphaVert> alpha_verts;
+    std::vector<uint32_t> alpha_indices;
+    opaque_verts.reserve(131072);
+    opaque_indices.reserve(262144);
+
+    const float yaw_scale = cpu.rdf32(0x29ac8cu);
+    std::unordered_map<uint32_t, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>> resolved_alpha_tex;
+
+    const auto resolve_alpha_texture = [&](uint32_t mat) -> std::pair<SDL_GPUTexture*, SDL_GPUSampler*>
+    {
+        if (!readable(mat + 0xa0u, 4u)) return {nullptr, nullptr};
+        const uint32_t tex_obj = cpu.rd32(mat + 0xa0u);
+        if (!tex_obj || !readable(tex_obj, 20u)) return {nullptr, nullptr};
+        if (const auto it = resolved_alpha_tex.find(tex_obj); it != resolved_alpha_tex.end())
+            return it->second;
+        const uint32_t offset = cpu.rd32(tex_obj + 4u);
+        const uint32_t format = cpu.rd32(tex_obj + 12u);
+        const uint32_t extent = cpu.rd32(tex_obj + 16u);
+        const unsigned fmt_code = (format >> 8) & 127u;
+        const bool cube = ((format >> 2) & 1u) != 0u;
+        if (!offset || cube || fmt_code == 0u)
+        {
+            resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
+            return {nullptr, nullptr};
+        }
+        uint32_t tex_probe = 0;
+        if (!guest_memory->try_dma_address(offset, 16u, tex_probe))
+        {
+            resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
+            return {nullptr, nullptr};
+        }
+        TextureUnit unit{};
+        unit.offset = offset;
+        unit.format = format;
+        unit.filter = 0x01012000u; // linear, non-mipmapped (safe level 0)
+        const uint32_t flags = cpu.rd32(mat + 0x94u);
+        const uint32_t wrap_u = (flags & 4u) ? 2u : (flags & 1u) ? 3u : 1u;
+        const uint32_t wrap_v = ((flags >> 1) & 4u) ? 2u : ((flags >> 1) & 1u) ? 3u : 1u;
+        unit.address_mode = wrap_u | (wrap_v << 8) | (1u << 16);
+        if (extent)
+        {
+            unit.width = (extent & 4095u) + 1u;
+            unit.height = ((extent >> 12) & 4095u) + 1u;
+            unit.pitch = ((extent >> 24) + 1u) << 6;
+        }
+        SDL_GPUTexture* gpu_tex = nullptr;
+        SDL_GPUSampler* gpu_smp = nullptr;
+        try
+        {
+            gpu_tex = upload_guest_texture(cpu, unit);
+            if (gpu_tex)
+            {
+                const std::array<uint32_t, 3> key{unit.address_mode, unit.filter, 0u};
+                auto& cached = texture_samplers.try_emplace(key, nullptr).first->second;
+                if (!cached)
+                {
+                    constexpr SDL_GPUSamplerAddressMode addressing[]{
+                        SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                        SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+                        SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE};
+                    SDL_GPUSamplerCreateInfo sdesc{};
+                    sdesc.min_filter = SDL_GPU_FILTER_LINEAR;
+                    sdesc.mag_filter = SDL_GPU_FILTER_LINEAR;
+                    sdesc.address_mode_u = addressing[(wrap_u >= 1u && wrap_u <= 3u) ? (wrap_u - 1u) : 0u];
+                    sdesc.address_mode_v = addressing[(wrap_v >= 1u && wrap_v <= 3u) ? (wrap_v - 1u) : 0u];
+                    sdesc.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+                    cached = SDL_CreateGPUSampler(device, &sdesc);
+                }
+                gpu_smp = cached;
+            }
+        }
+        catch (...)
+        {
+            gpu_tex = nullptr;
+            gpu_smp = nullptr;
+        }
+        resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{gpu_tex, gpu_smp});
+        return {gpu_tex, gpu_smp};
+    };
+
+    const auto emit_model = [&](uint32_t model_idx, float tx, float ty, float tz, float cy, float sy, bool record_baked_mats)
+    {
+        if (model_idx >= 0x8000u) return;
+        const uint32_t slot_addr = 0x55d8f8u + model_idx * 8u;
+        if (!readable(slot_addr, 8u)) return;
+        if ((cpu.rd8(slot_addr + 4u) & 7u) != 2u) return;
+        const uint32_t model_ptr = cpu.rd32(slot_addr);
+        if (!model_ptr || !readable(model_ptr, 0x2cu)) return;
+        const int32_t mat_count = static_cast<int32_t>(cpu.rd32(model_ptr + 0x24u));
+        const uint32_t mat_array = cpu.rd32(model_ptr + 0x28u);
+        if (mat_count <= 0 || mat_count > 512 || !mat_array || !readable(mat_array, uint32_t(mat_count) * 0xe8u)) return;
+
+        // Group opaque submeshes of this model into one chunk per model for minimal draw overhead.
+        const uint32_t model_opaque_start = uint32_t(opaque_indices.size());
+        std::array<float, 3> model_min{FLT_MAX, FLT_MAX, FLT_MAX};
+        std::array<float, 3> model_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+        for (int32_t mi = 0; mi < mat_count; ++mi)
+        {
+            const uint32_t mat = mat_array + uint32_t(mi) * 0xe8u;
+            const uint32_t mat_flags = cpu.rd32(mat + 4u);
+            // Skip transparent sorted pass (0x40) and additive/blended pass (0x400000).
+            if (mat_flags & 0x400040u) continue;
+            const bool alpha_tested = (mat_flags & 0x10000u) != 0u;
+            SDL_GPUTexture* alpha_tex = nullptr;
+            SDL_GPUSampler* alpha_smp = nullptr;
+            if (alpha_tested)
+            {
+                auto pair = resolve_alpha_texture(mat);
+                alpha_tex = pair.first;
+                alpha_smp = pair.second;
+                if (!alpha_tex || !alpha_smp) continue;
+            }
+
+            const int32_t mesh_count = static_cast<int32_t>(cpu.rd32(mat + 0x78u));
+            const uint32_t mesh_array = cpu.rd32(mat + 0x7cu);
+            if (mesh_count <= 0 || mesh_count > 256 || !mesh_array || !readable(mesh_array, uint32_t(mesh_count) * 0x48u)) continue;
+
+            const uint32_t mat_alpha_start = uint32_t(alpha_indices.size());
+            std::array<float, 3> amin{FLT_MAX, FLT_MAX, FLT_MAX};
+            std::array<float, 3> amax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            bool emitted_any = false;
+
+            for (int32_t ji = 0; ji < mesh_count; ++ji)
+            {
+                const uint32_t m = mesh_array + uint32_t(ji) * 0x48u;
+                if (cpu.rd32(m + 8u) == 0u) continue;
+                const uint32_t mflags = cpu.rd32(m);
+                const uint32_t topo_sel = mflags & 3u;
+                const uint32_t prim_count = cpu.rd32(m + 0x34u);
+                if (prim_count == 0u || prim_count > 65536u) continue;
+                const uint32_t index_count = (topo_sel == 2u) ? (prim_count * 3u) : (prim_count + 2u);
+                const bool alternate = (cpu.rd32(m + 0x14u) == UINT32_MAX);
+                const uint32_t vb_obj = cpu.rd32(m + (alternate ? 0x38u : 0x20u));
+                const uint32_t ib_obj = cpu.rd32(m + (alternate ? 0x3cu : 0x24u));
+                const uint32_t stride = cpu.rd32(m + 0x2cu);
+                if (!vb_obj || !ib_obj || stride < 12u || stride > 256u || !readable(vb_obj, 8u) || !readable(ib_obj, 8u)) continue;
+
+                const uint32_t vb_off = cpu.rd32(vb_obj + 4u);
+                const uint32_t ib_base = cpu.rd32(ib_obj + 4u);
+                const uint32_t idx_start = alternate ? 0u : cpu.rd32(m + 0x18u);
+                const uint64_t ib_addr64 = uint64_t(ib_base) + uint64_t(idx_start) * 2u;
+                const uint32_t ib_bytes = index_count * 2u;
+                if (ib_addr64 < 0x10000ull || ib_addr64 + ib_bytes > 0xf0000000ull) continue;
+                const uint32_t ib_guest = uint32_t(ib_addr64);
+                if (ib_guest >= 0x80000000u && ib_guest < 0x84000000u)
+                {
+                    uint32_t ib_checked = 0;
+                    if (!guest_memory->try_dma_address(ib_guest - 0x80000000u, ib_bytes, ib_checked)) continue;
+                }
+                const auto* idx_src = reinterpret_cast<const uint16_t*>(cpu.host(ib_guest));
+
+                uint32_t min_v = UINT32_MAX;
+                uint32_t max_v = 0;
+                for (uint32_t k = 0; k < index_count; ++k)
+                {
+                    if (idx_src[k] < min_v) min_v = idx_src[k];
+                    if (idx_src[k] > max_v) max_v = idx_src[k];
+                }
+                if (min_v > max_v) continue;
+
+                const uint8_t* vb_span_src = nullptr;
+                const uint64_t span_off = uint64_t(min_v) * stride;
+                const uint64_t span_bytes64 = uint64_t(max_v - min_v + 1u) * stride;
+                if (span_bytes64 > (64u << 20)) continue;
+                const uint32_t span_bytes = uint32_t(span_bytes64);
+                const bool vb_is_virtual = vb_off >= 0x80000000u;
+                if (vb_is_virtual)
+                {
+                    const uint64_t vb_addr64 = uint64_t(vb_off) + span_off;
+                    if (vb_addr64 >= 0xf0000000ull || vb_addr64 + span_bytes > 0xf0000000ull) continue;
+                    const uint32_t vb_guest = uint32_t(vb_addr64);
+                    if (vb_guest < 0x84000000u)
+                    {
+                        uint32_t vb_checked = 0;
+                        if (!guest_memory->try_dma_address(vb_guest - 0x80000000u, span_bytes, vb_checked)) continue;
+                    }
+                    vb_span_src = cpu.host(vb_guest);
+                }
+                else
+                {
+                    const uint64_t span_phys64 = uint64_t(vb_off) + span_off;
+                    if (span_phys64 + span_bytes > (64u << 20)) continue;
+                    uint32_t vb_guest = 0;
+                    if (guest_memory->try_dma_address(uint32_t(span_phys64), span_bytes, vb_guest) &&
+                        readable(vb_guest, span_bytes))
+                    {
+                        vb_span_src = cpu.host(vb_guest);
+                    }
+                }
+
+                std::array<uint8_t, 256> paged_vert{};
+                const auto fetch_vertex = [&](uint16_t vi) -> const uint8_t*
+                {
+                    if (vb_span_src) return vb_span_src + size_t(vi - min_v) * stride;
+                    if (vb_is_virtual) return nullptr;
+                    const uint64_t v_phys64 = uint64_t(vb_off) + uint64_t(vi) * stride;
+                    if (v_phys64 + stride > (64u << 20)) return nullptr;
+                    uint32_t v_guest = 0;
+                    uint32_t rem = 0;
+                    if (!guest_memory->try_dma_address(uint32_t(v_phys64), 1u, v_guest, &rem)) return nullptr;
+                    if (rem >= stride) return readable(v_guest, stride) ? cpu.host(v_guest) : nullptr;
+                    if (!readable(v_guest, rem)) return nullptr;
+                    std::memcpy(paged_vert.data(), cpu.host(v_guest), rem);
+                    uint32_t v_guest2 = 0;
+                    const uint32_t tail = stride - rem;
+                    if (!guest_memory->try_dma_address(uint32_t(v_phys64) + rem, tail, v_guest2) ||
+                        !readable(v_guest2, tail)) return nullptr;
+                    std::memcpy(paged_vert.data() + rem, cpu.host(v_guest2), tail);
+                    return paged_vert.data();
+                };
+
+                uint32_t uv_off = 0;
+                if (alpha_tested)
+                {
+                    const uint32_t fvf_sel = mflags & 0x380u;
+                    if (fvf_sel == 0x080u) uv_off = 32u;
+                    else if (fvf_sel == 0x100u) uv_off = 20u;
+                    else if (fvf_sel == 0x180u || fvf_sel == 0x200u) uv_off = (stride >= 32u) ? 24u : (stride - 8u);
+                    else uv_off = (stride >= 32u) ? 24u : (stride - 8u);
+                    if (uv_off + 8u > stride) continue;
+                }
+
+                // Remap referenced vertices densely into the unified world-space VB.
+                const uint32_t vert_base = alpha_tested ? uint32_t(alpha_verts.size()) : uint32_t(opaque_verts.size());
+                std::vector<uint32_t> remap(max_v + 1u, UINT32_MAX);
+                const auto emit_tri = [&](uint16_t i0, uint16_t i1, uint16_t i2)
+                {
+                    if (i0 == i1 || i1 == i2 || i2 == i0) return;
+                    const uint16_t tri[3]{i0, i1, i2};
+                    uint32_t mapped_tri[3]{};
+                    for (int ti = 0; ti < 3; ++ti)
+                    {
+                        const uint16_t vi = tri[ti];
+                        uint32_t& mapped = remap[vi];
+                        if (mapped == UINT32_MAX)
+                        {
+                            const auto* vp = fetch_vertex(vi);
+                            if (!vp) return;
+                            float lx, ly, lz;
+                            std::memcpy(&lx, vp + 0, 4);
+                            std::memcpy(&ly, vp + 4, 4);
+                            std::memcpy(&lz, vp + 8, 4);
+                            const float wx = lx * cy + lz * sy + tx;
+                            const float wy = ly + ty;
+                            const float wz = -lx * sy + lz * cy + tz;
+                            if (alpha_tested)
+                            {
+                                float u, v;
+                                std::memcpy(&u, vp + uv_off, 4);
+                                std::memcpy(&v, vp + uv_off + 4, 4);
+                                mapped = uint32_t(alpha_verts.size());
+                                alpha_verts.push_back({wx, wy, wz, u, v});
+                                if (wx < amin[0]) amin[0] = wx; if (wx > amax[0]) amax[0] = wx;
+                                if (wy < amin[1]) amin[1] = wy; if (wy > amax[1]) amax[1] = wy;
+                                if (wz < amin[2]) amin[2] = wz; if (wz > amax[2]) amax[2] = wz;
+                            }
+                            else
+                            {
+                                mapped = uint32_t(opaque_verts.size());
+                                opaque_verts.push_back({wx, wy, wz});
+                                if (wx < model_min[0]) model_min[0] = wx; if (wx > model_max[0]) model_max[0] = wx;
+                                if (wy < model_min[1]) model_min[1] = wy; if (wy > model_max[1]) model_max[1] = wy;
+                                if (wz < model_min[2]) model_min[2] = wz; if (wz > model_max[2]) model_max[2] = wz;
+                            }
+                        }
+                        mapped_tri[ti] = mapped;
+                    }
+                    for (int ti = 0; ti < 3; ++ti)
+                    {
+                        if (alpha_tested) alpha_indices.push_back(mapped_tri[ti]);
+                        else opaque_indices.push_back(mapped_tri[ti]);
+                    }
+                    emitted_any = true;
+                };
+
+                if (topo_sel == 2u) // D3DPT_TRIANGLELIST
+                {
+                    for (uint32_t t = 0; t < prim_count; ++t)
+                        emit_tri(idx_src[t * 3u], idx_src[t * 3u + 1u], idx_src[t * 3u + 2u]);
+                }
+                else if (topo_sel == 0u) // D3DPT_TRIANGLESTRIP
+                {
+                    for (uint32_t t = 0; t < prim_count; ++t)
+                    {
+                        if (t & 1u) emit_tri(idx_src[t + 1u], idx_src[t], idx_src[t + 2u]);
+                        else emit_tri(idx_src[t], idx_src[t + 1u], idx_src[t + 2u]);
+                    }
+                }
+                else // D3DPT_TRIANGLEFAN
+                {
+                    for (uint32_t t = 0; t < prim_count; ++t)
+                        emit_tri(idx_src[0], idx_src[t + 1u], idx_src[t + 2u]);
+                }
+                (void)vert_base;
+            }
+
+            if (emitted_any && record_baked_mats)
+                course_shadow_cache.baked_materials.insert(mat);
+            if (alpha_tested && alpha_indices.size() > mat_alpha_start)
+            {
+                course_shadow_cache.alpha_chunks.push_back({
+                    mat_alpha_start, uint32_t(alpha_indices.size() - mat_alpha_start),
+                    amin, amax, true, alpha_tex, alpha_smp});
+            }
+        }
+
+        if (opaque_indices.size() > model_opaque_start)
+        {
+            course_shadow_cache.opaque_chunks.push_back({
+                model_opaque_start, uint32_t(opaque_indices.size() - model_opaque_start),
+                model_min, model_max, false, nullptr, nullptr});
+        }
+    };
+
+    // 1. All static world-space course models across every PVS sector / range list.
+    for (uint32_t idx : static_model_indices)
+        emit_model(idx, 0.f, 0.f, 0.f, 1.f, 0.f, true);
+
+    // 2. Static course instances (Draw_course_static_instances at course_desc + 0x14).
+    if (course_desc && readable(course_desc, 0x20u))
+    {
+        const uint32_t inst_ptr = cpu.rd32(course_desc + 0x14u);
+        if (inst_ptr && readable(inst_ptr, 20u))
+        {
+            for (uint32_t k = 0; k < 4096u; ++k)
+            {
+                const uint32_t rec = inst_ptr + k * 20u;
+                if (!readable(rec, 20u)) break;
+                const uint16_t midx = cpu.rd16(rec);
+                if (midx == 0xffffu) break;
+                const uint16_t yaw = cpu.rd16(rec + 2u);
+                const float angle = float(yaw) * yaw_scale;
+                const float tx = cpu.rdf32(rec + 8u);
+                const float ty = cpu.rdf32(rec + 12u);
+                const float tz = cpu.rdf32(rec + 16u);
+                emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true);
+            }
+        }
+        // 3. Static 3D trees / foliage (FUN_0002cca0 list 2 at course_desc + 0x1c).
+        const uint32_t tree3d_ptr = cpu.rd32(course_desc + 0x1cu);
+        if (tree3d_ptr && readable(tree3d_ptr, 16u))
+        {
+            for (uint32_t k = 0; k < 4096u; ++k)
+            {
+                const uint32_t rec = tree3d_ptr + k * 16u;
+                if (!readable(rec, 16u)) break;
+                const uint16_t midx = cpu.rd16(rec + 12u);
+                if (midx == 0xffffu) break;
+                const uint16_t yaw = cpu.rd16(rec + 14u);
+                const float angle = float(yaw) * yaw_scale;
+                const float tx = cpu.rdf32(rec + 0u);
+                const float ty = cpu.rdf32(rec + 4u);
+                const float tz = cpu.rdf32(rec + 8u);
+                emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true);
+            }
+        }
+        // 4. Billboard trees/props (FUN_0002cca0 list 1 at course_desc + 0x18):
+        //    bake two perpendicular cross-planes (0 deg and 90 deg) so shadows never spin with camera yaw.
+        const uint32_t bb_ptr = cpu.rd32(course_desc + 0x18u);
+        if (bb_ptr && readable(bb_ptr, 16u))
+        {
+            for (uint32_t k = 0; k < 4096u; ++k)
+            {
+                const uint32_t rec = bb_ptr + k * 16u;
+                if (!readable(rec, 16u)) break;
+                const int32_t midx = static_cast<int32_t>(cpu.rd32(rec + 12u));
+                if (midx < 0) break;
+                const float tx = cpu.rdf32(rec + 0u);
+                const float ty = cpu.rdf32(rec + 4u);
+                const float tz = cpu.rdf32(rec + 8u);
+                emit_model(uint32_t(midx), tx, ty, tz, 1.f, 0.f, true);
+                emit_model(uint32_t(midx), tx, ty, tz, 0.f, 1.f, false);
+            }
+        }
+    }
+
+    const auto upload_buf = [&](const void* data, uint32_t bytes, SDL_GPUBufferUsageFlags usage) -> SDL_GPUBuffer*
+    {
+        if (!bytes) return nullptr;
+        SDL_GPUBufferCreateInfo bci{usage, bytes, 0};
+        auto* buf = SDL_CreateGPUBuffer(device, &bci);
+        if (!buf) throw std::runtime_error(SDL_GetError());
+        SDL_GPUTransferBufferCreateInfo tci{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes, 0};
+        auto* xfer = SDL_CreateGPUTransferBuffer(device, &tci);
+        if (!xfer) { SDL_ReleaseGPUBuffer(device, buf); throw std::runtime_error(SDL_GetError()); }
+        void* mapped = SDL_MapGPUTransferBuffer(device, xfer, false);
+        std::memcpy(mapped, data, bytes);
+        SDL_UnmapGPUTransferBuffer(device, xfer);
+        auto* cmd = draw_commands();
+        auto* cp = SDL_BeginGPUCopyPass(cmd);
+        SDL_GPUTransferBufferLocation src{xfer, 0};
+        SDL_GPUBufferRegion dst{buf, 0, bytes};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+        SDL_EndGPUCopyPass(cp);
+        SDL_ReleaseGPUTransferBuffer(device, xfer);
+        return buf;
+    };
+
+    if (!opaque_verts.empty() && !opaque_indices.empty())
+    {
+        course_shadow_cache.opaque_vb = upload_buf(opaque_verts.data(), uint32_t(opaque_verts.size() * sizeof(OpaqueVert)), SDL_GPU_BUFFERUSAGE_VERTEX);
+        course_shadow_cache.opaque_ib = upload_buf(opaque_indices.data(), uint32_t(opaque_indices.size() * sizeof(uint32_t)), SDL_GPU_BUFFERUSAGE_INDEX);
+    }
+    if (!alpha_verts.empty() && !alpha_indices.empty())
+    {
+        course_shadow_cache.alpha_vb = upload_buf(alpha_verts.data(), uint32_t(alpha_verts.size() * sizeof(AlphaVert)), SDL_GPU_BUFFERUSAGE_VERTEX);
+        course_shadow_cache.alpha_ib = upload_buf(alpha_indices.data(), uint32_t(alpha_indices.size() * sizeof(uint32_t)), SDL_GPU_BUFFERUSAGE_INDEX);
+    }
+    course_shadow_cache.course_id = course_id;
+    course_shadow_cache.course_desc = course_desc;
+    course_shadow_cache.night_flag = night_flag;
+    course_shadow_cache.fingerprint = fp;
+    course_shadow_cache.valid = (course_shadow_cache.opaque_vb != nullptr || course_shadow_cache.alpha_vb != nullptr);
 }
 
 void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked)
@@ -951,7 +1527,8 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
     }
     const bool has_local_point = stage_lighting.valid && stage_lighting.local_light_count > 0;
     const bool has_dir_light = depth_info.key_light[3] > 0.f;
-    if (shadow_casters_target != source || shadow_casters.empty() ||
+    const bool use_course_cache = !parked && course_shadow_cache.valid && course_renderer_entered;
+    if ((!use_course_cache && (shadow_casters_target != source || shadow_casters.empty())) ||
         !current_camera.valid || !current_camera.projection[0] || !current_camera.projection[5] ||
         !current_camera.projection[11] || (!has_dir_light && !has_local_point))
         return;
@@ -1119,14 +1696,17 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         frame_shadows.sun_up = {sun_u[0], sun_u[1], sun_u[2], 0.00465f};
         frame_shadows.sun_forward = {sun_fwd[0], sun_fwd[1], sun_fwd[2], parked ? 40.f : 420.f};
 
-        const auto build_light_clip = [&](const std::array<float, 3>& origin, float inv_half, float z_near, float inv_z)
+        const auto build_world_to_light_clip = [&](const std::array<float, 3>& origin, float inv_half, float z_near, float inv_z)
         {
-            const std::array<float, 16> world_to_clip{
+            return std::array<float, 16>{
                 sun_r[0] * inv_half,   sun_r[1] * inv_half,   sun_r[2] * inv_half,   -dot3(origin, sun_r) * inv_half,
                 sun_u[0] * inv_half,   sun_u[1] * inv_half,   sun_u[2] * inv_half,   -dot3(origin, sun_u) * inv_half,
                 sun_fwd[0] * inv_z,    sun_fwd[1] * inv_z,    sun_fwd[2] * inv_z,    (-dot3(origin, sun_fwd) - z_near) * inv_z,
                 0.f,                   0.f,                   0.f,                   1.f};
-            return mul4x4(world_to_clip, eye_to_world_col);
+        };
+        const auto build_light_clip = [&](const std::array<float, 3>& origin, float inv_half, float z_near, float inv_z)
+        {
+            return mul4x4(build_world_to_light_clip(origin, inv_half, z_near, inv_z), eye_to_world_col);
         };
 
         // 1. Dedicated tightly-fitted 4096x4096 player car shadow map (race player car or parked showroom/garage car).
@@ -1223,6 +1803,7 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                 std::array<float, 3> origin{};
                 float cx = 0, cy = 0, radius = 0;
                 std::array<float, 16> eye_to_clip{};
+                std::array<float, 16> world_to_clip{};
             } plans[sun_cascade_count]{};
 
             for (unsigned c = 0; c < sun_cascade_count; ++c)
@@ -1270,11 +1851,12 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                     sun_r[0] * cx + sun_u[0] * cy + sun_fwd[0] * cz,
                     sun_r[1] * cx + sun_u[1] * cy + sun_fwd[1] * cz,
                     sun_r[2] * cx + sun_u[2] * cy + sun_fwd[2] * cz};
-                const float z_near = -(std::max)(radius * 2.5f, 220.f);
-                const float z_far = (std::max)(radius * 1.5f, 80.f);
+                const float z_near = -(std::max)(radius * 3.0f, 350.f);
+                const float z_far = (std::max)(radius * 2.0f, 150.f);
                 const float inv_half = 1.f / radius;
                 const float inv_z = 1.f / (z_far - z_near);
-                plans[c] = {origin, cx, cy, radius, build_light_clip(origin, inv_half, z_near, inv_z)};
+                const auto w2c = build_world_to_light_clip(origin, inv_half, z_near, inv_z);
+                plans[c] = {origin, cx, cy, radius, mul4x4(w2c, eye_to_world_col), w2c};
                 frame_shadows.sun_origins[c] = {origin[0], origin[1], origin[2], inv_half};
                 frame_shadows.sun_depth_ranges[c] = {z_near, inv_z, split_near[c], split_far[c]};
             }
@@ -1320,6 +1902,23 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             SDL_GPUBuffer* bound_vb = nullptr;
             SDL_GPUBuffer* bound_ib = nullptr;
             uint32_t bound_vb_off = UINT32_MAX;
+            const auto chunk_overlaps = [&](const CourseShadowChunk& ch, const CascadePlan& plan) -> bool
+            {
+                const float cx_box = 0.5f * (ch.wmin[0] + ch.wmax[0]);
+                const float cy_box = 0.5f * (ch.wmin[1] + ch.wmax[1]);
+                const float cz_box = 0.5f * (ch.wmin[2] + ch.wmax[2]);
+                const float ex = 0.5f * (ch.wmax[0] - ch.wmin[0]);
+                const float ey = 0.5f * (ch.wmax[1] - ch.wmin[1]);
+                const float ez = 0.5f * (ch.wmax[2] - ch.wmin[2]);
+                const float pr = cx_box * sun_r[0] + cy_box * sun_r[1] + cz_box * sun_r[2];
+                const float er = ex * std::abs(sun_r[0]) + ey * std::abs(sun_r[1]) + ez * std::abs(sun_r[2]);
+                if (pr + er < plan.cx - plan.radius || pr - er > plan.cx + plan.radius) return false;
+                const float pu = cx_box * sun_u[0] + cy_box * sun_u[1] + cz_box * sun_u[2];
+                const float eu = ex * std::abs(sun_u[0]) + ey * std::abs(sun_u[1]) + ez * std::abs(sun_u[2]);
+                if (pu + eu < plan.cy - plan.radius || pu - eu > plan.cy + plan.radius) return false;
+                return true;
+            };
+
             for (unsigned c = 0; c < sun_cascade_count; ++c)
             {
                 const auto& plan = plans[c];
@@ -1327,6 +1926,55 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                 const SDL_Rect sc{int(c * sun_cascade_size), 0, int(sun_cascade_size), int(sun_cascade_size)};
                 SDL_SetGPUViewport(pass, &vp);
                 SDL_SetGPUScissor(pass, &sc);
+
+                // Static camera-independent course shadow cache: immune to main-camera frustum and PVS culling.
+                if (use_course_cache)
+                {
+                    if (course_shadow_cache.opaque_vb && course_shadow_cache.opaque_ib && !course_shadow_cache.opaque_chunks.empty())
+                    {
+                        auto* pipe = shadow_depth_pipeline(12u, 0u, false, false);
+                        if (pipe != bound_pipe) { SDL_BindGPUGraphicsPipeline(pass, pipe); bound_pipe = pipe; }
+                        const SDL_GPUBufferBinding vb{course_shadow_cache.opaque_vb, 0};
+                        const SDL_GPUBufferBinding ib{course_shadow_cache.opaque_ib, 0};
+                        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                        SDL_PushGPUVertexUniformData(cmd, 0, plan.world_to_clip.data(), sizeof(plan.world_to_clip));
+                        for (const auto& ch : course_shadow_cache.opaque_chunks)
+                        {
+                            if (!chunk_overlaps(ch, plan)) continue;
+                            SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                        }
+                        bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
+                    }
+                    if (course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())
+                    {
+                        auto* pipe = shadow_depth_pipeline(20u, 12u, false, true);
+                        if (pipe != bound_pipe) { SDL_BindGPUGraphicsPipeline(pass, pipe); bound_pipe = pipe; }
+                        const SDL_GPUBufferBinding vb{course_shadow_cache.alpha_vb, 0};
+                        const SDL_GPUBufferBinding ib{course_shadow_cache.alpha_ib, 0};
+                        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                        SDL_PushGPUVertexUniformData(cmd, 0, plan.world_to_clip.data(), sizeof(plan.world_to_clip));
+                        const std::array<float, 4> alpha_params{0.35f, float(SDL_GPU_COMPAREOP_GREATER_OR_EQUAL), 0.f, 0.f};
+                        SDL_PushGPUFragmentUniformData(cmd, 0, alpha_params.data(), sizeof(alpha_params));
+                        SDL_GPUTexture* bound_tex = nullptr;
+                        SDL_GPUSampler* bound_smp = nullptr;
+                        for (const auto& ch : course_shadow_cache.alpha_chunks)
+                        {
+                            if (!ch.alpha_texture || !ch.alpha_sampler || !chunk_overlaps(ch, plan)) continue;
+                            if (ch.alpha_texture != bound_tex || ch.alpha_sampler != bound_smp)
+                            {
+                                const SDL_GPUTextureSamplerBinding smp{ch.alpha_texture, ch.alpha_sampler};
+                                SDL_BindGPUFragmentSamplers(pass, 0, &smp, 1);
+                                bound_tex = ch.alpha_texture;
+                                bound_smp = ch.alpha_sampler;
+                            }
+                            SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                        }
+                        bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
+                    }
+                }
+
                 for (size_t i = 0; i < shadow_casters.size(); ++i)
                 {
                     const auto& cu = culls[i];
@@ -1835,6 +2483,71 @@ void XboxGraphics::render_headlight_shadow_maps(SDL_GPUTexture* source)
             lamp.forward[0],      lamp.forward[1],      lamp.forward[2],      -ef};
         const auto eye_to_clip = mul4x4(world_to_clip, eye_to_world_col);
 
+        if (course_shadow_cache.valid && course_renderer_entered)
+        {
+            const auto lamp_overlaps = [&](const CourseShadowChunk& ch) -> bool
+            {
+                const std::array<float, 3> c{
+                    0.5f * (ch.wmin[0] + ch.wmax[0]) - lamp.eye[0],
+                    0.5f * (ch.wmin[1] + ch.wmax[1]) - lamp.eye[1],
+                    0.5f * (ch.wmin[2] + ch.wmax[2]) - lamp.eye[2]};
+                const float ex = 0.5f * (ch.wmax[0] - ch.wmin[0]);
+                const float ey = 0.5f * (ch.wmax[1] - ch.wmin[1]);
+                const float ez = 0.5f * (ch.wmax[2] - ch.wmin[2]);
+                const float lz = dot3(c, lamp.forward);
+                const float rz = ex * std::abs(lamp.forward[0]) + ey * std::abs(lamp.forward[1]) + ez * std::abs(lamp.forward[2]);
+                if (lz + rz < z_near || lz - rz > z_far) return false;
+                const float max_z = (std::max)(lz + rz, z_near) + 0.5f;
+                const float lx = dot3(c, lamp.right);
+                const float rx = ex * std::abs(lamp.right[0]) + ey * std::abs(lamp.right[1]) + ez * std::abs(lamp.right[2]);
+                if ((lx + rx) * fx < -max_z || (lx - rx) * fx > max_z) return false;
+                const float ly = dot3(c, lamp.up);
+                const float ry = ex * std::abs(lamp.up[0]) + ey * std::abs(lamp.up[1]) + ez * std::abs(lamp.up[2]);
+                if ((ly + ry) * fy < -max_z || (ly - ry) * fy > max_z) return false;
+                return true;
+            };
+            if (course_shadow_cache.opaque_vb && course_shadow_cache.opaque_ib && !course_shadow_cache.opaque_chunks.empty())
+            {
+                auto* pipe = shadow_depth_pipeline(12u, 0u, false, false);
+                if (pipe != bound_pipe) { SDL_BindGPUGraphicsPipeline(pass, pipe); bound_pipe = pipe; }
+                const SDL_GPUBufferBinding vb{course_shadow_cache.opaque_vb, 0};
+                const SDL_GPUBufferBinding ib{course_shadow_cache.opaque_ib, 0};
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SDL_PushGPUVertexUniformData(cmd, 0, world_to_clip.data(), sizeof(world_to_clip));
+                for (const auto& ch : course_shadow_cache.opaque_chunks)
+                    if (lamp_overlaps(ch)) SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
+            }
+            if (course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())
+            {
+                auto* pipe = shadow_depth_pipeline(20u, 12u, false, true);
+                if (pipe != bound_pipe) { SDL_BindGPUGraphicsPipeline(pass, pipe); bound_pipe = pipe; }
+                const SDL_GPUBufferBinding vb{course_shadow_cache.alpha_vb, 0};
+                const SDL_GPUBufferBinding ib{course_shadow_cache.alpha_ib, 0};
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SDL_PushGPUVertexUniformData(cmd, 0, world_to_clip.data(), sizeof(world_to_clip));
+                const std::array<float, 4> alpha_params{0.35f, float(SDL_GPU_COMPAREOP_GREATER_OR_EQUAL), 0.f, 0.f};
+                SDL_PushGPUFragmentUniformData(cmd, 0, alpha_params.data(), sizeof(alpha_params));
+                SDL_GPUTexture* bound_tex = nullptr;
+                SDL_GPUSampler* bound_smp = nullptr;
+                for (const auto& ch : course_shadow_cache.alpha_chunks)
+                {
+                    if (!ch.alpha_texture || !ch.alpha_sampler || !lamp_overlaps(ch)) continue;
+                    if (ch.alpha_texture != bound_tex || ch.alpha_sampler != bound_smp)
+                    {
+                        const SDL_GPUTextureSamplerBinding smp{ch.alpha_texture, ch.alpha_sampler};
+                        SDL_BindGPUFragmentSamplers(pass, 0, &smp, 1);
+                        bound_tex = ch.alpha_texture;
+                        bound_smp = ch.alpha_sampler;
+                    }
+                    SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                }
+                bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
+            }
+        }
+
         for (size_t i = 0; i < shadow_casters.size(); ++i)
         {
             const auto& box = boxes[i];
@@ -2208,7 +2921,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         if (do_gpu_prof) prof_mark("01_sky_ibl");
     }
     const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
-    if (!reconstruct && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_baseline) return source;
+    if (!reconstruct && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
     frame_shadows = {};
     if (shadows_ready)
     {
@@ -2290,7 +3003,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             clip[1] += current_jitter_ndc[1] * clip[3];
         }
         sgt::host::render_contact_shadows(draw_commands(), contact_pipeline, depth_image->second.texture,
-            point_sampler(), contact_mask, clip, pre_w, pre_h, shadow_settings);
+            point_sampler(), contact_mask, clip, pre_w, pre_h, shadow_settings, display_reversed_depth());
         if (do_gpu_prof) prof_mark("04_bend_sss");
     }
     const unsigned ssr_w = (std::min)(pre_w, ao_w);

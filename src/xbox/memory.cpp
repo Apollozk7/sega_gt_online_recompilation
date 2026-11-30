@@ -197,6 +197,17 @@ uint32_t XboxVirtualMemory::physical_address(Cpu& cpu, uint32_t address) const
     return cpu.stop(cpu.eip, "Physical address of unmapped Xbox memory");
 }
 
+bool XboxVirtualMemory::try_dma_address(uint32_t physical, uint32_t length, uint32_t& guest_address, uint32_t* remaining) const
+{
+    auto block = physical_blocks.upper_bound(physical);
+    if (block == physical_blocks.begin()) return false;
+    --block;
+    if (uint64_t(physical) + length > uint64_t(block->first) + block->second.size) return false;
+    if (remaining) *remaining = block->second.size - (physical - block->first);
+    guest_address = block->second.guest_base + (physical - block->first);
+    return true;
+}
+
 uint32_t XboxVirtualMemory::dma_address(Cpu& cpu, uint32_t physical, uint32_t length, uint32_t* remaining) const
 {
     auto block = physical_blocks.upper_bound(physical);

@@ -442,9 +442,10 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         }
     }
 
-    // Split-sum environment BRDF for basecoat/metal and physical dielectric clearcoat (F0 = 0.04).
+    // Split-sum environment BRDF for basecoat/metal and automotive clearcoat.
     float3 baseBrdf = envBrdfApprox(NoV, rough, paintFlakeF0);
-    float coatBrdf = clearCoat * envBrdfApprox(NoV, coatRough, float3(0.04, 0.04, 0.04)).r;
+    float coatF0 = lerp(0.04, 0.08, clearCoat);
+    float coatBrdf = clearCoat * envBrdfApprox(NoV, coatRough, float3(coatF0, coatF0, coatF0)).r;
     float coatTrans_v = 1.0 - coatBrdf;
 
     // Hemisphere sky/horizon/ground IBL irradiance driven by live GPU stageIbl & true world-up.
@@ -492,14 +493,14 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         bool coatedPaint = clearCoat > 0.05 && metallic < 0.5 && !isGlass;
         if (coatedPaint)
         {
-            // Automotive clearcoat: single sharp dielectric reflection modulated by authored envMask,
+            // Automotive clearcoat: single sharp reflection (clearCoat already carries envMask),
             // plus soft tinted metallic-flake sheen from smooth hemisphere IBL underneath.
-            float sharpCoatW = coatBrdf * envMask;
+            float sharpCoatW = saturate(coatBrdf * 1.65);
             float3 coatRefl = envLin * sharpCoatW;
             float3 softBaseIbl = hasStageIbl ? hemiSpecIbl : hemiSpecIbl * max(envLuma * 1.4, 0.25);
             float3 baseRefl = softBaseIbl * baseBrdf * coatTrans_v * lerp(0.32, 0.10, rough) * envMask;
-            // Subtle specular highlight cubemap accent without double-counting per-pixel GGX directSpec.
-            float3 hiRefl = hiLin * (sharpCoatW * 0.45 + clearCoat * 0.025 * envMask);
+            // Specular highlight cubemap accent for studio lamps / sky glints on lacquer.
+            float3 hiRefl = hiLin * (sharpCoatW * 0.75 + clearCoat * 0.14);
             envRefl = baseRefl + coatRefl + hiRefl;
             ssrWeightRgb = float3(sharpCoatW, sharpCoatW, sharpCoatW);
         }
@@ -508,12 +509,12 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
             // Bare metal / chrome / glass / trim: sharp cubemap fades smoothly into hemisphere IBL with roughness.
             float roughBlend = saturate(rough * rough * 1.4);
             float3 baseIbl = lerp(envLin, hemiSpecIbl * max(envLuma * 1.5, hasStageIbl ? 0.25 : 0.35), roughBlend);
-            float baseEnvStrength = lerp(1.0, 0.35, rough * rough) * envMask;
+            float baseEnvStrength = lerp(1.0, 0.35, rough * rough) * envMask * (isGlass ? 1.45 : 1.0);
             float3 baseRefl = baseIbl * baseBrdf * coatTrans_v * baseEnvStrength;
-            float3 coatRefl = envLin * (coatBrdf * envMask);
-            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.35 + coatBrdf * 0.35 * envMask) * (isGlass ? 0.90 : 0.55);
+            float3 coatRefl = envLin * coatBrdf;
+            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.50 + coatBrdf * 0.55) * (isGlass ? 0.95 : 0.65);
             envRefl = baseRefl + coatRefl + hiRefl;
-            ssrWeightRgb = baseBrdf * coatTrans_v * baseEnvStrength * (1.0 - roughBlend) + coatBrdf * envMask;
+            ssrWeightRgb = saturate(baseBrdf * coatTrans_v * baseEnvStrength * (1.0 - roughBlend) + coatBrdf);
         }
     }
     else
@@ -545,7 +546,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 
     float3 totalLin = max(ambientDiffuse + directDiffuse + envRefl + directSpec, 0);
     float specRough = max(lerp(rough, coatRough, clearCoat * 0.6), 0.04);
-    gPbrSpecOut = float4(max(envRefl + directSpec * 0.25, 0), specRough);
+    gPbrSpecOut = float4(max(envRefl, 0), specRough);
 
     float ssrWeight = saturate(max(ssrWeightRgb.r, max(ssrWeightRgb.g, ssrWeightRgb.b)));
     float ssrRough = clearCoat > 0.35 ? coatRough : lerp(rough, coatRough, saturate(clearCoat * 0.85));

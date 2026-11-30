@@ -27,6 +27,7 @@ public:
     uint32_t allocate_contiguous(Cpu& cpu, uint32_t bytes, uint32_t low, uint32_t high, uint32_t requested_align);
     void free_contiguous(Cpu& cpu, uint32_t address);
     uint32_t physical_address(Cpu& cpu, uint32_t address) const;
+    bool try_dma_address(uint32_t physical, uint32_t length, uint32_t& guest_address, uint32_t* remaining = nullptr) const;
     uint32_t dma_address(Cpu& cpu, uint32_t physical, uint32_t length, uint32_t* remaining = nullptr) const;
     uint64_t dma_mapping_revision() const { return dma_revision; }
     void lock_pages(Cpu& cpu, uint32_t address, uint32_t bytes, bool unlock);

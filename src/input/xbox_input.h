@@ -48,6 +48,7 @@ class XboxInput
     uint32_t feedback_body = 0;
     float prev_vx = 0, prev_vz = 0;
     uint32_t hood_list = 0;
+    uint32_t hood_visibility_actor = 0;
     bool verify_camera = false, hood_reported = false, orbit_reported = false;
     float orbit_angle = 0;
     uint32_t orbit_actor = 0;
@@ -67,6 +68,7 @@ public:
     void car_shop(Cpu& cpu, std::ostream& log);
     void car_shop_grid_draw(Cpu& cpu, XboxGraphics* graphics);
     void camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log);
+    void car_visibility(Cpu& cpu, std::ostream& log);
     void driving_controls(Cpu& cpu);
     void drivetrain(Cpu& cpu);
     void player_feedback(Cpu& cpu);
