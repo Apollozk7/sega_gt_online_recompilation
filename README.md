@@ -1,0 +1,94 @@
+# Sega GT Online — PC Recompilation
+
+A complete, standalone native Windows recompilation of **Sega GT Online** (Original Xbox).
+
+> **[Download Latest Release (Windows x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
+
+---
+
+## How It Works
+
+- **Original Xbox game logic** is statically translated ahead of time into C++ and compiled into a native Windows executable — preserving exact physics, AI, rules, menus, and career progression at negligible CPU cost.
+- **Native PC subsystems** replace Xbox hardware on **SDL3**: Direct3D 12 & Vulkan rendering, modern PBR lighting & post-processing, HRTF 3D audio, DualSense & steering wheel input, local saves, and System Link multiplayer.
+- **Single standalone executable (~145 MB)**: the launcher, compiled shaders, patched SDL3, DLSS, FSR, and XeSS are all bundled inside `sega_gt_online.exe`.
+
+---
+
+## Before & After (`Ctrl+G`)
+
+Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off live.
+
+### Car Showroom
+| Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
+| :---: | :---: |
+| ![Car showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Car showroom with upgrades on](docs/media/compare-showroom-on.png) |
+
+### Starting Grid
+| Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
+| :---: | :---: |
+| ![Starting grid with upgrades off](docs/media/compare-race-off.png) | ![Starting grid with upgrades on](docs/media/compare-race-on.png) |
+
+*(Interactive drag-slider comparisons are also available on [panoskarabelas.com/ports/sega-gt-online](https://panoskarabelas.com/ports/sega-gt-online/).)*
+
+---
+
+## Features
+
+### Graphics (All Optional — Toggle Live with `Ctrl+G`)
+| Feature | Details |
+| :--- | :--- |
+| **PBR & car paint** | Inferred roughness/metalness, clear-coated car paint, per-pixel course lighting, and dynamic headlights |
+| **Image-based lighting (IBL)** | Live sky & environment cube-map lighting and real-time car reflection updates |
+| **SSAO & indirect bounce** | CORTAO screen-space ambient occlusion with one diffuse indirect light bounce (SSGI) |
+| **Shadows** | Cascaded sun shadow maps, dedicated player-car shadow map, headlight shadows, and screen-space contact shadows |
+| **Reflections (SSR)** | Live car environment reflections plus screen-space reflections of track scenery and nearby cars |
+| **Volumetric sun shafts** | Filtered, shadowed volumetric sunlight shafts during races |
+| **HDR & GT7 tone mapping** | 16-bit linear HDR rendering & Windows HDR display output, Gran Turismo 7 highlight roll-off curve, and percentile auto-exposure |
+| **Bloom & motion blur** | Multiscale glow on headlights/highlights plus depth-aware camera, car, and spinning-wheel motion blur (keeping HUD sharp) |
+| **Sharpening & filtering** | AMD FidelityFX CAS sharpening, 16× anisotropic filtering on 3D surfaces, and smooth UI filtering |
+
+### Display & Audio
+| Feature | Details |
+| :--- | :--- |
+| **Graphics API** | Native Direct3D 12 (default) or Vulkan |
+| **Resolution & mirror scale** | Up to 12× internal render scale (`7680×5760`) plus independent 1×–8× rear-view mirror scale |
+| **Upscalers & AA** | NVIDIA DLSS / DLAA, AMD FSR, and Intel XeSS on Direct3D 12 (Quality–Ultra Performance / Native), plus FXAA |
+| **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |
+| **Frame rate & V-Sync** | 30–1000 FPS cap (or `0` = uncapped) with live V-Sync; game physics stay locked at 60 Hz |
+| **HD fonts** | 4× traced and re-rasterized bitmap UI fonts for crisp high-DPI text |
+| **Spatial 3D audio** | Native SDL3 mixer with HRTF 3D spatialization and Xbox custom soundtrack (`MUSIC` / `ST.DB`) support |
+
+### Controls
+| Feature | Details |
+| :--- | :--- |
+| **Modern controls** | Gran Turismo 7-style gamepad layout (`RT` gas, `LT` brake/auto-reverse, quick camera & shifting) or classic Xbox layout |
+| **PS5 DualSense** | Adaptive trigger throttle/brake resistance, grip-loss trigger pulses, enhanced haptics, and PlayStation glass button icons |
+| **Steering wheels & sim rigs** | Built-in calibration (`Wheel > Calibrate controls`) for wheels, separate USB pedals, clutch, analog handbrake, paddles, and H-pattern shifters across mixed USB devices |
+| **Force feedback & tuning** | Wheel FFB driven by Xbox motor commands, adjustable gain, deadzone, linearity, and full wheel menu navigation |
+
+### Complete Game, Online & Quality of Life
+| Feature | Details |
+| :--- | :--- |
+| **Every game mode** | Full SEGA GT 2002 career (38 Official Events, 5 licenses, 29 makers, 148 showroom cars, My Garage, ending), Quick Battle (1–4P split-screen & Watch), Chronicle (66 stages), Gathering (30 challenges), Time Attack with ghosts, and Replay Studio |
+| **11 unreleased cars** | Optional toggle unlocking 11 cut cars in the shop (`U` / `X` / `Square` from the manufacturer list → *Unreleased & unfinished*) |
+| **Cameras** | Chassis-mounted hood camera added to the camera cycle plus smooth 360° right-stick exterior orbit |
+| **Showroom & garage** | Turntable, pause/rotate/zoom/hide-UI inspect controls, stock spec comparison, 360° goods previews, garage sorting & favourites, and idle UI auto-hide |
+| **Race & career QoL** | Quick race retry from results, adjustable AI difficulty (`Auto` or `1–5`), Skip Intro, 3-slot rotating save backups, Sega GT 2002 save import, and optional developer race cheats (`F9`/`F10`) |
+| **System Link multiplayer** | UDP multiplayer (port `37680`) for up to 6 PCs via LAN, direct IPv4 peers, or an optional room directory server |
+| **Languages** | All 6 original European languages plus Greek localization |
+
+---
+
+## Download, Self-Updating & Crash Reporting
+
+1. **Download once** from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** and place `sega_gt_online.exe` in any writable folder.
+2. **Select your own legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
+3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, launch the new executable, and automatically remove the old one.
+4. **Built-in crash reporter**: if the game ever crashes, it saves a `.dmp` + `.txt` crash report in `crashdumps/` and opens a 2-step dialog (**1. Open Crash Folder** / **2. Report Crash on GitHub**). Attach those files when opening an issue.
+5. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
+
+---
+
+## Legal Notice
+
+This repository does **not** contain Sega GT Online, any ISO/disc image, or any original game files, artwork, models, or audio. It provides only the recompilation source code and a standalone Windows executable — an unofficial, non-commercial tool to run your own **legally owned European Xbox copy** on PC. Not affiliated with or endorsed by SEGA or WOW Entertainment; all original trademarks and assets belong to their respective owners.
