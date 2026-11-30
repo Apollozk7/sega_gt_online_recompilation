@@ -1,0 +1,30 @@
+#pragma once
+#include <cstdint>
+#include <fstream>
+#include <filesystem>
+#include <string_view>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct DiscEntry
+{
+    std::string name;
+    uint32_t sector, size;
+    uint8_t attributes;
+    bool directory() const { return (attributes & 16) != 0; }
+};
+
+class XboxDisc
+{
+    std::ifstream input;
+    uint64_t length;
+public:
+    explicit XboxDisc(const std::filesystem::path& path);
+    DiscEntry root;
+    uint64_t timestamp = 0;
+    std::vector<DiscEntry> list(const DiscEntry& directory);
+    std::optional<DiscEntry> find(std::string_view path, DiscEntry directory);
+    void read(const DiscEntry& file, uint32_t offset, void* out, uint32_t bytes);
+    std::vector<uint8_t> executable();
+};

@@ -1,0 +1,204 @@
+#pragma once
+#include "cpu.h"
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <iosfwd>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+struct SDL_Renderer;
+
+struct XboxQolComparison
+{
+    bool visible = false;
+    int shop_power = 0, active_power = 0;
+    int shop_torque_tenths = 0, active_torque_tenths = 0;
+    int shop_weight = 0, active_weight = 0;
+    uint8_t shop_drive = 0, active_drive = 0;
+    bool is_ps_unit = false;
+    bool is_lbft_unit = false;
+};
+
+struct XboxQolOverlay
+{
+    float ui_alpha = 1.f;
+    std::string hint;
+    std::string garage_bar;
+    bool garage_favourite = false;
+    XboxQolComparison comparison;
+};
+
+class XboxQol
+{
+public:
+    enum class SortMode : unsigned
+    {
+        inventory = 0,
+        manufacturer = 1,
+        power = 2,
+        weight = 3,
+        recent = 4,
+        favourites = 5,
+        count = 6,
+    };
+
+    explicit XboxQol(SDL_Renderer* renderer = nullptr, bool automated = false);
+
+    // Called from main thread inside XboxInput::sample() with raw port 0 report.
+    void sample_host(const std::array<uint8_t, 18>& port0_report, bool window_focused);
+
+    // Called from XInputGetState on emulation thread to mask buttons consumed by QoL.
+    void mask_guest_input(unsigned port, std::array<uint8_t, 18>& report);
+
+    // Guest observer entry points (emulation thread).
+    void observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log);
+
+    // Called from D3DDevice_SetTransform(WORLD) in xbox_platform.cpp to rotate the
+    // showroom turntable assembly (car, platform, railing/fence, signs, reflection, shadow)
+    // in lockstep while keeping the surrounding room walls and ceiling stationary.
+    void apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr, uint32_t caller_16f8a0);
+
+    // Publish transient prompt from XboxInput (e.g. Unused Cars on maker grid, Quick Retry on results).
+    void set_action_prompt(const char* action_tag, bool active, uint64_t now_ms);
+
+    // Read current overlay snapshot for rendering on main thread.
+    XboxQolOverlay overlay_snapshot() const;
+
+    // Effective UI alpha (1.0 normally; fades to 0.0 on idle or manual Hide UI).
+    float ui_alpha() const;
+
+private:
+    struct ShopCarChoice
+    {
+        uint16_t model = 0;
+        uint8_t paint = 0;
+    };
+
+    struct Preferences
+    {
+        std::filesystem::path file;
+        uint32_t shop_brand = 0;
+        uint32_t garage_menu = 0;
+        std::map<uint32_t, ShopCarChoice> shop_cars;
+        std::set<uint16_t> favourites;
+        std::vector<uint16_t> recent;
+        bool loaded = false;
+
+        void load();
+        void save() const;
+        bool is_favourite(uint16_t model) const;
+        bool toggle_favourite(uint16_t model);
+        void mark_recent(uint16_t model);
+        unsigned recent_rank(uint16_t model) const;
+    };
+
+    struct CarSpecs
+    {
+        uint8_t maker = 0xff;
+        uint8_t drive = 0;
+        int power_raw = 0;
+        int power_disp = 0;
+        int torque_tenths = 0;
+        int mass_kg = 0;
+        uint32_t price = 0;
+    };
+
+    struct SettingsSnapshot
+    {
+        bool hide_idle_ui = false;
+        bool showroom_inspect = false;
+        bool car_shop_turntable = false;
+        bool shop_comparison = false;
+        bool goods_360 = false;
+        bool garage_sort = false;
+        bool remember_menus = false;
+    };
+
+    SDL_Renderer* renderer = nullptr;
+    bool automated = false;
+    mutable std::mutex lock;
+
+    SettingsSnapshot settings;
+    Preferences prefs;
+
+    // Host input state sampled from port 0.
+    std::array<uint8_t, 18> raw_report{};
+    std::array<uint8_t, 18> prev_report{};
+    bool focused = true;
+    uint64_t last_sample_ms = 0;
+
+    // Active screen tracking (timestamps in SDL_GetTicks ms).
+    uint64_t idle_eligible_ms = 0;
+    uint64_t last_activity_ms = 0;
+    float idle_alpha = 1.f;
+    bool idle_wake_latch = false;
+    bool idle_was_active = false;
+
+    // Showroom inspection / turntable state.
+    uint64_t showroom_active_ms = 0;
+    uint64_t showroom_controls_ms = 0;
+    uint64_t showroom_room_ms = 0;
+    uint64_t sell_active_ms = 0;
+    uint32_t last_showroom_obj = 0;
+    uint32_t last_showroom_model = UINT32_MAX;
+    bool showroom_is_unused = false;
+    float turntable_phase = 0.f;
+    float showroom_zoom = 1.f;
+    bool turntable_paused = false;
+    bool showroom_ui_hidden = false;
+    bool showroom_wake_latch = false;
+    bool turntable_world_active = false;
+    float turntable_world_yaw = 0.f;
+    uint64_t last_camera_ms = 0;
+    bool prev_x_down = false;
+    bool prev_y_down = false;
+    bool prev_lb_down = false;
+    bool prev_rb_down = false;
+    int pending_sort_delta = 0;
+    bool pending_toggle_fav = false;
+
+    // Goods 360 rotation.
+    float goods_degrees = 0.f;
+    uint32_t last_goods_item = UINT32_MAX;
+    uint64_t last_goods_ms = 0;
+
+    // Garage sorting & favourites.
+    uint64_t change_car_active_ms = 0;
+    SortMode sort_mode = SortMode::inventory;
+    uint32_t last_sorted_obj = 0;
+    uint32_t last_sorted_count = UINT32_MAX;
+    SortMode last_sorted_mode = SortMode::count;
+    uint64_t favourites_version = 0;
+    uint64_t last_sorted_fav_version = UINT64_MAX;
+    uint16_t last_active_slot = UINT16_MAX;
+    bool maker_table_built = false;
+    std::array<uint8_t, 256> model_makers{};
+
+    // Remembered menu selections.
+    uint32_t last_shop_grid_obj = 0;
+    uint32_t last_garage_hub_obj = 0;
+    uint32_t last_garage_hub_row = UINT32_MAX;
+    uint32_t last_saved_shop_maker = UINT32_MAX;
+    uint16_t last_saved_shop_model = UINT16_MAX;
+    uint8_t last_saved_shop_paint = 0xff;
+    bool shop_brand_saved_for_obj = false;
+    bool shop_brand_restore_unused = false;
+
+    // Transient prompts & overlay cache.
+    uint64_t unused_prompt_ms = 0;
+    uint64_t retry_prompt_ms = 0;
+    XboxQolOverlay overlay;
+
+    void ensure_maker_table(Cpu& c);
+    CarSpecs read_car_specs(Cpu& c, uint16_t model);
+    void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
+    void update_garage_hud(Cpu& c, uint32_t order_addr, uint32_t row_addr, bool is_dealer_sell);
+    void update_showroom_camera(Cpu& c);
+    void update_showroom_comparison(Cpu& c, uint32_t shop_obj);
+    std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
+    void refresh_overlay_locked(uint64_t now_ms);
+};

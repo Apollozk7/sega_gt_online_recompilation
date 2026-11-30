@@ -1,0 +1,123 @@
+
+// Reproject each history tap, validate depth/world normals, and accumulate with a
+// true sample counter (encoded in bent-normal length [1, 2]) plus motion-aware clamping.
+Texture2D<float4> current:register(t0,space2);
+Texture2D<float4> history:register(t1,space2);
+Texture2D<float4> velocity:register(t2,space2);
+#ifdef XBOX_AO
+Texture2D<float4> depth:register(t3,space2);
+#define SURFACE_DEPTH(p) depth.Load(int3(p,0)).w
+#else
+Texture2D<float> depth:register(t3,space2);
+#define SURFACE_DEPTH(p) depth.Load(int3(p,0))
+#endif
+Texture2D<float4> normals:register(t4,space2);
+Texture2D<float4> oldSurface:register(t5,space2);
+SamplerState sampler0:register(s0,space2); SamplerState sampler1:register(s1,space2);
+SamplerState sampler2:register(s2,space2); SamplerState sampler3:register(s3,space2);
+SamplerState sampler4:register(s4,space2); SamplerState sampler5:register(s5,space2);
+cbuffer Settings:register(b0,space3)
+{
+    float4 projection,options,jitter,right,up,forward,oldRight,oldUp,oldForward,oldJitter;
+}
+float3 safeNormal(float3 n) { return n*rsqrt(max(dot(n,n),1e-12)); }
+struct Output
+{
+    float4 visibility:SV_Target0;
+#ifndef XBOX_AO
+    float4 surface:SV_Target1;
+#endif
+};
+Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
+{
+    int2 pixel=int2(position.xy),size=int2(round(1/options.xy));
+    float4 now=current.Load(int3(pixel,0));
+    float d=SURFACE_DEPTH(pixel);
+    float3 n=safeNormal(normals.Load(int3(pixel,0)).xyz);
+    float3 world=safeNormal(right.xyz*n.x+up.xyz*n.y+forward.xyz*n.z);
+    Output output;
+    output.visibility=now;
+    float zNow=projection.z/max(1-d,1e-7);
+#ifndef XBOX_AO
+    output.surface=float4(zNow,world);
+#endif
+    if(options.z==0 || d>=.999999) return output;
+#ifdef XBOX_AO
+    uint vw, vh;
+    velocity.GetDimensions(vw, vh);
+    int2 velPixel = clamp(int2(position.xy * float2(vw, vh) * options.xy), int2(0, 0), int2(vw, vh) - 1);
+    float4 motion=velocity.Load(int3(velPixel,0));
+    motion.z /= projection.w; // Previous clip W to positive eye-space Z.
+    if (motion.w == 0 && jitter.z > 0.5)
+    {
+        motion = float4(0, 0, zNow, 1);
+    }
+#else
+    float4 motion=velocity.Load(int3(pixel,0));
+#endif
+    float2 oldUV=uv-motion.xy+(oldJitter.xy-jitter.xy)*float2(.5,-.5);
+    if(motion.w==0 || any(oldUV<0) || any(oldUV>1)) return output;
+    float2 coord=oldUV/options.xy-.5;
+    int2 base=int2(floor(coord)); float2 f=frac(coord);
+    float oldAo=0, oldCount=0, total=0;
+    float3 oldBentSum=0;
+    [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x)
+    {
+        int2 q=base+int2(x,y);
+        if(any(q<0)||any(q>=size)) continue;
+        float4 surface=oldSurface.Load(int3(q,0));
+#ifdef XBOX_AO
+        float3 oldWorld=oldRight.xyz*surface.x+oldUp.xyz*surface.y+oldForward.xyz*surface.z;
+        surface=float4(projection.z/max(1-surface.w,1e-7),oldWorld);
+#endif
+        if(abs(surface.x-motion.z)>max(.08,motion.z*.045)||dot(surface.yzw,world)<.84) continue;
+        float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+        float4 tap=history.Load(int3(q,0));
+        float tapLen=length(tap.yzw);
+        float tapCount=clamp((tapLen-1.0)*128.0+1.0,1.0,256.0);
+        float3 tapBent=tapLen>1e-4?(tap.yzw/tapLen):n;
+        float3 bentW=oldRight.xyz*tapBent.x+oldUp.xyz*tapBent.y+oldForward.xyz*tapBent.z;
+        float3 bentCur=float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz));
+        oldAo+=tap.x*weight;
+        oldBentSum+=bentCur*weight;
+        oldCount+=tapCount*weight;
+        total+=weight;
+    }
+    if(total<.001) return output;
+    oldAo/=total;
+    oldCount/=total;
+    float3 oldBent=safeNormal(oldBentSum);
+    float m1=0,m2=0,cnt=0;
+    [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x)
+    {
+        int2 q=clamp(pixel+int2(x,y),0,size-1);
+        float z=projection.z/max(1-SURFACE_DEPTH(q),1e-7);
+        float3 tapNormal=safeNormal(normals.Load(int3(q,0)).xyz);
+        if(abs(z-zNow)>max(.08,zNow*.045)||dot(n,tapNormal)<.84) continue;
+        float tap=current.Load(int3(q,0)).x;
+        m1+=tap; m2+=tap*tap; cnt+=1;
+    }
+    float mean=cnt>0?m1/cnt:now.x;
+    float sigma=cnt>1?sqrt(max(m2/cnt-mean*mean,0)):0;
+    float motionPx=length(motion.xy/options.xy);
+    float motionFactor=saturate(motionPx*0.25);
+    // Keep clamping wide on static pixels so stochastic noise converges to ground truth,
+    // and tighten under motion to prevent disocclusion/trailing ghosting.
+    float staticPad=max(3.5*sigma,0.35);
+    float movingPad=max(2.0*sigma,0.07);
+    float pad=lerp(staticPad,movingPad,motionFactor);
+    float lo=saturate(mean-pad),hi=saturate(mean+pad);
+    float clampedAo=clamp(oldAo,lo,hi);
+    // If history diverged significantly past the safety band (e.g. a car drove past),
+    // shorten history so AO responds quickly to real dynamic occluder changes.
+    if(abs(clampedAo-oldAo)>0.04) oldCount=min(oldCount,12.0);
+    float maxCount=lerp(256.0,20.0,motionFactor);
+    float newCount=min(oldCount+1.0,maxCount);
+    float blend=(jitter.z>0.5 && motionPx<0.01 && oldCount>=160.0 && abs(clampedAo-oldAo)<=0.01) ? 1.0 : (1.0-1.0/newCount);
+    output.visibility.x=lerp(now.x,clampedAo,blend);
+    float3 nowBent=dot(now.yzw,now.yzw)>1e-4?normalize(now.yzw):n;
+    float3 bent=safeNormal(lerp(nowBent,oldBent,blend));
+    bent=dot(bent,n)>0?bent:n;
+    output.visibility.yzw=bent*(1.0+(newCount-1.0)/128.0);
+    return output;
+}

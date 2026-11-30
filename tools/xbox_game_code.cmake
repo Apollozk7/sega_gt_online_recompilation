@@ -1,0 +1,131 @@
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(RECOMPILATIONS_X86_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/x86" CACHE PATH
+    "Shared x86 translator and CPU runtime directory")
+set(x86 "${RECOMPILATIONS_X86_DIR}")
+set(xbe "${CMAKE_CURRENT_SOURCE_DIR}/original/default.xbe")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${xbe}")
+file(SHA256 "${xbe}" identity)
+if(NOT identity STREQUAL "612a55b9a7ed8e5c06490562f423dfafc19956ec4978be0a67d3c9dd18f0f237")
+    message(FATAL_ERROR "Expected the supported European default.xbe")
+endif()
+set(seed_file src/xbox/seeds.txt)
+set(last_chunk 63)
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(pages "${generated}/code_pages.cpp")
+foreach(i RANGE 0 ${last_chunk})
+    string(CONCAT padded "00" "${i}")
+    string(LENGTH "${padded}" length)
+    math(EXPR start "${length} - 3")
+    string(SUBSTRING "${padded}" ${start} 3 padded)
+    list(APPEND pages "${generated}/code_${padded}.cpp")
+endforeach()
+set(missing_seeds "${CMAKE_CURRENT_SOURCE_DIR}/../binaries/cache/missing_seeds.txt")
+file(GLOB observed_seeds CONFIGURE_DEPENDS "${missing_seeds}" "${CMAKE_CURRENT_SOURCE_DIR}/../binaries/missing_seeds.txt")
+add_custom_command(OUTPUT "${generated}/translation.stamp"
+    BYPRODUCTS ${pages}
+    COMMAND "${Python3_EXECUTABLE}" -B "${x86}/translate.py" "${xbe}" "${CMAKE_CURRENT_SOURCE_DIR}/${seed_file}" ${observed_seeds}
+        --native "${CMAKE_CURRENT_SOURCE_DIR}/src/xbox/native_services.cpp"
+        # Storage dialog result switch, including overwrite of a Studio-edited replay.
+        --callback-table 0xa97c0:0xa9800
+        --callback-table 0x2d3240:0x2d324c --callback-table 0x2d3250:0x2d335c --callback-table 0x2d3360:0x2d3378
+        --callback-table 0x2c0b30:0x2c0b3c
+        --callback-table 0xcfd64:0xcfd9c
+        --callback-table 0x11e0b0:0x11e0d0
+        --callback-table 0x5c638:0x5c70c
+        # Scene 3 button animation and menu phase switches in the original update.
+        --callback-table 0x72420:0x7243c --callback-table 0x72518:0x72544
+        # Scene controller dispatches the event from the selected main-menu mode.
+        --callback-table 0x6e2f0:0x6e324
+        # Storage menu draw: device kind, phase byte map and the five kind-specific panels.
+        --callback-table 0xa41e4:0xa41f8 --callback-table 0xa41f8:0xa420c --callback-table 0xa425c:0xa4270
+        # Career camera update indexes its mode byte table at 0x905e4.
+        --callback-table 0x905ac:0x905e4
+        # Quick Battle's two adjacent switch tables in the selector draw routine.
+        --callback-table 0x7be8c:0x7beb0 --callback-table 0x7beb0:0x7bed0
+        # Gathering selects grid, mission details or AT/MT drawing through the phase map at 0x97608.
+        --callback-table 0x975f4:0x97608
+        # Post-finish camera dispatch selects two authored course-node branches at 0x29dde.
+        --callback-table 0x2a3b4:0x2a3bc
+        # Camera dispatch at 0x174f4/0x175c6 and 0x15760 indexes three pointers per mode.
+        # The 44 records end where the ordinary replay mode list starts.
+        --callback-table 0x2e3978:0x2e3b88
+        # Quick Match draw at 0xea570 maps phases through sixteen bytes to four handlers.
+        --callback-table 0xea680:0xea690
+        # Network car selector draw uses four mode addresses and a six-way phase table.
+        --callback-table 0xae930:0xae958
+        --callback-table 0x4ffc0:0x4ffd4
+        # Network race settings dispatch six draw phases from 0x59a1f.
+        --callback-table 0x59ae4:0x59afc
+        # Ordinary post-finish replay director (0x18910) and its camera interface.
+        --callback-table 0x29af30:0x29af60
+        # Post-race replay draw thunk 0x122960 adjusts this and dispatches to 0x121ee0.
+        --callback-table 0x2bba54:0x2bba6c
+        # The ordinary post-finish header installs its update and draw interfaces at 0x143d83.
+        --callback-table 0x2bc770:0x2bc780
+        # Watch fleet parent phase switch and its manufacturer/car child interfaces.
+        --callback-table 0x8b804:0x8b834 --callback-table 0x2b41bc:0x2b41dc
+        # Official Event map interfaces installed by the career constructor and phase switch at 0x1366dd.
+        --callback-table 0x2bc518:0x2bc530 --callback-table 0x1376a4:0x1376fc --callback-table 0x1378fc:0x137910
+        # Four sprite modes in the Official race grid draw at 0xb3ed4.
+        --callback-table 0xb496c:0xb497c
+        # My Garage constructor 0xc5b50 installs three two-slot interfaces, including draw 0xc6250.
+        --callback-table 0x2b6c58:0x2b6c70
+        # My Garage update dispatches 25 phases through a 16-entry table at 0xc1017.
+        --callback-table 0xc2278:0xc22b8 --callback-table 0xc22d4:0xc22f0
+        # The corresponding draw at 0xc627c uses a ten-entry phase table.
+        --callback-table 0xc6554:0xc657c
+        # Original My Garage layout drawer selects one of six sprite record formats.
+        --callback-table 0xc094c:0xc0964
+        # Career car shop selects states 0..12 at 0x50677, including catalog creation.
+        --callback-table 0x50b4c:0x50b80
+        # The two shop teardown interfaces installed at 0x50610, used on return to the garage.
+        --callback-table 0x2a7000:0x2a7010
+        # Car catalog display selects one of seven draw branches at 0x504d5.
+        --callback-table 0x505ec:0x50608
+        # Manufacturer selector rendering, reached from Time Attack.
+        --callback-table 0x86e50:0x86e78
+        # Course-selector draw callback dispatches eight phases at 0x81b8d.
+        --callback-table 0x82778:0x82798
+        # Main course-selection update, including its confirmed selection phase.
+        --callback-table 0x81aec:0x81b2c
+        # Offline_race_parent_update dispatches its twelve race states here.
+        --callback-table 0x126544:0x126574
+        # Lamp glare and course sun-flare objects install paired update/draw interfaces.
+        --callback-table 0x2a6b60:0x2a6b80
+        # Race instrument cluster object constructed at 0xb74e9; draw is 0xb4980.
+        --callback-table 0x2b5e60:0x2b5e70
+        # Course renderer virtual methods; draw modes 3 through 10 switch at 0x2d431.
+        --callback-table 0x2a25e8:0x2a2600 --callback-table 0x2d688:0x2d6a8
+        # Camera mode selector at 0x15bf3, indexed by the 28 bytes at 0x15d20.
+        --callback-table 0x15d08:0x15d20
+        # Chronicle preview dispatches both original vehicle draw passes from this interface.
+        --callback-table 0x2a2708:0x2a2718
+        # Menu destination 6 selects one of sixteen entries at 0xdbff9.
+        --callback-table 0xdc26c:0xdc2ac
+        --callback-table 0x2b1888:0x2b18a0
+        # Six controller remap phases dispatched by the per-port update at 0x100f91.
+        --callback-table 0x1013f8:0x101410
+        # Options voice-mask setup installs the two 24-slot Xbox voice interfaces
+        # through 0x2c7b68 and 0x2c7bf0. Both dispatch on entry to row 12.
+        --callback-table 0x2c7b70:0x2c7bd0 --callback-table 0x2c7bf8:0x2c7c58
+        # Sofdec installs these seven interfaces from the pointer array at 0x2c6004.
+        --callback-table 0x2c6fc4:0x2c6ffc --callback-table 0x2c6f7c:0x2c6fc4
+        --callback-table 0x2c6ee0:0x2c6f18 --callback-table 0x2c6ea8:0x2c6ee0
+        --callback-table 0x2c6e54:0x2c6e8c --callback-table 0x2c6e1c:0x2c6e54
+        --callback-table 0x2c6ca8:0x2c6ce0
+        # Opening-movie bit decoder: 9-bit prefixes index bytes at 0x1c7014.
+        --callback-table 0x1c6d7c:0x1c7014
+        # MovieCtrlSeq virtual methods, including the destructor called on Start.
+        --callback-table 0x2b6a18:0x2b6a28
+        # Car Information overlay interfaces (installed parts, event eligibility and coordinator, including vtordisp thunk 0x5fe80 -> 0x5f4e0).
+        --callback-table 0x2b2708:0x2b2720 --callback-table 0x2b2738:0x2b2768
+        --code-sections .text,D3D,D3DX,XGRPH,DSOUND,WMADEC,PSFD00,PSFD_I,PSFD_B,PSFD_P,XONLINE,XNET,XPP --out "${generated}"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${generated}/translation.stamp"
+    DEPENDS "${xbe}" ${seed_file} src/xbox/native_services.cpp "${CMAKE_CURRENT_LIST_FILE}" "${x86}/translate.py" ${observed_seeds} VERBATIM)
+add_custom_target(translate DEPENDS "${generated}/translation.stamp")
+add_library(translated STATIC src/xbox/guest_stops.cpp ${pages} "${x86}/cpu.cpp")
+add_dependencies(translated translate)
+target_compile_definitions(translated PUBLIC X86_MMIO_PAGE=0xfef00000u)
+target_include_directories(translated PUBLIC "${x86}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(translated PRIVATE /MP4 /bigobj /Ob1 /W0)
+target_compile_features(translated PRIVATE cxx_std_20)

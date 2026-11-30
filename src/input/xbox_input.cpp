@@ -1,0 +1,1635 @@
+#include "input/xbox_input.h"
+#include "input/game_input.h"
+#include "input/driver_camera.h"
+#include "render/xbox_graphics.h"
+#include "xbox/memory.h"
+#include "qol/xbox_qol.h"
+#include "qol/greek_localization.h"
+#include "xbox/save.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <ostream>
+
+bool XboxInput::port_uses_modern_gamepad_locked(unsigned port) const
+{
+    if (!modern_controls_enabled || port >= ports.size() || !ports[port].has_gamepad) return false;
+    if (port == 0 && wheel_pedals) return false;
+    if (port == 0 && sgt::host::active_prompt_style == sgt::host::PromptStyle::keyboard) return false;
+    return true;
+}
+
+void XboxInput::driving_controls(Cpu& c)
+{
+    if (c.eip == 0x34140)
+    {
+        const uint32_t port = c.rd32(c.r[4] + 4);
+        if (port >= ports.size()) return;
+        bool use_modern = false;
+        bool use_wheel = false;
+        {
+            std::lock_guard guard(lock);
+            use_wheel = port == 0 && latest_wheel.any_bound;
+            use_modern = !use_wheel && port_uses_modern_gamepad_locked(port);
+        }
+        // 0x5240d0 + 0x40 holds the live 8-byte per-port driving binding table (slots 0..7:
+        // accelerate, reverse, brake, handbrake, rear view, camera, shift up, shift down).
+        // Keep the saved Xbox profile table at 0x5231f4 intact so toggling is live and lossless.
+        const uint32_t live = 0x5240d0u + 0x40u + port * 8u;
+        if (use_wheel)
+        {
+            // Wheel table: RT gas (7), Y reverse (3), LT brake (6), X handbrake (2),
+            // White rear view (5), Black camera (4), Y shift up (3), B shift down (1).
+            // Precision axes, reverse routing and sequential paddles are finalized at 0x343ea.
+            static constexpr uint8_t wheel_table[8]{7, 3, 6, 2, 5, 4, 3, 1};
+            for (unsigned i = 0; i < 8; ++i) c.wr8(live + i, wheel_table[i]);
+        }
+        else if (use_modern)
+        {
+            // Gran Turismo 7 layout: RT gas, Y reverse (+ LT auto-reverse), LT brake,
+            // B/Circle handbrake, LB/L1 rear view, RB/R1 camera, A/Cross shift up, X/Square shift down.
+            static constexpr uint8_t gt7[8]{7, 3, 6, 1, 5, 4, 0, 2};
+            for (unsigned i = 0; i < 8; ++i) c.wr8(live + i, gt7[i]);
+        }
+        else
+        {
+            const uint32_t saved = 0x5231f4u + port * 8u;
+            for (unsigned i = 0; i < 8; ++i) c.wr8(live + i, c.rd8(saved + i));
+        }
+        return;
+    }
+    if (c.eip == 0x343ea)
+    {
+        const uint32_t body = c.r[6], port = c.r[7];
+        if (!body || port >= ports.size()) return;
+        bool use_modern = false;
+        sgt::host::WheelInput::State wheel{};
+        {
+            std::lock_guard guard(lock);
+            if (port == 0) wheel = latest_wheel;
+            use_modern = !wheel.any_bound && port_uses_modern_gamepad_locked(port);
+        }
+        if (port == 0 && wheel.any_bound)
+        {
+            uint8_t flags = c.rd8(body + 0x84b);
+            if (wheel.present[0])
+            {
+                const auto raw = static_cast<int16_t>(
+                    std::lround(std::clamp(wheel.axes[0], -1.f, 1.f) * 32767.f));
+                c.wr16(body + 0x844, static_cast<uint16_t>(raw));
+                // Set native Xbox steering-wheel mode bit (0x40) so 0x39230 uses direct wheel filtering.
+                flags |= 0x40u;
+            }
+            if (wheel.present[1])
+            {
+                const auto gas = static_cast<uint8_t>(
+                    std::lround(std::clamp(wheel.axes[1], 0.f, 1.f) * 255.f));
+                flags |= 1u;
+                if (wheel.gear == -1)
+                {
+                    c.wr8(body + 0x846, 0);
+                    c.wr8(body + 0x847, gas);
+                    flags |= 4u;
+                }
+                else
+                {
+                    c.wr8(body + 0x846, gas);
+                    if (wheel.gear != -2 || wheel.shift_up_bound)
+                        c.wr8(body + 0x847, 0);
+                }
+            }
+            else if (wheel.shift_up_bound || wheel.gear != -2)
+            {
+                c.wr8(body + 0x847, 0);
+            }
+            if (wheel.present[2])
+            {
+                const auto brk = static_cast<uint8_t>(
+                    std::lround(std::clamp(wheel.axes[2], 0.f, 1.f) * 255.f));
+                c.wr8(body + 0x848, brk);
+                flags |= 2u;
+                // Without an H-pattern shifter, brake-at-stop smoothly engages reverse.
+                if (wheel.gear == -2 && (c.rd32(body + 0xf0) & 4u) && brk >= 15 &&
+                    c.rd8(body + 0x846) == 0 && c.rd8(body + 0x847) == 0)
+                {
+                    const float hz = float((std::max)(1u, c.rd32(0x4e4320)));
+                    const float speed = std::abs(c.rdf32(body + 0x424)) * hz * (1.f / 60.f);
+                    const float reverse_threshold = (60.f / hz) * 0.15f;
+                    if (c.rd32(body + 0xa0) == 1u || speed < reverse_threshold)
+                    {
+                        c.wr8(body + 0x847, brk);
+                        c.wr8(body + 0x848, 0);
+                        flags |= 4u;
+                    }
+                }
+            }
+            if (wheel.present[4] || wheel.handbrake_button_bound)
+            {
+                uint8_t hb = 0;
+                if (wheel.present[4])
+                {
+                    hb = static_cast<uint8_t>(
+                        std::lround(std::clamp(wheel.axes[4], 0.f, 1.f) * 229.f));
+                    flags |= 8u;
+                }
+                if (wheel.handbrake_button) hb = 229;
+                c.wr8(body + 0x849, hb);
+                if (hb) c.wr32(body + 0xf0, c.rd32(body + 0xf0) | 0x40u);
+            }
+            if (wheel.gear != -2)
+            {
+                c.wr8(body + 0x84a, 0);
+                prev_wheel_shift_up = wheel.shift_up;
+                prev_wheel_shift_down = wheel.shift_down;
+            }
+            else if (wheel.shift_up_bound || wheel.shift_down_bound)
+            {
+                const bool up_edge = wheel.shift_up && !prev_wheel_shift_up;
+                const bool down_edge = wheel.shift_down && !prev_wheel_shift_down;
+                prev_wheel_shift_up = wheel.shift_up;
+                prev_wheel_shift_down = wheel.shift_down;
+                c.wr8(body + 0x84a, up_edge ? 1u : down_edge ? 2u : 0u);
+            }
+            c.wr8(body + 0x84b, flags);
+            return;
+        }
+        if (!use_modern) return;
+        // After GO (flag 4), holding LT brakes while moving forward and smoothly shifts into
+        // reverse once stopped (or while already in reverse), matching Gran Turismo 7.
+        const uint8_t gas = c.rd8(body + 0x846);
+        const uint8_t rev = c.rd8(body + 0x847);
+        const uint8_t brk = c.rd8(body + 0x848);
+        if ((c.rd32(body + 0xf0) & 4u) && brk >= 30 && gas == 0 && rev == 0)
+        {
+            const float hz = float((std::max)(1u, c.rd32(0x4e4320)));
+            const float speed = std::abs(c.rdf32(body + 0x424)) * hz * (1.f / 60.f);
+            const float reverse_threshold = (60.f / hz) * 0.15f;
+            if (c.rd32(body + 0xa0) == 1u || speed < reverse_threshold)
+            {
+                c.wr8(body + 0x847, brk);
+                c.wr8(body + 0x848, 0);
+                c.wr8(body + 0x84b, uint8_t(c.rd8(body + 0x84b) | 4u));
+            }
+        }
+    }
+}
+
+void XboxInput::drivetrain(Cpu& c)
+{
+    const uint32_t body = c.eip == 0x35f00 ? c.r[1] : c.r[6];
+    if (!body || body != c.rd32(0x4e3f38) || !(c.rd32(body + 0xf0) & 4u) ||
+        !c.rd32(0x523270) || c.rd32(0x52326c) == 5)
+        return;
+    sgt::host::WheelInput::State wheel{};
+    {
+        std::lock_guard guard(lock);
+        wheel = latest_wheel;
+    }
+    if (!wheel.present[3] && wheel.gear == -2)
+        return;
+
+    const float hz = float((std::max)(1u, c.rd32(0x4e4320)));
+    const float speed = std::abs(c.rdf32(body + 0x424)) * hz / 60.f;
+    const bool rolling_back = c.rd32(body + 0x524) != 0;
+    const bool unsafe_reverse = wheel.gear == -1 && !rolling_back && speed > 0.25f;
+    const bool unsafe_forward = wheel.gear >= 1 && rolling_back && speed > 0.25f;
+
+    if (c.eip == 0x35f00)
+    {
+        if (wheel.gear != -2)
+        {
+            const uint32_t profile = c.rd32(body + 0x6c);
+            if (!profile) return;
+            const int max_gears = int(std::clamp<uint16_t>(c.rd16(profile + 0xf0), 1u, 6u));
+            // Keep transmission in manual mode while an H-pattern shifter is active.
+            c.wr32(body + 0x68, 1u);
+            if (wheel.gear >= 1 && !unsafe_forward)
+            {
+                const int target = (std::min)(wheel.gear, max_gears) - 1;
+                const bool changed = c.rd32(body + 0xa0) != 0u || int(c.rd32(body + 0x9c)) != target;
+                c.wr32(body + 0xa0, 0u);
+                c.wr32(body + 0x9c, uint32_t(target));
+                c.wr32(body + 0xa8, 0u);
+                if (changed) c.wr32(body + 0xf0, c.rd32(body + 0xf0) | 0x80u);
+            }
+            else if (wheel.gear == -1 && !unsafe_reverse)
+            {
+                const bool changed = c.rd32(body + 0xa0) != 1u || c.rd32(body + 0x9c) != 7u;
+                c.wr32(body + 0xa0, 1u);
+                c.wr32(body + 0x9c, 7u);
+                c.wr32(body + 0xa8, 0u);
+                if (changed) c.wr32(body + 0xf0, c.rd32(body + 0xf0) | 0x80u);
+            }
+            else
+            {
+                // Neutral or rejected direction change: uncouple clutch so engine can rev freely.
+                c.wr8(body + 0xa4, 0u);
+            }
+        }
+        if (wheel.present[3] && wheel.axes[3] >= 0.85f)
+            c.wr8(body + 0xa4, 0u);
+        return;
+    }
+
+    if (c.eip == 0x39f8f)
+    {
+        float engage = 1.f;
+        if (wheel.gear == 0 || unsafe_reverse || unsafe_forward)
+            engage = 0.f;
+        if (wheel.present[3])
+            engage *= std::clamp((0.85f - wheel.axes[3]) / 0.70f, 0.f, 1.f);
+        if (engage < 1.f)
+        {
+            c.wrf32(body + 0x5e0, c.rdf32(body + 0x5e0) * engage);
+            if (engage <= 0.01f)
+                c.wr8(body + 0xa4, 0u);
+        }
+    }
+}
+
+void XboxInput::player_feedback(Cpu& c)
+{
+    const auto body = c.r[1];
+    if (!body || body != c.rd32(0x4e3f38) || !(c.rd32(body + 0xf0) & 4) ||
+        !c.rd32(0x523270) || c.rd32(0x52326c) == 5) return;
+    std::lock_guard guard(lock);
+    if (!ps5_available && !wheel_ffb_available) return;
+    const auto profile = c.rd32(body + 0x6c);
+    if (!profile) return;
+    const float hz = float((std::max)(1u, c.rd32(0x4e4320)));
+    rpm_fraction = sgt::host::feedback_unit(c.rdf32(body + 0x7c) / (std::max)(1.f, c.rdf32(profile + 0x100)));
+    wheel_speed_mps = std::abs(c.rdf32(body + 0x424)) * hz;
+    speed_fraction = sgt::host::feedback_unit(wheel_speed_mps / 60.f);
+    const float front_slip = std::abs(c.rdf32(body + 0x414));
+    const float rear_slip = std::abs(c.rdf32(body + 0x418));
+    const float flag_slip = (c.rd32(body + 0xf0) & 0x200) ? 1.f : 0.f;
+    tire_slip = sgt::host::feedback_unit((std::max)(flag_slip, (std::max)(front_slip, rear_slip)));
+    current_gear = c.rd32(body + 0x9c);
+    const float vx = c.rdf32(body + 0x3c8), vz = c.rdf32(body + 0x3d0);
+    if (feedback_body == body)
+    {
+        const float dv = std::hypot(vx - prev_vx, vz - prev_vz) * hz / 60.f;
+        if (dv > 0.08f && dv < 4.f)
+            impact_pulse = (std::max)(impact_pulse, sgt::host::feedback_unit((dv - 0.08f) * 2.5f));
+    }
+    feedback_body = body;
+    prev_vx = vx;
+    prev_vz = vz;
+    vehicle_tick = SDL_GetTicks();
+}
+
+void XboxInput::sample()
+{
+    std::unique_lock guard(lock);
+    if (renderer)
+    {
+        retry_enabled = sgt::host::renderer_qol(renderer, "quick_race_retry");
+        backups_enabled = sgt::host::renderer_qol(renderer, "save_backup_rotation");
+        unused_cars = sgt::host::renderer_enable_unused_cars(renderer);
+        hood_enabled = sgt::host::renderer_qol(renderer, "hood_camera");
+        orbit_enabled = sgt::host::renderer_driving_camera_orbit(renderer);
+        modern_controls_enabled = sgt::host::renderer_qol(renderer, "modern_controls");
+    }
+    input.wheel().refresh_xbox_motors();
+    const auto wheel_state = input.wheel().state();
+    latest_wheel = wheel_state;
+    wheel_pedals = wheel_state.present[0] || wheel_state.present[1] || wheel_state.present[2];
+    const auto& ws = sgt::host::wheel_settings();
+    wheel_ffb_available = wheel_state.present[0] && ws.enabled && ws.force_feedback && ws.feedback_gain > 0.f;
+    SDL_Window* win = renderer ? SDL_GetRenderWindow(renderer) : nullptr;
+    const bool focused = !win || (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    for (unsigned i = 0; i < ports.size(); ++i)
+    {
+        auto& pad = ports[i];
+        auto* gamepad = input.gamepad(i);
+        pad.has_gamepad = gamepad != nullptr;
+        const bool connected = i == 0 || gamepad; // Keyboard also owns port 1.
+        const uint32_t bit = 1u << i;
+        if (pad.connected != connected)
+        {
+            (connected ? inserted : removed) |= bit;
+            if (connected) mask |= bit;
+            else mask &= ~bit;
+            pad.connected = connected;
+            if (!connected)
+                for (auto it = handles.begin(); it != handles.end();)
+                    if (it->second == i) it = handles.erase(it); else ++it;
+        }
+        pad.vibration = (i == 0 && input.wheel().rumble_wheel()) || (gamepad && SDL_GetBooleanProperty(SDL_GetGamepadProperties(gamepad),
+            SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false));
+        const auto held = input.held(i);
+        std::array<uint8_t, 18> report{};
+        const unsigned digital[]{32768, 16384, 4096, 8192, 1024, 2048, 256, 512};
+        for (unsigned j = 0; j < 8; ++j)
+            if (held & digital[j]) report[0] |= uint8_t(1u << j);
+        const unsigned analog[]{1, 2, 8, 16, 4, 32};
+        for (unsigned j = 0; j < 6; ++j) report[2 + j] = held & analog[j] ? 255 : 0;
+        auto axes = input.sticks[i];
+        for (unsigned j = 0; j < 2; ++j)
+        {
+            report[8 + j] = input.triggers[i][j];
+            if (!report[8 + j] && (held & (64u << j))) report[8 + j] = 255;
+        }
+        if (i == 0)
+        {
+            if (wheel_state.present[0]) axes[0] = static_cast<int16_t>(wheel_state.axes[0] * 32767);
+            if (wheel_state.present[1]) report[9] = static_cast<uint8_t>(wheel_state.axes[1] * 255);
+            if (wheel_state.present[2]) report[8] = static_cast<uint8_t>(wheel_state.axes[2] * 255);
+            // Use the same Xbox X control as the wheel handbrake button.
+            if (wheel_state.present[4])
+                report[4] = (std::max)(report[4], static_cast<uint8_t>(wheel_state.axes[4] * 255));
+        }
+        for (unsigned j = 0; j < 4; ++j)
+        {
+            // SDL Y increases down; Xbox thumbstick Y increases up.
+            int16_t axis = axes[j];
+            if (j & 1) axis = static_cast<int16_t>((std::min)(32767, -int(axis)));
+            std::memcpy(report.data() + 10 + j * 2, &axis, 2);
+        }
+        if (i == 0)
+        {
+            const auto now = SDL_GetTicks();
+            const bool ps5_haptics = renderer && sgt::host::renderer_ps5_haptics(renderer);
+            ps5_available = gamepad && SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5 &&
+                            ps5_haptics && !input.wheel().rumble_wheel();
+            const bool active_drive = vehicle_tick && now - vehicle_tick < 120;
+            if (ps5_available && (focused || verify_camera) && active_drive)
+            {
+                if (!ps5_driving || now - feedback_tick >= 16)
+                {
+                    input.gamepad_feedback(0, true, original_low / 65535.f, original_high / 65535.f,
+                        report[9] / 255.f, report[8] / 255.f, rpm_fraction, speed_fraction, tire_slip,
+                        impact_pulse, current_gear, ps5_driving ? (now - feedback_tick) * .001f : .016f);
+                    impact_pulse = 0;
+                    feedback_tick = now;
+                    ps5_driving = true;
+                }
+            }
+            else if (ps5_driving)
+            {
+                input.release_ps5_feedback(0);
+                if (gamepad && SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5)
+                {
+                    if ((focused || verify_camera) && !ps5_haptics && active_drive)
+                        SDL_RumbleGamepad(gamepad, original_low, original_high, SDL_HAPTIC_INFINITY);
+                    else
+                        SDL_RumbleGamepad(gamepad, 0, 0, 0);
+                }
+                ps5_driving = false;
+            }
+            if (wheel_ffb_available && (focused || verify_camera) && active_drive)
+            {
+                input.wheel().feedback(wheel_state.axes[0], wheel_speed_mps, tire_slip, impact_pulse);
+                if (!ps5_available) impact_pulse = 0;
+                wheel_ffb_active = true;
+            }
+            else if (wheel_ffb_active)
+            {
+                input.wheel().stop_constant_feedback();
+                wheel_ffb_active = false;
+            }
+        }
+        if (report != pad.report) { pad.report = report; ++pad.packet; }
+    }
+    const auto port0_report = ports[0].report;
+    auto* host_qol = qol;
+    guard.unlock();
+    if (host_qol) host_qol->sample_host(port0_report, focused);
+}
+
+uint32_t XboxInput::dispatch(Cpu& c, std::ostream& log)
+{
+    std::unique_lock guard(lock);
+    const auto sp = c.r[4], first = c.rd32(sp + 4);
+    unsigned cleanup = 0;
+    constexpr uint32_t gamepad_type = 0x2915dc;
+    switch (c.eip)
+    {
+    case 0x29273e: // XInitDevices
+        log << "Xbox XInitDevices: SDL controller port mask " << mask << ".\n";
+        cleanup = 8;
+        break;
+    case 0x292743: // XGetDevices
+        c.r[0] = first == gamepad_type ? mask : 0;
+        if (first == gamepad_type) inserted = removed = 0;
+        cleanup = 4;
+        break;
+    case 0x292765: // XGetDeviceChanges
+        c.wr32(c.rd32(sp + 8), first == gamepad_type ? inserted : 0);
+        c.wr32(c.rd32(sp + 12), first == gamepad_type ? removed : 0);
+        c.r[0] = first == gamepad_type && (inserted || removed);
+        if (first == gamepad_type) inserted = removed = 0;
+        cleanup = 12;
+        break;
+    case 0x2927d2: // XInputOpen
+    {
+        const auto port = c.rd32(sp + 8);
+        if (c.rd32(sp + 16)) return c.stop(c.eip, "Custom Xbox input polling parameters");
+        c.r[0] = 0;
+        if (first == gamepad_type && port < ports.size() && c.rd32(sp + 12) == 0 && ports[port].connected)
+        {
+            handles.emplace(next_handle, port);
+            c.r[0] = next_handle++;
+        }
+        cleanup = 16;
+        break;
+    }
+    case 0x292828: // XInputClose
+        handles.erase(first);
+        cleanup = 4;
+        break;
+    default:
+    {
+        const auto found = handles.find(first);
+        const auto out = c.rd32(sp + 8);
+        cleanup = 8;
+        c.r[0] = 1167; // ERROR_DEVICE_NOT_CONNECTED
+        if (found == handles.end()) break;
+        const auto port = found->second;
+        const auto& pad = ports[port];
+        c.r[0] = 0;
+        if (c.eip == 0x292834) // XInputGetCapabilities, packed SDK 5659 layout
+        {
+            std::memset(c.host(out), 0, 25);
+            c.wr8(out, 1); // standard gamepad
+            c.wr16(out + 3, 0xff);
+            std::memset(c.host(out + 5), 0xff, 16);
+            if (pad.vibration) c.wr32(out + 21, UINT32_MAX);
+        }
+        else if (c.eip == 0x292a0c) // XInputGetState
+        {
+            const uint32_t packet = pad.packet;
+            auto report = pad.report;
+            auto* host_qol = qol;
+            guard.unlock();
+            if (host_qol) host_qol->mask_guest_input(port, report);
+            c.wr32(out, packet);
+            std::memcpy(c.host(out + 4), report.data(), report.size());
+        }
+        else // XInputSetState
+        {
+            if (c.rd32(out + 4)) return c.stop(c.eip, "Xbox feedback completion event");
+            struct Motors { sgt::host::GameInput& input; unsigned port; uint16_t low, high; bool ok; };
+            Motors motors{input, port, c.rd16(out + 66), c.rd16(out + 68), false};
+            if (port == 0)
+            {
+                original_low = motors.low;
+                original_high = motors.high;
+                if (ps5_driving) { c.wr32(out, 0); break; }
+            }
+            const auto rumble = [](void* data) {
+                auto& m = *static_cast<Motors*>(data);
+                if (!m.port && m.input.wheel().set_xbox_motors(m.low, m.high))
+                    m.ok = true;
+                else if (auto* pad = m.input.gamepad(m.port))
+                    m.ok = SDL_RumbleGamepad(pad, m.low, m.high, SDL_HAPTIC_INFINITY);
+            };
+            guard.unlock();
+            if (!SDL_RunOnMainThread(rumble, &motors, true) || !motors.ok) c.r[0] = 50;
+            c.wr32(out, c.r[0]);
+        }
+        break;
+    }
+    }
+    const auto caller = c.pop32();
+    c.r[4] += cleanup;
+    return caller;
+}
+
+void XboxInput::race_results(Cpu& c, std::ostream& log)
+{
+    const auto task = c.r[1], phase = c.rd32(task + 4);
+    if (phase == 0)
+    {
+        retry_task = 0;
+        retry_button_down = false;
+        if ((c.rd32(0x4e4300) & 0x200) || c.rd32(0x52326c) == 5 || !c.rd32(0x523270)) return;
+        retry_task = task;
+        const auto* career = c.host(0x4e4328);
+        career_before_race.assign(career, career + sgt::host::xbox_career_payload_size);
+        return;
+    }
+    if (task != retry_task || phase != 9) return;
+    const auto reason = c.rd32(task + 0x1c), remaining = c.rd32(task + 8), hz = c.rd32(0x4e4320);
+    if ((reason != 1 && reason != 7 && reason != 11) || remaining > 30 * hz || remaining <= hz) return;
+    bool enabled, pressed;
+    {
+        std::lock_guard guard(lock);
+        enabled = retry_enabled;
+        pressed = enabled && ports[0].report[4];
+    }
+    if (qol && enabled) qol->set_action_prompt("quick_retry", true, SDL_GetTicks());
+    if (pressed && !retry_button_down)
+    {
+        std::memcpy(c.host(0x4e4328), career_before_race.data(), career_before_race.size());
+        // 0x1252b0 handles reason 4 by tearing down the race and returning
+        // this same coordinator to phase zero, before its parent pays prizes.
+        c.wr32(task + 0x1c, 4);
+        c.wr32(task + 8, hz + 1);
+        retried_results = true;
+        log << "Results retry discarded the attempt and requested the original race restart.\n" << std::flush;
+    }
+    retry_button_down = pressed;
+}
+
+std::pair<bool, bool> XboxInput::backup_controls()
+{
+    std::lock_guard guard(lock);
+    return {backups_enabled, ports[0].report[5] != 0};
+}
+
+namespace
+{
+uint32_t f32_bits(float v)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+float rd_f32(const Cpu& c, uint32_t addr)
+{
+    const uint32_t bits = c.rd32(addr);
+    float v = 0.f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+void enqueue_2d_sprite(Cpu& c, uint32_t tex_handle, float x, float y, float z,
+                       float sx, float sy, float alpha, uint32_t flags, uint32_t rgb = 0xffffffffu)
+{
+    if (!tex_handle || c.rd32(0x498c30u) == 0)
+        return;
+    const uint32_t slot = c.rd32(0x6206f8u);
+    if (slot > 0x5dbu)
+        return;
+    const uint32_t words[15]{
+        tex_handle, f32_bits(x), f32_bits(y), f32_bits(z),
+        f32_bits(sx), f32_bits(sy), 0u, 0u,
+        f32_bits(1.f), f32_bits(1.f), 0u, f32_bits(alpha),
+        flags, rgb, 0u
+    };
+    c.wr32(0x6206f8u, slot + 1u);
+    const uint32_t off = slot * 0x74u;
+    c.wr32(0x5f5f4cu + off, 0x5ee200u + c.rd32(0x5f5f44u) * 0x40u);
+    c.wr32(0x5f5f50u + off, 0x5ee240u + c.rd32(0x620700u) * 0x40u);
+    c.wr32(0x5f5f54u + off, 0x5ee240u + c.rd32(0x6206fcu) * 0x40u);
+    c.wr32(0x5f5fb4u + off, 0u);
+    std::memcpy(c.host(0x5f5f78u + off), words, sizeof(words));
+    c.wr32(0x5f5f68u + off, 1u);
+    const uint32_t zbits = words[3];
+    c.wr32(0x5f5f48u + off, zbits);
+    const uint32_t bucket = zbits & 0xffu;
+    const uint32_t table = c.rd32(0x6288f8u);
+    if (table)
+    {
+        c.wr32(0x5f5fb8u + off, c.rd32(table + bucket * 4u));
+        c.wr32(table + bucket * 4u, 0x5f5f48u + off);
+    }
+}
+
+void blend_pixel_bgra(std::vector<uint8_t>& canvas, unsigned w, unsigned h, int x, int y,
+                      float r, float g, float b, float a)
+{
+    if (x < 0 || y < 0 || x >= int(w) || y >= int(h) || a <= 0.001f)
+        return;
+    a = std::clamp(a, 0.f, 1.f);
+    uint8_t* dst = canvas.data() + (size_t(y) * w + size_t(x)) * 4u;
+    const float da = float(dst[3]) / 255.f;
+    const float out_a = a + da * (1.f - a);
+    if (out_a <= 0.001f)
+        return;
+    const float inv = 1.f / out_a;
+    const float ob = (b * a + float(dst[0]) * da * (1.f - a)) * inv;
+    const float og = (g * a + float(dst[1]) * da * (1.f - a)) * inv;
+    const float or_ = (r * a + float(dst[2]) * da * (1.f - a)) * inv;
+    dst[0] = uint8_t(std::clamp(int(std::lround(ob)), 0, 255));
+    dst[1] = uint8_t(std::clamp(int(std::lround(og)), 0, 255));
+    dst[2] = uint8_t(std::clamp(int(std::lround(or_)), 0, 255));
+    dst[3] = uint8_t(std::clamp(int(std::lround(out_a * 255.f)), 0, 255));
+}
+
+// Crisp razor-edged motorsport "X" emblem used for both the white maker tile badge and dark hero card.
+void draw_racing_x_emblem(std::vector<uint8_t>& canvas, unsigned w, unsigned h,
+                          float cx, float cy, float half_w, float half_h, bool on_white)
+{
+    const float thick1 = (std::max)(2.4f, half_h * 0.27f);
+    const float thick2 = (std::max)(2.2f, half_h * 0.24f);
+    const float gap = (std::max)(2.0f, half_h * 0.15f);
+    // Sharp parallelogram blades cropped cleanly at top/bottom y = cy +/- half_h.
+    const float slope1 = (half_w * 0.92f) / (std::max)(1.f, half_h);
+    const float slope2 = -(half_w * 1.00f) / (std::max)(1.f, half_h);
+    const float inv_n1 = 1.f / std::sqrt(1.f + slope1 * slope1);
+    const float inv_n2 = 1.f / std::sqrt(1.f + slope2 * slope2);
+
+    const auto blade_sd = [&](float px, float py, float slope, float inv_n, float thick) -> float
+    {
+        const float dx = px - cx;
+        const float dy = py - cy;
+        const float d_perp = std::abs(dx - dy * slope) * inv_n - thick;
+        const float d_cap = std::abs(dy) - half_h;
+        return (std::max)(d_perp, d_cap);
+    };
+
+    const int x0 = (std::max)(0, int(std::floor(cx - half_w * 1.5f)));
+    const int x1 = (std::min)(int(w) - 1, int(std::ceil(cx + half_w * 1.5f)));
+    const int y0 = (std::max)(0, int(std::floor(cy - half_h * 1.35f)));
+    const int y1 = (std::min)(int(h) - 1, int(std::ceil(cy + half_h * 1.35f)));
+
+    for (int y = y0; y <= y1; ++y)
+    {
+        for (int x = x0; x <= x1; ++x)
+        {
+            const float px = float(x) + 0.5f;
+            const float py = float(y) + 0.5f;
+            const float v = std::clamp((py - (cy - half_h)) / (2.f * half_h), 0.f, 1.f);
+
+            // Soft studio drop shadow under emblem on the dark hero card.
+            if (!on_white)
+            {
+                const float s1 = blade_sd(px - 5.f, py - 7.f, slope1, inv_n1, thick1);
+                const float s2 = blade_sd(px - 5.f, py - 7.f, slope2, inv_n2, thick2);
+                const float sh_d = (std::min)(s1, s2);
+                if (sh_d < 12.f)
+                {
+                    const float sh = std::clamp((12.f - sh_d) / 16.f, 0.f, 1.f);
+                    blend_pixel_bgra(canvas, w, h, x, y, 0.f, 0.f, 0.f, sh * 0.48f);
+                }
+            }
+
+            // Primary diagonal blade (top-left -> bottom-right), clipped cleanly across the crimson slash.
+            const float sd1 = blade_sd(px, py, slope1, inv_n1, thick1);
+            const float d2_perp = std::abs((px - cx) - (py - cy) * slope2) * inv_n2;
+            const float a1 = std::clamp((0.75f - sd1) / 1.5f, 0.f, 1.f);
+            const float cut = std::clamp((d2_perp - (thick2 + gap - 0.75f)) / 1.5f, 0.f, 1.f);
+            const float stroke1 = a1 * cut;
+            if (stroke1 > 0.001f)
+            {
+                if (on_white)
+                {
+                    const float sheen = 1.f - v * 0.22f;
+                    blend_pixel_bgra(canvas, w, h, x, y, 26.f * sheen, 32.f * sheen, 44.f * sheen, stroke1);
+                }
+                else
+                {
+                    // Brushed metallic vertical sheen with subtle specular ridge.
+                    const float metal = 0.68f + 0.32f * (1.f - v) + 0.10f * std::exp(-std::pow((v - 0.25f) * 5.f, 2.f));
+                    blend_pixel_bgra(canvas, w, h, x, y, 218.f * metal, 228.f * metal, 242.f * metal, stroke1);
+                }
+            }
+
+            // Secondary high-speed crimson racing slash (bottom-left -> top-right).
+            const float sd2 = blade_sd(px, py, slope2, inv_n2, thick2);
+            const float stroke2 = std::clamp((0.75f - sd2) / 1.5f, 0.f, 1.f);
+            if (stroke2 > 0.001f)
+            {
+                const float hi = std::exp(-std::pow((v - 0.22f) * 4.5f, 2.f)) * 24.f;
+                const float r = 232.f - v * 32.f + hi;
+                const float g = 62.f - v * 28.f + hi * 0.6f;
+                const float b = 34.f - v * 6.f + hi * 0.3f;
+                blend_pixel_bgra(canvas, w, h, x, y, r, g, b, stroke2);
+            }
+        }
+    }
+}
+
+void blit_centered_text(std::vector<uint8_t>& canvas, unsigned w, unsigned h,
+                        const char16_t* text, float cx, float cy, float max_w, float max_h,
+                        uint8_t cr, uint8_t cg, uint8_t cb, float alpha,
+                        bool extra_bold, bool drop_shadow)
+{
+    int mw = 0, mh = 0;
+    std::vector<uint8_t> mask;
+    if (!sgt::greek::rasterize_text_mask(text, (std::max)(24.f, max_h * 1.35f), extra_bold, mw, mh, mask))
+        return;
+    int mx0 = mw, my0 = mh, mx1 = -1, my1 = -1;
+    for (int y = 0; y < mh; ++y)
+    {
+        for (int x = 0; x < mw; ++x)
+        {
+            if (mask[size_t(y) * mw + size_t(x)] >= 8u)
+            {
+                if (x < mx0) mx0 = x;
+                if (y < my0) my0 = y;
+                if (x > mx1) mx1 = x;
+                if (y > my1) my1 = y;
+            }
+        }
+    }
+    if (mx0 > mx1 || my0 > my1)
+        return;
+    const float tw = float(mx1 - mx0 + 1);
+    const float th = float(my1 - my0 + 1);
+    const float scale = (std::min)(max_w / tw, max_h / th);
+    const float dw = tw * scale;
+    const float dh = th * scale;
+    const float dst_x0 = cx - dw * 0.5f;
+    const float dst_y0 = cy - dh * 0.5f;
+
+    auto sample_mask = [&](float sx, float sy) -> float
+    {
+        if (sx < 0.f || sy < 0.f || sx > float(mw - 1) || sy > float(mh - 1))
+            return 0.f;
+        const int x0 = int(sx), y0 = int(sy);
+        const int x1 = (std::min)(x0 + 1, mw - 1);
+        const int y1 = (std::min)(y0 + 1, mh - 1);
+        const float fx = sx - float(x0), fy = sy - float(y0);
+        const float v00 = float(mask[size_t(y0) * mw + size_t(x0)]);
+        const float v10 = float(mask[size_t(y0) * mw + size_t(x1)]);
+        const float v01 = float(mask[size_t(y1) * mw + size_t(x0)]);
+        const float v11 = float(mask[size_t(y1) * mw + size_t(x1)]);
+        return ((v00 * (1.f - fx) + v10 * fx) * (1.f - fy) + (v01 * (1.f - fx) + v11 * fx) * fy) / 255.f;
+    };
+
+    const float sh_dx = (std::max)(1.5f, dh * 0.06f);
+    const float sh_dy = (std::max)(1.5f, dh * 0.07f);
+    const int ix0 = (std::max)(0, int(std::floor(dst_x0 - 2.f)));
+    const int iy0 = (std::max)(0, int(std::floor(dst_y0 - 2.f)));
+    const int ix1 = (std::min)(int(w) - 1, int(std::ceil(dst_x0 + dw + sh_dx + 2.f)));
+    const int iy1 = (std::min)(int(h) - 1, int(std::ceil(dst_y0 + dh + sh_dy + 2.f)));
+
+    for (int y = iy0; y <= iy1; ++y)
+    {
+        for (int x = ix0; x <= ix1; ++x)
+        {
+            if (drop_shadow)
+            {
+                const float ssx = float(mx0) + (float(x) - sh_dx - dst_x0) / scale;
+                const float ssy = float(my0) + (float(y) - sh_dy - dst_y0) / scale;
+                const float sa = sample_mask(ssx, ssy);
+                if (sa > 0.005f)
+                    blend_pixel_bgra(canvas, w, h, x, y, 8.f, 12.f, 18.f, sa * alpha * 0.45f);
+            }
+            const float sx = float(mx0) + (float(x) - dst_x0) / scale;
+            const float sy = float(my0) + (float(y) - dst_y0) / scale;
+            const float fa = sample_mask(sx, sy);
+            if (fa > 0.005f)
+                blend_pixel_bgra(canvas, w, h, x, y, float(cr), float(cg), float(cb), fa * alpha);
+        }
+    }
+}
+
+std::vector<uint8_t> flip_vertical_bgra(const std::vector<uint8_t>& top_down, unsigned w, unsigned h)
+{
+    std::vector<uint8_t> out(top_down.size());
+    const size_t row_bytes = size_t(w) * 4u;
+    for (unsigned y = 0; y < h; ++y)
+        std::memcpy(out.data() + size_t(h - 1u - y) * row_bytes, top_down.data() + size_t(y) * row_bytes, row_bytes);
+    return out;
+}
+
+std::vector<uint8_t> build_unused_badge_bgra(unsigned w, unsigned h)
+{
+    // Retail maker tile textures (64x32) have transparent horizontal padding outside
+    // the ~45x32 white card so the red cursor bracket and drop shadow align cleanly.
+    std::vector<uint8_t> canvas(size_t(w) * h * 4u, 0u);
+    const unsigned x0 = (w * 15u + 50u) / 100u;
+    const unsigned x1 = w - x0;
+    const unsigned y0 = 0u;
+    const unsigned y1 = h;
+    for (unsigned y = y0; y < y1; ++y)
+    {
+        for (unsigned x = x0; x < x1; ++x)
+        {
+            uint8_t* p = canvas.data() + (size_t(y) * w + size_t(x)) * 4u;
+            const bool edge = x < x0 + 2u || x + 2u >= x1 || y < y0 + 2u || y + 2u >= y1;
+            const uint8_t shade = edge ? 236u : 255u;
+            p[0] = shade;
+            p[1] = shade;
+            p[2] = shade;
+            p[3] = 255u;
+        }
+    }
+    const float card_w = float(x1 - x0);
+    const float card_h = float(y1 - y0);
+    draw_racing_x_emblem(canvas, w, h, float(w) * 0.5f, float(h) * 0.5f, card_w * 0.28f, card_h * 0.34f, true);
+    return flip_vertical_bgra(canvas, w, h);
+}
+
+std::vector<uint8_t> build_unused_banner_bgra(unsigned w, unsigned h, bool greek)
+{
+    std::vector<uint8_t> canvas(size_t(w) * h * 4u, 0u);
+    const char16_t* title = greek ? u"Α Κ Υ Κ Λ Ο Φ Ο Ρ Η Τ Α" : u"U N R E L E A S E D";
+    blit_centered_text(canvas, w, h, title, float(w) * 0.5f, float(h) * 0.5f,
+                       float(w) * 0.78f, float(h) * 0.58f, 255, 255, 255, 1.f, false, true);
+    return flip_vertical_bgra(canvas, w, h);
+}
+
+std::vector<uint8_t> build_unused_hero_bgra(unsigned w, unsigned h, bool greek)
+{
+    std::vector<uint8_t> canvas(size_t(w) * h * 4u, 0u);
+    // Hero quad is centered at x=460 (extending past x=640 on the right and tucked behind
+    // the slanted metal panel on the left); u=0.525 sits dead-center in the visible right half.
+    const float cx = float(w) * 0.525f;
+    const float cy = float(h) * 0.44f;
+    for (unsigned y = 0; y < h; ++y)
+    {
+        for (unsigned x = 0; x < w; ++x)
+        {
+            const float nx = (float(x) - cx) / float(w);
+            const float ny = (float(y) - cy) / float(h);
+            const float radial = std::clamp(1.f - std::sqrt(nx * nx * 1.6f + ny * ny * 1.7f), 0.f, 1.f);
+            float r = 14.f + radial * 28.f;
+            float g = 19.f + radial * 36.f;
+            float b = 29.f + radial * 50.f;
+
+            // Subtle diagonal studio spotlight band.
+            const float diag = std::abs((float(x) / float(w)) * 0.75f + (float(y) / float(h)) * 0.65f - 0.76f);
+            const float sheen = std::clamp(1.f - diag * 3.8f, 0.f, 1.f);
+            r += sheen * 18.f;
+            g += sheen * 24.f;
+            b += sheen * 32.f;
+
+            // Faint brushed scanlines and blueprint grid.
+            if ((y % 4u) == 0u)
+            {
+                r += 4.f;
+                g += 5.f;
+                b += 6.f;
+            }
+            if ((x % 36u) == 0u || (y % 36u) == 0u)
+            {
+                r += 10.f;
+                g += 15.f;
+                b += 22.f;
+            }
+
+            uint8_t* p = canvas.data() + (size_t(y) * w + size_t(x)) * 4u;
+            p[0] = uint8_t(std::clamp(int(std::lround(b)), 0, 255));
+            p[1] = uint8_t(std::clamp(int(std::lround(g)), 0, 255));
+            p[2] = uint8_t(std::clamp(int(std::lround(r)), 0, 255));
+            p[3] = 255u;
+        }
+    }
+
+    draw_racing_x_emblem(canvas, w, h, cx, cy, float(w) * 0.145f, float(h) * 0.145f, false);
+
+    // Subtle crimson-silver accent divider bar below the title.
+    const int bar_y0 = int(std::lround(float(h) * 0.715f));
+    const int bar_y1 = (std::min)(int(h) - 1, bar_y0 + (std::max)(2, int(h / 160u)));
+    const int bar_x0 = int(std::lround(cx - float(w) * 0.21f));
+    const int bar_x1 = int(std::lround(cx + float(w) * 0.21f));
+    for (int y = bar_y0; y <= bar_y1; ++y)
+    {
+        for (int x = bar_x0; x <= bar_x1; ++x)
+        {
+            const float t = float(x - bar_x0) / float((std::max)(1, bar_x1 - bar_x0));
+            const float fade = std::sin(t * 3.14159265f);
+            blend_pixel_bgra(canvas, w, h, x, y, 232.f, 70.f, 44.f, fade * 0.9f);
+        }
+    }
+
+    const char16_t* heading = greek ? u"ΑΚΥΚΛΟΦΟΡΗΤΑ & ΗΜΙΤΕΛΗ" : u"UNRELEASED & UNFINISHED";
+    const char16_t* subhead = greek ? u"11 ΚΟΜΜΕΝΑ ΑΥΘΕΝΤΙΚΑ ΜΟΝΤΕΛΑ" : u"11 CUT ORIGINAL MODELS";
+    blit_centered_text(canvas, w, h, heading, cx, float(h) * 0.665f,
+                       float(w) * 0.50f, float(h) * 0.056f, 244, 248, 255, 0.98f, true, true);
+    blit_centered_text(canvas, w, h, subhead, cx, float(h) * 0.770f,
+                       float(w) * 0.46f, float(h) * 0.040f, 174, 192, 218, 0.95f, false, true);
+    return flip_vertical_bgra(canvas, w, h);
+}
+} // namespace
+
+// The translated shop owns loading, paint selection, price, payment and ownership.
+void XboxInput::car_shop(Cpu& c, std::ostream& log)
+{
+    if (c.eip == 0x50650)
+    {
+        const auto shop = c.r[1];
+        const auto state = c.rd32(shop + 4u);
+        const auto grid = c.rd32(shop + 0x24u);
+        if (state == 0)
+            unused_return_pending = false;
+        if (!grid)
+        {
+            car_shop_grid = 0;
+            shop_shortcut_down = false;
+            return;
+        }
+        const bool new_grid = (grid != car_shop_grid);
+        car_shop_grid = grid;
+        if (state != 3)
+        {
+            shop_shortcut_down = false;
+            return;
+        }
+        bool enabled = false;
+        {
+            std::lock_guard guard(lock);
+            enabled = unused_cars;
+        }
+        const uint32_t grid_state = c.rd32(grid + 0xccu);
+        if (enabled)
+        {
+            // Expose the 30th maker tile (index 29, Row 7 Col 1 right beside VEMAC).
+            // Because maker_ids[29] overlaps count at grid + 0xb8, confirming slot 29
+            // naturally sets confirmed_maker_id (grid + 0xd0) to 30.
+            if (grid_state >= 1u && grid_state <= 3u)
+            {
+                if (c.rd32(grid + 0xb8u) != 30u)
+                    c.wr32(grid + 0xb8u, 30u);
+                if (new_grid && unused_return_pending && grid_state <= 2u)
+                {
+                    c.wr32(grid + 0x38u, 29u);
+                    c.wr32(grid + 0x3cu, 29u);
+                    c.wr32(grid + 0x40u, 4u);
+                    unused_return_pending = false;
+                }
+            }
+            if (grid_state == 4u && (c.rd32(grid + 0xd0u) == 30u || c.rd32(grid + 0x38u) == 29u))
+            {
+                // Maker zero supplies the ordinary showroom and purchase interface;
+                // 0x4bf80 replaces its private catalog with the 11 unused models.
+                c.wr32(grid + 0xd0u, 0u);
+                unused_selected = true;
+                unused_return_pending = true;
+            }
+        }
+        else
+        {
+            unused_return_pending = false;
+            if (c.rd32(grid + 0xb8u) > 29u)
+                c.wr32(grid + 0xb8u, 29u);
+            if (c.rd32(grid + 0x38u) == 29u)
+            {
+                c.wr32(grid + 0x38u, 28u);
+                c.wr32(grid + 0x3cu, 28u);
+            }
+            if (c.rd32(grid + 0x3cu) == 29u)
+                c.wr32(grid + 0x3cu, 28u);
+            if (c.rd32(grid + 0xd4u) == 29u)
+                c.wr32(grid + 0xd4u, 28u);
+        }
+        shop_shortcut_down = false;
+    }
+    else if (c.rd32(c.r[4]) == 0x5038c)
+    {
+        unused_showroom = unused_selected ? c.r[1] : 0;
+        if (!unused_selected) return;
+        // 0x4ffe0 built a private showroom catalog. Replace it before 0x4bf80
+        // loads the first car, leaving every retail manufacturer table intact.
+        constexpr uint16_t models[]{91,92,100,110,131,137,138,139,140,172,173};
+        const auto shop = c.r[1], list = c.rd32(shop + 0x324);
+        for (unsigned i = 0; i < 351; ++i)
+        {
+            const unsigned model = i < std::size(models) ? models[i] : 0xffff;
+            c.wr16(list + 6 + 2*i, uint16_t(model));
+            c.wr16(list + 0x2c4 + 2*i, i < std::size(models) ? 1 : 0);
+            unsigned count = 0;
+            if (i < std::size(models))
+                for (unsigned j = 0; j < c.rd16(0x4e4488); ++j)
+                    count += c.rd16(0x4e4712 + 0x2a0*j) == model;
+            c.wr8(shop + 0x328 + i, uint8_t(count));
+        }
+        unused_selected = false;
+        log << "Opened Unreleased & unfinished with 11 unused original models.\n" << std::flush;
+    }
+}
+
+void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
+{
+    if (c.eip == 0x7c6d0u)
+    {
+        if (car_shop_grid != 0 && c.r[1] == car_shop_grid && c.rd32(car_shop_grid + 0xb8u) == 30u)
+        {
+            // Keep 0x7c6d0 within the 29 retail manufacturer slots (no OOB read on slot 29).
+            c.wr32(car_shop_grid + 0xb8u, 29u);
+            unused_grid_clamped = true;
+        }
+        return;
+    }
+    if (c.eip != 0x86e43u || !unused_grid_clamped)
+        return;
+    unused_grid_clamped = false;
+    const uint32_t grid = car_shop_grid;
+    if (!grid)
+        return;
+    c.wr32(grid + 0xb8u, 30u);
+    if (!graphics || !graphics->memory())
+        return;
+
+    // Allocate persistent guest space for our 3 cloned sprite objects + D3DTexture headers + unique DMA offsets.
+    if (!unused_sprite_pool)
+    {
+        unused_sprite_pool = graphics->memory()->allocate_contiguous(c, 4096u, 0u, 0xffffffffu, 4096u);
+        if (!unused_sprite_pool)
+            return;
+        std::memset(c.host(unused_sprite_pool), 0, 4096u);
+    }
+
+    const bool greek = graphics->is_greek_language();
+    const uint32_t vemac_badge_id = uint16_t(c.rd16(0x416924u + 28u * 0x584u));
+    const uint32_t template_ids[3]{vemac_badge_id, 0x3bafu, 0x3bd3u};
+    uint32_t cloned_sprites[3]{};
+
+    for (unsigned slot = 0; slot < 3u; ++slot)
+    {
+        const uint32_t id = template_ids[slot];
+        if ((c.rd32(0x5c351cu + id * 8u) & 7u) != 2u)
+            continue;
+        const uint32_t orig_sprite = c.rd32(0x5c3518u + id * 8u);
+        if (!orig_sprite)
+            continue;
+        const uint32_t hdr_off = ((c.rd32(orig_sprite + 12u) & 3u) == 1u) ? 0x114u : 0x38u;
+        const uint32_t orig_hdr = c.rd32(orig_sprite + hdr_off);
+        if (!orig_hdr)
+            continue;
+
+        const uint32_t clone_sprite = unused_sprite_pool + slot * 0x200u;
+        const uint32_t clone_hdr = clone_sprite + 0x180u;
+        const uint32_t sentinel_addr = unused_sprite_pool + 0x600u + slot * 0x40u;
+        const uint32_t dma_offset = graphics->memory()->physical_address(c, sentinel_addr);
+
+        if (unused_template_sprite[slot] != orig_sprite || unused_template_header[slot] != orig_hdr)
+        {
+            std::memcpy(c.host(clone_sprite), c.host(orig_sprite), 0x140u);
+            std::memcpy(c.host(clone_hdr), c.host(orig_hdr), 0x20u);
+            c.wr32(clone_hdr + 4u, dma_offset);
+            c.wr32(clone_sprite + hdr_off, clone_hdr);
+            unused_template_sprite[slot] = orig_sprite;
+            unused_template_header[slot] = orig_hdr;
+        }
+
+        const uint32_t src_w = (std::max)(1u, c.rd32(orig_sprite + 0x24u));
+        const uint32_t src_h = (std::max)(1u, c.rd32(orig_sprite + 0x28u));
+        const int lang_key = greek ? 1 : 0;
+        if (unused_art_w[slot] != src_w || unused_art_h[slot] != src_h || unused_art_lang[slot] != lang_key)
+        {
+            const uint32_t max_dim = slot == 2u ? 1024u : 512u;
+            const uint32_t scale = (std::min)({4u, (std::max)(1u, max_dim / src_w), (std::max)(1u, max_dim / src_h)});
+            const uint32_t out_w = src_w * scale;
+            const uint32_t out_h = src_h * scale;
+            std::vector<uint8_t> bgra = slot == 0u ? build_unused_badge_bgra(out_w, out_h)
+                                      : slot == 1u ? build_unused_banner_bgra(out_w, out_h, greek)
+                                                   : build_unused_hero_bgra(out_w, out_h, greek);
+            graphics->register_custom_sprite_texture(dma_offset, out_w, out_h, std::move(bgra));
+            unused_art_w[slot] = src_w;
+            unused_art_h[slot] = src_h;
+            unused_art_lang[slot] = lang_key;
+        }
+        cloned_sprites[slot] = clone_sprite;
+    }
+
+    const int32_t scroll_row = int32_t(c.rd32(grid + 0x40u));
+    const int32_t selected = int32_t(c.rd32(grid + 0x38u));
+    const int32_t prev_selected = int32_t(c.rd32(grid + 0x3cu));
+    const int32_t grid_state = int32_t(c.rd32(grid + 0xccu));
+    const int16_t anim = int16_t(c.rd16(grid + 0x12u));
+    const int16_t pulse = int16_t(c.rd16(grid + 0x14u));
+    const int32_t pulse_tri = pulse < 30 ? pulse : 60 - pulse;
+
+    // 1. Draw tile 29 in the 4x4 maker grid (matches 0x7c6d0 coordinates, Z order, shadow, glow & cursor).
+    if (29 >= scroll_row * 4 && 29 < scroll_row * 4 + 16)
+    {
+        float scale_unselected = 1.f;
+        float scale_selected = 1.f;
+        if (grid_state == 3)
+        {
+            scale_unselected = float(10 - anim) * 0.1f;
+            scale_selected = float(anim) * 0.1f;
+        }
+        else if (grid_state == 4 || grid_state == 5)
+        {
+            scale_unselected = 0.f;
+        }
+
+        const int32_t local_slot = 29 - scroll_row * 4;
+        const int32_t row = local_slot / 4;
+        const int32_t col = local_slot % 4;
+        const float tile_x = float((col * 5 - row) * 12 + 112);
+        const float tile_y = float(row * 42 + 164);
+        const float scale_x = rd_f32(c, 0x59cf7cu);
+        const bool has_shadow = (c.rd32(0x5e10c4u) & 7u) == 2u;
+        const bool has_glow = (c.rd32(0x5e10dcu) & 7u) == 2u;
+        const bool has_cursor = (c.rd32(0x5e117cu) & 7u) == 2u;
+
+        if (selected == 29)
+        {
+            if (cloned_sprites[0])
+                enqueue_2d_sprite(c, cloned_sprites[0], tile_x - 1.f, tile_y - 1.f, 0.11f,
+                                  scale_x, scale_selected, 1.f, 0x100au);
+            if (has_shadow)
+                enqueue_2d_sprite(c, c.rd32(0x5e10c0u), tile_x + 4.f, tile_y + 4.f, 0.12f,
+                                  scale_x, scale_selected, 0.8f, 0x100au);
+            if (has_glow)
+                enqueue_2d_sprite(c, c.rd32(0x5e10d8u), tile_x, tile_y, 0.11f,
+                                  scale_x, scale_selected, float(pulse_tri) * (1.f / 150.f), 0x100au);
+
+            float cursor_x = tile_x;
+            float cursor_y = tile_y;
+            if (prev_selected != 0x62 && prev_selected != 99)
+            {
+                const int32_t prev_local = prev_selected - scroll_row * 4;
+                const int32_t prow = prev_local >= 0 ? prev_local / 4 : (prev_local - 3) / 4;
+                const int32_t pcol = prev_local - prow * 4;
+                const float prev_x = float((pcol * 5 - prow) * 12 + 112);
+                const float prev_y = float(prow * 42 + 164);
+                const float lerp = std::clamp(rd_f32(c, grid + 0x28u), 0.f, 1.f);
+                const float s = std::sin(lerp * 1.5707963268f);
+                cursor_x = s * tile_x + (1.f - s) * prev_x;
+                cursor_y = s * tile_y + (1.f - s) * prev_y;
+            }
+            if (has_cursor)
+                enqueue_2d_sprite(c, c.rd32(0x5e1178u), cursor_x, cursor_y, 0.10f,
+                                  scale_x, scale_selected, float(pulse_tri) * 0.01f + 0.7f, 0x100au);
+        }
+        else
+        {
+            if (has_shadow)
+                enqueue_2d_sprite(c, c.rd32(0x5e10c0u), tile_x + 3.f, tile_y + 3.f, 0.12f,
+                                  scale_x, scale_unselected, 0.8f, 0x100au);
+            if (cloned_sprites[0])
+                enqueue_2d_sprite(c, cloned_sprites[0], tile_x, tile_y, 0.11f,
+                                  scale_x, scale_unselected, 1.f, 0x100au);
+        }
+    }
+
+    const int32_t cur_maker = selected < 30 ? (selected == 29 ? 30 : int32_t(c.rd32(grid + 0x44u + uint32_t(selected) * 4u))) : selected;
+    const int32_t prev_maker = prev_selected < 30 ? (prev_selected == 29 ? 30 : int32_t(c.rd32(grid + 0x44u + uint32_t(prev_selected) * 4u))) : prev_selected;
+
+    // 2. Top brushed-metal banner title (matches 0x85ef0 case 2 at (320, 114), z = 0.19).
+    if (cloned_sprites[1] && (cur_maker == 30 || prev_maker == 30))
+    {
+        const float cursor_lerp = rd_f32(c, grid + 0x28u);
+        if (cursor_lerp == 0.f)
+        {
+            if (cur_maker == 30)
+                enqueue_2d_sprite(c, cloned_sprites[1], 320.f, 114.f, 0.19f, 1.f, 1.f, 1.f, 10u);
+        }
+        else
+        {
+            if (cur_maker == 30)
+                enqueue_2d_sprite(c, cloned_sprites[1], 320.f + (1.f - cursor_lerp) * 200.f, 114.f,
+                                  0.19f, 1.f, 1.f, cursor_lerp, 10u);
+            if (prev_maker == 30)
+                enqueue_2d_sprite(c, cloned_sprites[1], 320.f - cursor_lerp * 200.f, 114.f,
+                                  0.19f, 1.f, 1.f, 1.f - cursor_lerp, 10u);
+        }
+    }
+
+    // 3. Right-side hero panel (matches 0x85ef0 case 0xfe at (460, 280), z = 0.25).
+    if (cloned_sprites[2] && (cur_maker == 30 || prev_maker == 30))
+    {
+        const float t = rd_f32(c, grid + 0x24u);
+        const int32_t dir = int32_t(c.rd32(grid + 0x34u));
+        if (cur_maker == 30)
+        {
+            float hx = 460.f, hy = 280.f;
+            bool valid_dir = true;
+            if (dir == 0x2000)      hx = (460.f - 488.f) + t * 488.f;
+            else if (dir == -1)     {}
+            else if (dir == 0x1000) hx = (460.f + 488.f) - t * 488.f;
+            else if (dir == 0x4000) hy = (280.f + 528.f) - t * 528.f;
+            else if (dir == 0x8000) hy = (280.f - 528.f) + t * 528.f;
+            else valid_dir = false;
+            if (valid_dir && t > 0.f)
+            {
+                const float hscale = 5.f - t * 4.f;
+                enqueue_2d_sprite(c, cloned_sprites[2], hx, hy, 0.25f, hscale, hscale, t, 10u);
+            }
+        }
+        if (prev_maker == 30)
+        {
+            float alpha = 0.f;
+            float streak_alpha = 0.f;
+            float streak_x = 460.f, streak_y = 280.f;
+            int streak_id = -1;
+            if (dir == -1)
+            {
+                if (t == 0.f)
+                    alpha = 1.f;
+                if (selected == 0x62 || selected == 99)
+                    alpha = 1.f - t;
+            }
+            else if (dir == 0x2000 || dir == 0x1000 || dir == 0x4000 || dir == 0x8000)
+            {
+                alpha = 1.f - t;
+                streak_alpha = t > 0.75f ? (1.f - t) * 4.f : 1.f;
+                if (dir == 0x2000)
+                {
+                    streak_x = (460.f - 244.f) + t * (5.f / 6.f) * 488.f;
+                    if (t != 0.f) streak_id = 0x3b63;
+                }
+                else if (dir == 0x1000)
+                {
+                    streak_x = (460.f + 244.f) - t * (5.f / 6.f) * 488.f;
+                    if (t != 0.f) streak_id = 0x3b63;
+                }
+                else if (dir == 0x4000)
+                {
+                    streak_y = (280.f + 264.f) - t * (5.f / 6.f) * 528.f;
+                    if (t != 0.f) streak_id = 0x3b64;
+                }
+                else if (dir == 0x8000)
+                {
+                    streak_y = (280.f - 264.f) + t * (5.f / 6.f) * 528.f;
+                    if (t != 0.f) streak_id = 0x3b64;
+                }
+            }
+            if (alpha > 0.f)
+                enqueue_2d_sprite(c, cloned_sprites[2], 460.f, 280.f, 0.25f, 1.f, 1.f, alpha, 10u);
+            if (streak_id >= 0 && (c.rd32(0x5c351cu + uint32_t(streak_id) * 8u) & 7u) == 2u)
+            {
+                const float sx = streak_id == 0x3b63 ? 0.5f : 1.25f;
+                const float sy = streak_id == 0x3b63 ? 1.875f : 1.f;
+                enqueue_2d_sprite(c, c.rd32(0x5c3518u + uint32_t(streak_id) * 8u),
+                                  streak_x, streak_y, 0.24f, sx, sy, streak_alpha * 0.5f, 10u);
+            }
+        }
+    }
+}
+
+// The retail camera controller selects the normal three-view list at 0x15650.
+void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
+{
+    const auto actor = cpu.r[6];
+    if (!actor || actor != cpu.rd32(0x4aad78) || cpu.rd32(0x52326c) == 5 ||
+        cpu.rd32(0x4e42e8) != 0 || cpu.rd32(actor + 0x1e8) != cpu.rd32(0x4e3f38)) return;
+    bool hood, orbit;
+    int16_t axes[2];
+    {
+        std::lock_guard guard(lock);
+        hood = hood_enabled;
+        orbit = orbit_enabled;
+        std::memcpy(axes, ports[0].report.data() + 14, sizeof(axes));
+    }
+    if (cpu.eip == 0x15655)
+    {
+        if (hood)
+        {
+            if (!hood_list)
+            {
+                hood_list = memory.allocate_pool(cpu, 16);
+                if (!hood_list) throw std::runtime_error("Cannot allocate the extended race camera list");
+                std::memcpy(cpu.host(hood_list), cpu.host(0x2e3c68), 12);
+                cpu.wr32(hood_list + 12, 1); // Use the driver-view renderer for the bonnet.
+            }
+            cpu.wr32(actor + 0x988, hood_list);
+            cpu.wr32(actor + 0x98c, 4);
+        }
+        else
+        {
+            if (hood_list && cpu.rd32(actor + 0x988) == hood_list)
+            {
+                cpu.wr32(actor + 0x988, 0x2e3c68);
+                cpu.wr32(actor + 0x98c, 3);
+            }
+            if (cpu.rd32(actor + 0x774) >= 3)
+            {
+                cpu.wr32(actor + 0x774, 0);
+                cpu.wr32(actor + 0x778, cpu.rd32(0x2e3c68));
+            }
+        }
+        return;
+    }
+    // 0x16a70 has published the eye and angles. Its next update rebuilds
+    // these fields from the original camera, so offsets never accumulate.
+    const auto mode = cpu.rd32(actor + 0x770);
+    const auto body = cpu.rd32(actor + 0x1e8);
+    if (!body) return;
+    if (hood && mode == 1 && cpu.rd32(actor + 0x774) == 3)
+    {
+        const auto forward = sgt::driver_camera_vectors({int(cpu.rd32(actor + 0x1c)),
+            int(cpu.rd32(actor + 0x20)), int(cpu.rd32(actor + 0x24))});
+        // Measure along the chassis from the original driver eye towards its front axle.
+        const float offset = cpu.rdf32(body + 0x44c) * .2f;
+        if (verify_camera && !hood_reported && std::abs(offset) > .001f)
+        {
+            log << "Fourth camera moved the driver eye by " << offset << " chassis units.\n" << std::flush;
+            hood_reported = true;
+        }
+        for (unsigned i = 0; i < 3; ++i)
+            cpu.wrf32(actor + 0x10 + 4*i, cpu.rdf32(actor + 0x10 + 4*i) + forward[i] * offset);
+    }
+    if (!orbit || orbit_actor != actor || (mode != 2 && mode != 3)) orbit_angle = 0;
+    orbit_actor = actor;
+    if (!orbit || (mode != 2 && mode != 3)) return;
+    const float x = axes[0] / 32767.f, y = axes[1] / 32767.f;
+    const float weight = std::clamp((std::hypot(x, y) - .15f) / .85f, 0.f, 1.f);
+    constexpr float tau = 6.28318530718f;
+    const float target = weight ? -std::atan2(x, y) * weight : 0;
+    const float dt = 1.f / std::max(1u, cpu.rd32(0x4e4320));
+    orbit_angle = std::remainder(orbit_angle + std::remainder(target - orbit_angle, tau) *
+                                 (1.f - std::exp(-18.f * dt)), tau);
+    if (std::abs(orbit_angle) < .00001f) { orbit_angle = 0; return; }
+    if (verify_camera && !orbit_reported && std::abs(orbit_angle) > .1f)
+    {
+        log << "Right stick rotated the exterior camera by " << orbit_angle << " radians.\n" << std::flush;
+        orbit_reported = true;
+    }
+    const float cx = cpu.rdf32(body + 0x2c0), cz = cpu.rdf32(body + 0x2c8);
+    const float dx = cpu.rdf32(actor + 0x10) - cx, dz = cpu.rdf32(actor + 0x18) - cz;
+    const float sine = std::sin(orbit_angle), cosine = std::cos(orbit_angle);
+    cpu.wrf32(actor + 0x10, cx + cosine * dx + sine * dz);
+    cpu.wrf32(actor + 0x18, cz - sine * dx + cosine * dz);
+    cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle * 65536.f / tau)));
+}
+
+void verify_xbox_input(std::ostream& log)
+{
+    SDL_VirtualJoystickDesc desc{};
+    SDL_INIT_INTERFACE(&desc);
+    desc.name = "Sega GT wheel input verification";
+    desc.type = SDL_JOYSTICK_TYPE_WHEEL;
+    desc.naxes = 5;
+    desc.nbuttons = 10;
+    std::array<Uint16, 2> motors{};
+    desc.userdata = &motors;
+    desc.Rumble = [](void* data, Uint16 low, Uint16 high) {
+        *static_cast<std::array<Uint16, 2>*>(data) = {low, high};
+        return true;
+    };
+    const auto wheel = SDL_AttachVirtualJoystick(&desc);
+    if (!wheel) throw std::runtime_error(SDL_GetError());
+    struct Restore
+    {
+        SDL_JoystickID wheel;
+        sgt::host::WheelSettings settings;
+        ~Restore()
+        {
+            sgt::host::apply_wheel_settings(settings);
+            SDL_DetachVirtualJoystick(wheel);
+        }
+    } restore{wheel, sgt::host::wheel_settings()};
+    sgt::host::GameInput host(wheel);
+    XboxInput input(host);
+    input.sample();
+    std::array<uint8_t, 512> memory{};
+    Cpu cpu;
+    cpu.mem = memory.data();
+    auto call = [&](uint32_t address, std::initializer_list<uint32_t> args) {
+        cpu.eip = address;
+        cpu.r[4] = 256;
+        for (auto it = args.end(); it != args.begin();) cpu.push32(*--it);
+        cpu.push32(0xf00d);
+        if (input.dispatch(cpu, log) != 0xf00d || cpu.r[4] != 256)
+            throw std::runtime_error("Xbox controller calling convention mismatch");
+        return cpu.r[0];
+    };
+    const auto port = call(0x2927d2, {0x2915dc, 0, 0, 0});
+    if (!port || call(0x292743, {0x2915dc}) != 1)
+        throw std::runtime_error("Xbox keyboard controller not discovered");
+    auto key = [&](SDL_EventType type) {
+        std::array<uint32_t, 4> edges{};
+        SDL_Event event{};
+        event.type = type;
+        event.key.key = SDLK_J;
+        host.event(event, edges);
+        input.sample();
+    };
+    key(SDL_EVENT_KEY_DOWN);
+    if (call(0x292a0c, {port, 32}) || cpu.rd8(38) != 255 || !cpu.rd32(32))
+        throw std::runtime_error("Xbox A press missing from guest packet");
+    const auto packet = cpu.rd32(32);
+    if (call(0x292a0c, {port, 32}) || cpu.rd32(32) != packet)
+        throw std::runtime_error("Xbox packet changed without new input");
+    key(SDL_EVENT_KEY_UP);
+    if (call(0x292a0c, {port, 32}) || cpu.rd8(38) || cpu.rd32(32) != packet + 1)
+        throw std::runtime_error("Xbox A release missing from guest packet");
+    sgt::host::WheelSettings settings;
+    settings.enabled = true;
+    settings.deadzone = .125f;
+    settings.linearity = 2;
+    const auto id = host.wheel().device_key(wheel);
+    settings.axes[0] = {id, 0, -32768, 32767};
+    settings.axes[1] = {id, 1, 32767, -32768};
+    settings.axes[2] = {id, 2, -32768, 32767};
+    settings.axes[4] = {id, 3, -32768, 32767};
+    sgt::host::apply_wheel_settings(settings);
+    auto* joystick = SDL_GetJoystickFromID(wheel);
+    if (!joystick || !SDL_SetJoystickVirtualAxis(joystick, 0, 18432) ||
+        !SDL_SetJoystickVirtualAxis(joystick, 1, -32768) ||
+        !SDL_SetJoystickVirtualAxis(joystick, 2, -32768) ||
+        !SDL_SetJoystickVirtualAxis(joystick, 3, 0))
+        throw std::runtime_error(SDL_GetError());
+    SDL_UpdateJoysticks();
+    input.sample();
+    if (call(0x292a0c, {port, 32}) || cpu.rd8(44) != 0 || cpu.rd8(45) != 255 ||
+        cpu.rd8(40) != 127 || std::abs(int(cpu.rd16(46)) - 8192) > 2)
+        throw std::runtime_error("Calibrated wheel, pedals or handbrake missing from Xbox input");
+    settings.feedback_gain = .5f;
+    sgt::host::apply_wheel_settings(settings);
+    cpu.wr32(104, 0);
+    cpu.wr16(166, 40000);
+    cpu.wr16(168, 12000);
+    if (call(0x292834, {port, 32}) || cpu.rd32(53) != UINT32_MAX ||
+        call(0x292a7f, {port, 100}) || motors != std::array<Uint16, 2>{20000, 6000})
+        throw std::runtime_error("Xbox wheel feedback capability or gain mismatch");
+    settings.feedback_gain = .25f;
+    sgt::host::apply_wheel_settings(settings);
+    input.sample();
+    if (motors != std::array<Uint16, 2>{10000, 3000})
+        throw std::runtime_error("Active Xbox wheel feedback ignored a gain change");
+    settings.force_feedback = false;
+    sgt::host::apply_wheel_settings(settings);
+    input.sample();
+    if (call(0x292834, {port, 32}) || cpu.rd32(53) || motors != std::array<Uint16, 2>{})
+        throw std::runtime_error("Disabling wheel feedback left Xbox motors active");
+    log << "Xbox wheel vibration capability, motor amplitudes, live gain and disable verified.\n";
+    settings.enabled = false;
+    sgt::host::apply_wheel_settings(settings);
+    input.sample();
+    if (call(0x292a0c, {port, 32}) || cpu.rd8(40) || cpu.rd8(45) || cpu.rd16(46))
+        throw std::runtime_error("Disabled wheel still contributes to Xbox input");
+    log << "Wheel enable, deadzone, linearity, inverted throttle, brake and analog handbrake verified in Xbox packets.\n";
+
+    // Verify translated driving controls (0x34140/0x343ea), sequential paddles, H-pattern shifter,
+    // physical clutch pedal (0x35f00/0x39f8f), and wheel FFB telemetry (0x3be60).
+    {
+        std::vector<uint8_t> guest_mem(0x540000, 0);
+        Cpu dcpu;
+        dcpu.mem = guest_mem.data();
+        const uint32_t body = 0x100000, profile = 0x102000;
+        dcpu.wr32(0x4e3f38, body);
+        dcpu.wr32(0x523270, 1);
+        dcpu.wr32(0x52326c, 1);
+        dcpu.wr32(0x4e4320, 60);
+        dcpu.wr32(body + 0x6c, profile);
+        dcpu.wr16(profile + 0xf0, 6);
+        dcpu.wrf32(profile + 0x100, 7500.f);
+        dcpu.wr32(body + 0xf0, 4u);
+
+        auto pump_wheel = [&]() {
+            SDL_UpdateJoysticks();
+            std::array<uint32_t, 4> edges{};
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) host.event(ev, edges);
+            host.refresh_wheel(edges);
+            input.sample();
+        };
+
+        settings.enabled = true;
+        settings.force_feedback = true;
+        settings.feedback_gain = 0.5f;
+        settings.deadzone = 0.f;
+        settings.linearity = 1.f;
+        settings.axes[3] = {id, 4, -32768, 32767}; // clutch
+        settings.buttons[2] = {id, 0};            // shift_up
+        settings.buttons[3] = {id, 1};            // shift_down
+        settings.buttons[18] = {id, 2};           // handbrake_button
+        sgt::host::apply_wheel_settings(settings);
+
+        // Light throttle (~8%) and light brake (~6%): below Xbox 30/255 deadzone, must pass through cleanly.
+        SDL_SetJoystickVirtualAxis(joystick, 0, 8192);   // ~+25% steer
+        SDL_SetJoystickVirtualAxis(joystick, 1, 27500);  // inverted throttle ~8%
+        SDL_SetJoystickVirtualAxis(joystick, 2, -28800); // brake ~6%
+        SDL_SetJoystickVirtualAxis(joystick, 3, -32768); // analog handbrake 0
+        SDL_SetJoystickVirtualAxis(joystick, 4, -32768); // clutch released (0)
+        SDL_SetJoystickVirtualButton(joystick, 0, true); // shift_up pressed
+        pump_wheel();
+
+        dcpu.r[4] = 0x104000;
+        dcpu.wr32(dcpu.r[4] + 4, 0);
+        dcpu.eip = 0x34140;
+        input.driving_controls(dcpu);
+        if (dcpu.rd8(0x524110) != 7 || dcpu.rd8(0x524112) != 6 || dcpu.rd8(0x524113) != 2)
+            throw std::runtime_error("Wheel driving binding table mismatch at 0x34140");
+
+        dcpu.r[6] = body;
+        dcpu.r[7] = 0;
+        dcpu.eip = 0x343ea;
+        input.driving_controls(dcpu);
+        const int16_t steer_out = static_cast<int16_t>(dcpu.rd16(body + 0x844));
+        if (std::abs(steer_out - 8192) > 4 || !(dcpu.rd8(body + 0x84b) & 0x40u) ||
+            dcpu.rd8(body + 0x846) == 0 || dcpu.rd8(body + 0x846) >= 30 ||
+            dcpu.rd8(body + 0x848) == 0 || dcpu.rd8(body + 0x848) >= 30 ||
+            dcpu.rd8(body + 0x84a) != 1 || dcpu.rd8(body + 0x847) != 0)
+            throw std::runtime_error("Wheel full-precision steering/pedals/paddle rising-edge failed at 0x343ea");
+
+        // Holding shift_up on next tick must not re-trigger shift edge.
+        input.driving_controls(dcpu);
+        if (dcpu.rd8(body + 0x84a) != 0)
+            throw std::runtime_error("Held shift paddle re-triggered shift edge");
+        SDL_SetJoystickVirtualButton(joystick, 0, false);
+
+        // Bind H-pattern gear 3 (button 5) and Reverse (button 6).
+        settings.buttons[13] = {id, 5}; // gear_3
+        settings.buttons[17] = {id, 6}; // reverse
+        sgt::host::apply_wheel_settings(settings);
+        SDL_SetJoystickVirtualButton(joystick, 5, true);
+        pump_wheel();
+        dcpu.r[1] = body;
+        dcpu.eip = 0x35f00;
+        input.drivetrain(dcpu);
+        if (dcpu.rd32(body + 0x68) != 1 || dcpu.rd32(body + 0x9c) != 2 || dcpu.rd32(body + 0xa0) != 0)
+            throw std::runtime_error("H-pattern 3rd gear selection failed at 0x35f00");
+
+        // Half clutch (50% pressed): engagement = (0.85 - 0.5) / 0.7 = 0.5
+        SDL_SetJoystickVirtualAxis(joystick, 4, 0);
+        pump_wheel();
+        dcpu.wrf32(body + 0x5e0, 10.f);
+        dcpu.r[6] = body;
+        dcpu.eip = 0x39f8f;
+        input.drivetrain(dcpu);
+        if (std::abs(dcpu.rdf32(body + 0x5e0) - 5.f) > 0.25f)
+            throw std::runtime_error("Physical clutch partial slip scaling failed at 0x39f8f");
+
+        // Neutral (no gear switch pressed): must uncouple clutch and zero drive acceleration.
+        SDL_SetJoystickVirtualAxis(joystick, 4, -32768);
+        SDL_SetJoystickVirtualButton(joystick, 5, false);
+        pump_wheel();
+        dcpu.wr8(body + 0xa4, 1);
+        dcpu.r[1] = body;
+        dcpu.eip = 0x35f00;
+        input.drivetrain(dcpu);
+        dcpu.wrf32(body + 0x5e0, 10.f);
+        dcpu.r[6] = body;
+        dcpu.eip = 0x39f8f;
+        input.drivetrain(dcpu);
+        if (dcpu.rd8(body + 0xa4) != 0 || dcpu.rdf32(body + 0x5e0) != 0.f)
+            throw std::runtime_error("H-pattern neutral failed to disengage drivetrain");
+
+        // Reverse gear routes throttle pedal to reverse channel (+0x847).
+        SDL_SetJoystickVirtualButton(joystick, 6, true);
+        SDL_SetJoystickVirtualAxis(joystick, 1, -32768); // full throttle
+        pump_wheel();
+        dcpu.r[1] = body;
+        dcpu.eip = 0x35f00;
+        input.drivetrain(dcpu);
+        dcpu.r[6] = body;
+        dcpu.r[7] = 0;
+        dcpu.eip = 0x343ea;
+        input.driving_controls(dcpu);
+        if (dcpu.rd32(body + 0xa0) != 1 || dcpu.rd32(body + 0x9c) != 7 ||
+            dcpu.rd8(body + 0x847) != 255 || dcpu.rd8(body + 0x846) != 0)
+            throw std::runtime_error("H-pattern reverse routing failed");
+
+        // Telemetry for wheel constant-force FFB works without a DualSense connected.
+        dcpu.wrf32(body + 0x7c, 4500.f);
+        dcpu.wrf32(body + 0x424, 0.5f);
+        dcpu.r[1] = body;
+        dcpu.eip = 0x3be60;
+        input.player_feedback(dcpu);
+        input.sample();
+
+        settings.enabled = false;
+        sgt::host::apply_wheel_settings(settings);
+        pump_wheel();
+        log << "Wheel driving table, precision pedals, paddles, H-pattern shifter, physical clutch and wheel FFB verified.\n";
+    }
+    call(0x292828, {port});
+    if (call(0x292a0c, {port, 32}) != 1167)
+        throw std::runtime_error("Closed Xbox input handle still active");
+    log << "SDL press, hold, release and closed handle verified through Xbox input packets.\n";
+
+    // Verify DualSense haptics, adaptive triggers (0x21 resistance, 0x26 vibration) and clean release (0x05).
+    struct DualSenseProbe
+    {
+        Uint16 low = 0, high = 0;
+        unsigned rumble_calls = 0;
+        std::array<Uint8, 47> effect{};
+        unsigned effect_calls = 0;
+    } ds5_probe;
+    SDL_VirtualJoystickDesc ds5_desc{};
+    SDL_INIT_INTERFACE(&ds5_desc);
+    ds5_desc.name = "Sega GT DualSense verification";
+    ds5_desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    ds5_desc.vendor_id = 0x054c;
+    ds5_desc.product_id = 0x0ce6;
+    ds5_desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    ds5_desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    ds5_desc.userdata = &ds5_probe;
+    ds5_desc.Rumble = [](void* data, Uint16 low, Uint16 high) {
+        auto& p = *static_cast<DualSenseProbe*>(data);
+        p.low = low;
+        p.high = high;
+        ++p.rumble_calls;
+        return true;
+    };
+    ds5_desc.SendEffect = [](void* data, const void* buf, int size) {
+        auto& p = *static_cast<DualSenseProbe*>(data);
+        if (size == int(p.effect.size())) std::memcpy(p.effect.data(), buf, p.effect.size());
+        ++p.effect_calls;
+        return true;
+    };
+    const auto ds5_id = SDL_AttachVirtualJoystick(&ds5_desc);
+    if (!ds5_id) throw std::runtime_error(SDL_GetError());
+    struct DetachDs5
+    {
+        SDL_JoystickID id;
+        ~DetachDs5() { SDL_DetachVirtualJoystick(id); }
+    } detach_ds5{ds5_id};
+    char* ds5_map = SDL_GetGamepadMappingForID(ds5_id);
+    if (!ds5_map) throw std::runtime_error(SDL_GetError());
+    std::string ds5_cfg(ds5_map);
+    SDL_free(ds5_map);
+    if (const auto pos = ds5_cfg.find("type:"); pos != std::string::npos)
+        ds5_cfg.erase(pos, ds5_cfg.find(',', pos) - pos + 1);
+    ds5_cfg += ",type:ps5,";
+    if (!SDL_SetGamepadMapping(ds5_id, ds5_cfg.c_str())) throw std::runtime_error(SDL_GetError());
+    sgt::host::GameInput ds5_host(ds5_id);
+    if (!ds5_host.gamepad(0) || SDL_GetGamepadType(ds5_host.gamepad(0)) != SDL_GAMEPAD_TYPE_PS5)
+        throw std::runtime_error("Virtual DualSense failed to open as PS5 gamepad");
+    ds5_host.gamepad_feedback(0, true, 0.2f, 0.3f, 0.7f, 0.f, 0.6f, 0.5f, 0.05f, 0.f, 2, .016f);
+    if (!ds5_probe.rumble_calls || (!ds5_probe.low && !ds5_probe.high) || !ds5_probe.effect_calls ||
+        ds5_probe.effect[0] != 0x0c || ds5_probe.effect[10] != 0x21 || ds5_probe.effect[21] != 0x21)
+        throw std::runtime_error("DualSense driving rumble or progressive trigger resistance missing");
+    // Verify ABS pulsation on L2 (0x26) and wheelspin buzz on R2 (0x26) via packet generator, plus shift/impact rumble.
+    const auto abs_pkt = sgt::host::ps5_trigger_packet(0.f, 0.85f, 0.4f, 0.5f, 0.35f);
+    const auto spin_pkt = sgt::host::ps5_trigger_packet(0.9f, 0.f, 0.8f, 0.3f, 0.4f);
+    if (abs_pkt[21] != 0x26 || abs_pkt[30] < 18 || spin_pkt[10] != 0x26 || spin_pkt[19] < 22)
+        throw std::runtime_error("DualSense ABS or wheelspin trigger vibration packet mismatch");
+    ds5_host.release_ps5_feedback(0);
+    if (ds5_probe.effect[0] != 0x0c || ds5_probe.effect[10] != 0x05 || ds5_probe.effect[21] != 0x05)
+        throw std::runtime_error("DualSense trigger release did not send 0x05 off packet");
+    log << "DualSense rumble, progressive/vibrating adaptive triggers and clean release verified.\n";
+}

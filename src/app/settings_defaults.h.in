@@ -1,0 +1,4 @@
+#pragma once
+namespace sgt::host {
+inline constexpr char settings_defaults[] = R"settings(@SETTINGS_DEFAULTS@)settings";
+}

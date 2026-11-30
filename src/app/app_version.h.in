@@ -1,0 +1,9 @@
+#pragma once
+
+#define SGT_VERSION_MAJOR @SGT_VERSION_MAJOR@
+#define SGT_VERSION_MINOR @SGT_VERSION_MINOR@
+#define SGT_VERSION_PATCH @SGT_VERSION_PATCH@
+#define SGT_VERSION_STRING "@SGT_VERSION_STRING@"
+#define SGT_VERSION_WIDE L"@SGT_VERSION_STRING@"
+#define SGT_GITHUB_REPO "PanosK92/sega_gt_online_recompilation"
+#define SGT_GITHUB_REPO_WIDE L"PanosK92/sega_gt_online_recompilation"

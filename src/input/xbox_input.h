@@ -1,0 +1,75 @@
+#pragma once
+#include "cpu.h"
+#include "input/wheel_input.h"
+#include <array>
+#include <iosfwd>
+#include <mutex>
+#include <map>
+#include <vector>
+
+struct SDL_Renderer;
+class XboxGraphics;
+class XboxVirtualMemory;
+class XboxQol;
+namespace sgt::host { class GameInput; }
+void verify_xbox_input(std::ostream& log);
+
+class XboxInput
+{
+    struct Pad
+    {
+        std::array<uint8_t, 18> report{};
+        uint32_t packet = 0;
+        bool connected = false, vibration = false, has_gamepad = false;
+    };
+    sgt::host::GameInput& input;
+    SDL_Renderer* renderer;
+    bool hood_enabled = false, orbit_enabled = false, modern_controls_enabled = true, wheel_pedals = false;
+    bool wheel_ffb_available = false, wheel_ffb_active = false;
+    bool prev_wheel_shift_up = false, prev_wheel_shift_down = false;
+    sgt::host::WheelInput::State latest_wheel{};
+    bool unused_cars = false, unused_selected = false, shop_shortcut_down = false;
+    bool unused_return_pending = false, unused_grid_clamped = false;
+    uint32_t car_shop_grid = 0;
+    uint32_t unused_sprite_pool = 0;
+    std::array<uint32_t, 3> unused_template_sprite{};
+    std::array<uint32_t, 3> unused_template_header{};
+    std::array<uint32_t, 3> unused_art_w{};
+    std::array<uint32_t, 3> unused_art_h{};
+    std::array<int, 3> unused_art_lang{-1, -1, -1};
+    bool backups_enabled = true, retry_enabled = true, retry_button_down = false;
+    uint32_t retry_task = 0;
+    std::vector<uint8_t> career_before_race;
+    bool ps5_driving = false, ps5_available = false;
+    uint64_t vehicle_tick = 0, feedback_tick = 0;
+    uint16_t original_low = 0, original_high = 0;
+    float rpm_fraction = 0, speed_fraction = 0, wheel_speed_mps = 0, tire_slip = 0, impact_pulse = 0;
+    unsigned current_gear = 0;
+    uint32_t feedback_body = 0;
+    float prev_vx = 0, prev_vz = 0;
+    uint32_t hood_list = 0;
+    bool verify_camera = false, hood_reported = false, orbit_reported = false;
+    float orbit_angle = 0;
+    uint32_t orbit_actor = 0;
+    std::mutex lock;
+    std::array<Pad, 4> ports{};
+    std::map<uint32_t, unsigned> handles;
+    uint32_t next_handle = 0x60000000, mask = 0, inserted = 0, removed = 0;
+    bool port_uses_modern_gamepad_locked(unsigned port) const;
+public:
+    explicit XboxInput(sgt::host::GameInput& input, SDL_Renderer* renderer = nullptr, bool verify_camera = false) : input(input), renderer(renderer), verify_camera(verify_camera) {}
+    XboxQol* qol = nullptr;
+    std::pair<bool, bool> backup_controls();
+    bool retried_results = false;
+    void race_results(Cpu& cpu, std::ostream& log);
+    uint32_t unused_showroom = 0;
+    bool is_unused_selected() const { return unused_selected; }
+    void car_shop(Cpu& cpu, std::ostream& log);
+    void car_shop_grid_draw(Cpu& cpu, XboxGraphics* graphics);
+    void camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log);
+    void driving_controls(Cpu& cpu);
+    void drivetrain(Cpu& cpu);
+    void player_feedback(Cpu& cpu);
+    void sample();
+    uint32_t dispatch(Cpu& cpu, std::ostream& log);
+};

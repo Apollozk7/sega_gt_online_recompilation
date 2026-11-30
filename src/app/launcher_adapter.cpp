@@ -1,0 +1,745 @@
+#include "app/package_paths.h"
+#include "app/launcher_adapter.h"
+#include "app_version.h"
+#include "settings_defaults.h"
+#include "recompilation_launcher.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <shellapi.h>
+#include <stdexcept>
+
+namespace sgt::host
+{
+namespace
+{
+using namespace recompilation_launcher;
+
+enum Section
+{
+    display_section,
+    graphics_section,
+    gameplay_section,
+    interface_section,
+    online_section,
+    wheel_section,
+    maintenance_section,
+    section_count
+};
+
+const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Gameplay",   L"Interface",
+                                            L"Online",  L"Wheel",    L"Maintenance"};
+const wchar_t* section_notes[section_count]{L"Resolution, frame rate and upscaling",
+                                            L"Visual enhancements",
+                                            L"Driving, rivals and quality of life",
+                                            L"Language, fonts and menus",
+                                            L"LAN and multiplayer",
+                                            L"Steering wheel, pedals and shifter",
+                                            L"Package cleanup"};
+const wchar_t* section_icons[section_count]{L"\xE7F4", L"\xE790", L"\xE7FC", L"\xE771",
+                                            L"\xE774", L"\xE804", L"\xE90F"};
+
+const wchar_t* wheel_setup_hint = L"Wheel > Calibrate controls";
+
+std::filesystem::path preferences()
+{
+    return cache_directory() / "userdata/launcher.ini";
+}
+
+struct Presentation
+{
+    const char* section;
+    const char* key;
+    int category;
+    const wchar_t* label;
+    const char* summary;
+};
+
+const Presentation presentation[]{
+    {"graphics", "backend", display_section, L"Graphics API", "Direct3D 12 or Vulkan"},
+    {"graphics", "race_frame_limit", display_section, L"Frame limit", "0 = uncapped, or 30-1000 FPS"},
+    {"graphics", "vsync", display_section, L"VSync", "Sync to display refresh rate"},
+    {"game", "aspect_ratio", display_section, L"Aspect ratio", "4:3 original, 16:9 wide, or 21:9 ultrawide"},
+    {"graphics", "resolution_multiplier", display_section, L"Render resolution", nullptr},
+    {"graphics", "upscaler", display_section, L"Upscaler", "DLSS, FSR, or XeSS (Direct3D 12)"},
+    {"graphics", "upscaler_mode", display_section, L"Upscaler quality", "Render scale before upscaling"},
+    {"graphics", "hdr", display_section, L"HDR", "High dynamic range output"},
+    {"graphics", "graphics_upgrades", graphics_section, L"Enhanced graphics", "Master switch for visual upgrades (Ctrl+G in game)"},
+    {"graphics", "mirror_resolution_multiplier", graphics_section, L"Mirror resolution", nullptr},
+    {"graphics", "pbr", graphics_section, L"Materials & lighting", "PBR car paint, track lighting and headlights"},
+    {"graphics", "shadows", graphics_section, L"Shadows", "Cascaded, player car, headlight & screen-space shadows"},
+    {"graphics", "screen_space_lighting", graphics_section, L"Screen Space Lighting", "Ambient occlusion with one diffuse light bounce"},
+    {"graphics", "ssr", graphics_section, L"Reflections", "Live environment and screen-space reflections"},
+    {"graphics", "volumetric_lighting", graphics_section, L"Volumetric lighting", "Sun shafts during races"},
+    {"graphics", "gran_turismo_7_tonemapping", graphics_section, L"Tone mapping", "GT7 highlight curve and auto exposure"},
+    {"graphics", "bloom", graphics_section, L"Bloom", "Soft glow on lights and highlights"},
+    {"graphics", "motion_blur", graphics_section, L"Motion blur", "Camera, car and wheel motion blur"},
+    {"graphics", "fidelityfx_cas", graphics_section, L"Sharpening", "Contrast-adaptive sharpening (CAS)"},
+    {"graphics", "anisotropic_filtering", graphics_section, L"Texture filtering", "16x anisotropic 3D and smooth UI"},
+    {"game", "skip_intro", gameplay_section, L"Skip intro", "Jump straight to the title screen"},
+    {"game", "developer_cheats", gameplay_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
+    {"game", "ai_difficulty", gameplay_section, L"AI difficulty", "Auto per event, or 1 (easy) to 5 (hard)"},
+    {"game", "enable_unused_cars", gameplay_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
+    {"game", "quick_race_retry", gameplay_section, L"Quick retry", "Retry offline races from results"},
+    {"game", "driving_camera_orbit", gameplay_section, L"Camera orbit", "Look around with the right stick"},
+    {"game", "hood_camera", gameplay_section, L"Hood camera", "Add hood view to camera cycle"},
+    {"game", "modern_controls", gameplay_section, L"Modern controls", "GT7 gamepad layout (RT gas, LT brake/reverse)"},
+    {"game", "ps5_controller", gameplay_section, L"DualSense support", "Adaptive triggers, haptics and PS5 glass icons"},
+    {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
+    {"game", "showroom_inspection_controls", gameplay_section, L"Showroom upgrades", "Turntable, inspect, spec compare and 360\xC2\xB0 goods"},
+    {"game", "garage_sorting_favourites", gameplay_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
+    {"game", "language", interface_section, L"Language", "Menu and audio language"},
+    {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
+    {"game", "hide_car_scene_ui_on_idle", interface_section, L"Hide idle UI", "Hide menus after 10s idle in car views"},
+    {"game", "system_link_peer", online_section, L"System Link peers", "Comma-separated IPv4 addresses"},
+    {"game", "online_name", online_section, L"Player name", "Name shown in online rankings"},
+    {"game", "online_directory", online_section, L"Room directory", "Optional room server URL"},
+    {"game", "online_directory_key", online_section, L"Directory key", "Optional private server key"},
+    {"wheel", "enabled", wheel_section, L"Steering wheel", "Enable wheel, pedals and shifter"},
+    {"wheel", "force_feedback", wheel_section, L"Force feedback", "Wheel rumble and haptic feedback"},
+    {"wheel", "feedback_gain", wheel_section, L"Feedback strength", "Force feedback gain"},
+    {"wheel", "steering_deadzone", wheel_section, L"Steering deadzone", "Center deadzone"},
+    {"wheel", "steering_linearity", wheel_section, L"Steering linearity", "Response curve (1.0 = linear)"},
+};
+
+void present(Field& f, int index)
+{
+    std::string label = f.key;
+    std::replace(label.begin(), label.end(), '_', ' ');
+    label[0] = char(std::toupper(static_cast<unsigned char>(label[0])));
+    f.label = wide(label);
+    f.rank = 1000 + index;
+    f.restart = f.help.find("restart required") != std::string::npos || f.help.find("Restart after changing") != std::string::npos;
+    f.live = has_word(f.help, "live") || f.help.find("Updates during play") != std::string::npos;
+    f.summary = wide(strip_timing(f.help));
+    f.category = f.section == "wheel"         ? wheel_section
+                 : f.section == "graphics"    ? graphics_section
+                 : f.key.find("online_") == 0 ? online_section
+                                              : gameplay_section;
+    for (size_t i = 0; i < std::size(presentation); ++i)
+    {
+        const auto& p = presentation[i];
+        if (f.section != p.section || f.key != p.key)
+            continue;
+        f.category = p.category;
+        f.label = p.label;
+        f.rank = int(i) * 2;
+        if (p.summary)
+            f.summary = wide(p.summary);
+        break;
+    }
+    if (f.key == "backend")
+        f.choices = {"direct3d12", "vulkan", "auto"};
+    if (f.key == "aspect_ratio")
+        f.choices = {"0", "1", "2"};
+    if (f.key == "upscaler")
+        f.choices = {"off", "dlss", "fsr", "xess"};
+    if (f.key == "upscaler_mode")
+    {
+        f.choices = {"quality", "balanced", "performance", "ultra_performance", "native"};
+        f.depends_on = "upscaler";
+        f.depends_off = "off";
+    }
+    if (f.key == "ps5_controller")
+        f.depends_on = "modern_controls";
+    if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
+        f.depends_on = "enabled";
+    if (f.key == "feedback_gain")
+        f.depends_on = "force_feedback";
+    if (f.key == "ai_difficulty")
+        f.choices = {"auto", "1", "2", "3", "4", "5"};
+    if (f.key == "language")
+        f.choices.assign(xbox_languages.begin(), xbox_languages.end());
+    if (f.key == "mirror_resolution_multiplier")
+        f.choices = {"1", "2", "4", "8"};
+    if (f.key == "resolution_multiplier")
+        f.choices = {"1", "2", "3", "4", "5", "6", "8", "12"};
+    if (f.key == "iso")
+        f.kind = Kind::disc;
+    else if (f.section == "wheel" && f.rank >= 1000)
+        f.kind = Kind::binding;
+    else if (f.value == "true" || f.value == "false")
+        f.kind = Kind::toggle;
+    else if (!f.choices.empty())
+        f.kind = Kind::choice;
+    else if (f.key == "steering_deadzone" || f.key == "steering_linearity" ||
+             f.key == "feedback_gain")
+        f.kind = Kind::slider;
+    if (f.key == "steering_deadzone")
+        f.maximum = .25f;
+    if (f.key == "steering_linearity")
+    {
+        f.minimum = .25f;
+        f.maximum = 4;
+        f.step = .05f;
+    }
+    if (f.key == "feedback_gain")
+        f.step = .05f;
+    f.secret = f.key == "online_directory_key";
+    if (f.key == "online_name")
+        f.text_limit = 16;
+    if (f.key == "race_frame_limit")
+    {
+        f.text_limit = 4;
+        f.placeholder = L"60";
+    }
+    if (f.key == "system_link_peer")
+    {
+        f.text_limit = 255;
+        f.placeholder = L"192.168.1.2, 192.168.1.3";
+    }
+    if (f.key == "online_directory")
+        f.placeholder = L"http://server-ip:27986";
+    if (f.secret)
+        f.placeholder = L"Shared key";
+    f.wide = f.kind == Kind::choice || f.key == "graphics_upgrades";
+    if (f.kind == Kind::binding && f.help.empty())
+        f.help = "Assigned in Wheel > Calibrate controls.";
+}
+
+std::vector<Field> schema()
+{
+    std::vector<Field> fields;
+    std::istringstream in(settings_defaults);
+    std::string line, section, help;
+    bool after_key = false;
+    while (std::getline(in, line))
+    {
+        line = trim(line);
+        if (line.empty())
+        {
+            help.clear();
+            continue;
+        }
+        if (line.front() == ';')
+        {
+            if (after_key)
+                help.clear();
+            after_key = false;
+            if (!help.empty())
+                help += " ";
+            help += trim(line.substr(1));
+            continue;
+        }
+        if (line.front() == '[')
+        {
+            section = line.substr(1, line.size() - 2);
+            help.clear();
+            continue;
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        Field f;
+        f.section = section;
+        f.key = trim(line.substr(0, eq));
+        f.initial = f.value = trim(line.substr(eq + 1));
+        f.help = help;
+        after_key = true;
+        if (f.section != "wheel")
+            help.clear();
+        present(f, int(fields.size()));
+        fields.push_back(std::move(f));
+    }
+    return fields;
+}
+
+void save(const std::vector<Field>& fields,
+          const std::filesystem::path& destination = preferences())
+{
+    auto text = serialize(fields);
+    // Preserve a newer renderer's preference when opening its save with this build.
+    std::ifstream existing(destination);
+    const auto saved = read_values(existing);
+    existing.close();
+    const auto frame_generation = saved.find("graphics.frame_generation");
+    if (frame_generation != saved.end() &&
+        (frame_generation->second == "true" || frame_generation->second == "false"))
+        text += "\n[graphics]\nframe_generation = " + frame_generation->second + "\n";
+    std::istringstream input(text);
+    parse_pc_settings(input, destination);
+    std::filesystem::create_directories(destination.parent_path());
+    const auto staging = destination.wstring() + L"." + std::to_wstring(GetCurrentProcessId()) +
+                         L"." + std::to_wstring(GetTickCount64()) + L".tmp";
+    HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("Cannot save launcher choices; check folder permissions");
+    DWORD written = 0;
+    bool ok = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) &&
+              written == text.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(staging.c_str(), destination.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        DeleteFileW(staging.c_str());
+        throw std::runtime_error("Cannot publish launcher choices; previous choices preserved");
+    }
+    // A successful import/save completes migration away from the old player-facing INI.
+    std::error_code error;
+    if (destination == preferences())
+        std::filesystem::remove(cache_directory() / "settings.ini", error);
+}
+
+std::vector<Field> restore()
+{
+    auto fields = schema();
+    Values values;
+    auto path = preferences();
+    if (!std::filesystem::exists(path) && std::filesystem::exists(cache_directory() / "settings.ini"))
+    {
+        auto legacy = cache_directory() / "settings.ini";
+        // Migrate aliases using the existing parser, on a private destination only.
+        std::filesystem::create_directories(path.parent_path());
+        auto imported = path.parent_path() / "launcher-import.ini";
+        std::filesystem::copy_file(legacy, imported,
+                                   std::filesystem::copy_options::overwrite_existing);
+        try
+        {
+            load_pc_settings(imported, true);
+            std::ifstream file(imported);
+            values = read_values(file);
+            file.close();
+            std::ifstream original(legacy);
+            auto source = read_values(original);
+            if (source.count("files.iso"))
+                values["files.iso"] = source["files.iso"];
+            else if (source.count("game.iso"))
+                values["files.iso"] = source["game.iso"];
+            std::filesystem::remove(imported);
+        }
+        catch (...)
+        {
+            std::filesystem::remove(imported);
+            throw;
+        }
+    }
+    else if (std::filesystem::exists(path))
+    {
+        std::ifstream file(path);
+        if (!file)
+            throw std::runtime_error("Cannot read saved launcher choices");
+        values = read_values(file);
+    }
+    for (auto& f : fields)
+    {
+        if (auto it = values.find(f.section + "." + f.key); it != values.end())
+            f.value = it->second;
+        else if (f.section == "graphics" && f.key == "screen_space_lighting")
+        {
+            const auto it_gtao = values.find("graphics.gtao");
+            const auto it_ssgi = values.find("graphics.ssgi");
+            if (it_gtao != values.end() || it_ssgi != values.end())
+            {
+                const bool gtao_on = it_gtao == values.end() || it_gtao->second != "false";
+                const bool ssgi_on = it_ssgi == values.end() || it_ssgi->second != "false";
+                f.value = (gtao_on || ssgi_on) ? "true" : "false";
+            }
+        }
+        if (f.key == "upscaler" && f.value == "auto")
+            f.value = "fsr";
+    }
+    return fields;
+}
+
+std::wstring segment_label(const Field& f, const std::string& value)
+{
+    if (f.key == "backend")
+        return value == "direct3d12" ? L"Direct3D 12" : value == "vulkan" ? L"Vulkan" : L"Auto";
+    if (f.key == "aspect_ratio")
+        return value == "0" ? L"4:3" : value == "1" ? L"16:9" : L"21:9";
+    if (f.key == "resolution_multiplier" || f.key == "mirror_resolution_multiplier")
+        return wide(value) + L"\u00D7";
+    if (value == "dlss")
+        return L"DLSS";
+    if (value == "fsr")
+        return L"FSR";
+    if (value == "xess")
+        return L"XeSS";
+    if (value == "ultra_performance")
+        return L"Ultra Performance";
+    auto label = wide(value);
+    if (!label.empty())
+        label[0] = towupper(label[0]);
+    return label;
+}
+
+std::wstring summary_of(const Field& f)
+{
+    if (f.key == "mirror_resolution_multiplier")
+    {
+        const int n = std::atoi(f.value.c_str());
+        return L"Rear-view mirror (" + std::to_wstring(220 * n) + L"\u00D7" + std::to_wstring(64 * n) + L")";
+    }
+    if (f.key == "resolution_multiplier")
+    {
+        int n = std::atoi(f.value.c_str());
+        if (n <= 0)
+            return L"Scaled from original 640\u00D7480";
+        return std::to_wstring(640 * n) + L"\u00D7" + std::to_wstring(480 * n) + L" (" + std::to_wstring(n) + L"\u00D7 original)";
+    }
+    return f.summary;
+}
+
+std::wstring slider_text(const Field& f)
+{
+    float v = float(std::atof(f.value.c_str()));
+    wchar_t buffer[32];
+    if (f.key == "feedback_gain")
+        swprintf(buffer, 32, L"%d%%", int(std::lround(v * 100)));
+    else
+        swprintf(buffer, 32, L"%.2f", v);
+    return buffer;
+}
+
+std::wstring binding_text(const Field& f)
+{
+    if (f.value == "none")
+        return L"Unassigned";
+    const bool is_axis = std::find(std::begin(wheel_axes), std::end(wheel_axes), f.key) != std::end(wheel_axes);
+    try
+    {
+        const auto b = WheelBinding::decode(f.value, is_axis);
+        if (b.index < 0)
+            return L"Unassigned";
+        if (b.hat)
+        {
+            std::wstring dir;
+            if (b.low & SDL_HAT_UP) dir += L"\u2191";
+            if (b.low & SDL_HAT_DOWN) dir += L"\u2193";
+            if (b.low & SDL_HAT_LEFT) dir += L"\u2190";
+            if (b.low & SDL_HAT_RIGHT) dir += L"\u2192";
+            return L"Hat " + std::to_wstring(b.index + 1) + (dir.empty() ? L"" : L" " + dir);
+        }
+        if (is_axis)
+            return L"Axis " + std::to_wstring(b.index + 1) + (b.high < b.low ? L" (inv)" : L"");
+        return L"Btn " + std::to_wstring(b.index + 1);
+    }
+    catch (...)
+    {
+        return wide(f.value);
+    }
+}
+
+Config configuration()
+{
+    Config config;
+    config.title = L"Sega GT Online v" SGT_VERSION_WIDE;
+    config.wordmark = L"SEGA GT";
+    config.subtitle = L"ONLINE";
+    config.disc_prompt = L"Choose your European Sega GT Online disc image";
+    config.disc_filter = L"Xbox disc images (*.iso)\0*.iso\0All files\0*.*\0";
+    config.binding_hint = wheel_setup_hint;
+    config.cleanup_warning = L"Delete the entire cache, including saved games, replays, photos and settings? This cannot be undone.";
+    config.cleanup_detail = L"The next launch restores support files and prepares assets from your disc.";
+    config.cleanup_summary = L"Delete cached assets, settings and all player saves";
+    config.graphics_master = "graphics_upgrades";
+    for (int i = 0; i < section_count; ++i)
+        config.sections.push_back({section_names[i], section_notes[i], section_icons[i]});
+    config.restore = [] {
+        auto fields = restore();
+        int enabled_rank = 0;
+        for (const auto& f : fields)
+            if (f.section == "wheel" && f.key == "enabled")
+                enabled_rank = f.rank;
+        Field setup;
+        setup.kind = Kind::action;
+        setup.opens_window = true;
+        setup.section = "wheel";
+        setup.key = "calibrate";
+        setup.category = wheel_section;
+        setup.rank = enabled_rank + 1;
+        setup.label = L"Calibrate controls";
+        setup.summary = L"Bind steering, pedals, shifter and buttons";
+        setup.help = "Open the wheel calibration tool to bind steering, pedals, paddles, handbrake and H-pattern gears. Updates during play.";
+        setup.restart = false;
+        setup.live = true;
+        fields.push_back(std::move(setup));
+        return fields;
+    };
+    config.action_command = [](const std::string& key, const std::vector<Field>&) {
+        if (key != "calibrate") throw std::runtime_error("Unknown wheel setup action");
+        return quote(executable().wstring()) + L" --wheel-setup";
+    };
+    config.binding_command = [](const Field& field, const std::vector<Field>&) {
+        if (field.section != "wheel") throw std::runtime_error("Unknown binding section");
+        return quote(executable().wstring()) + L" --wheel-setup --control " + quote(wide(field.key));
+    };
+    config.binding_text = binding_text;
+    config.save = [](const std::vector<Field>& fields)
+    {
+        save(fields);
+    };
+    config.segment_label = segment_label;
+    config.summary = summary_of;
+    config.slider_text = slider_text;
+    config.launch_command = [](const std::vector<Field>& fields)
+    {
+        std::istringstream input(serialize(fields));
+        auto config = parse_pc_settings(input, preferences());
+        if (!std::filesystem::is_regular_file(config.iso))
+            throw std::runtime_error("Choose your European Sega GT Online disc image first.");
+        auto exe = executable();
+        std::wstring command = quote(exe.wstring()) + L" --play";
+        for (const auto& f : fields)
+            if (f.kind != Kind::action) command += L" --set " + quote(wide(f.section + "." + f.key + "=" + f.value));
+        if (command.size() >= 32767)
+            throw std::runtime_error("The launch arguments are too long");
+        return command;
+    };
+    return config;
+}
+} // namespace
+
+PcSettings launch_settings(const std::vector<std::string>& overrides)
+{
+    auto fields = restore();
+    std::set<std::string> seen;
+    for (const auto& option : overrides)
+    {
+        auto equal = option.find('=');
+        if (equal == std::string::npos)
+            throw std::runtime_error("--set expects section.key=value");
+        auto key = option.substr(0, equal);
+        if (!seen.insert(key).second)
+            throw std::runtime_error("Duplicate launch setting: " + key);
+        auto field = std::find_if(fields.begin(), fields.end(),
+                                  [&](auto& f)
+                                  {
+                                      return f.section + "." + f.key == key;
+                                  });
+        if (field == fields.end())
+            throw std::runtime_error("Unknown launch setting: " + key);
+        field->value = option.substr(equal + 1);
+    }
+    std::istringstream input(serialize(fields));
+    return parse_pc_settings(input, preferences());
+}
+
+void save_wheel_settings(const WheelSettings& wheel)
+{
+    auto fields = restore();
+    for (auto& f : fields)
+    {
+        if (f.section != "wheel") continue;
+        if (f.key == "enabled") f.value = wheel.enabled ? "true" : "false";
+        if (f.key == "force_feedback") f.value = wheel.force_feedback ? "true" : "false";
+        if (f.key == "feedback_gain") f.value = std::to_string(wheel.feedback_gain);
+        if (f.key == "steering_linearity") f.value = std::to_string(wheel.linearity);
+        if (f.key == "steering_deadzone") f.value = std::to_string(wheel.deadzone);
+        for (size_t i = 0; i < wheel.axes.size(); ++i)
+            if (f.key == wheel_axes[i]) f.value = wheel.axes[i].encode();
+        for (size_t i = 0; i < wheel.buttons.size(); ++i)
+            if (f.key == wheel_buttons[i]) f.value = wheel.buttons[i].encode();
+    }
+    save(fields);
+}
+
+int run_launcher()
+{
+    return recompilation_launcher::run(configuration());
+}
+
+int verify_launcher()
+{
+    recompilation_launcher::validate(configuration(), schema());
+    const auto test_directory = std::filesystem::temp_directory_path() /
+                                (L"sgt-launcher-check-" + std::to_wstring(GetCurrentProcessId()) +
+                                 L"-" + std::to_wstring(GetTickCount64()));
+    if (!std::filesystem::create_directory(test_directory))
+        throw std::runtime_error("Cannot create launcher verification directory");
+
+    struct Cleanup
+    {
+        std::filesystem::path directory;
+
+        ~Cleanup()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{test_directory};
+
+    auto saved_fields = schema();
+    for (auto& field : saved_fields)
+        if (field.key == "online_name")
+            field.value = "Panos";
+        else if (field.key == "mirror_resolution_multiplier")
+            field.value = "8";
+        else if (field.key == "aspect_ratio")
+            field.value = "2";
+        else if (field.key == "race_frame_limit")
+            field.value = "143";
+        else if (field.key == "vsync")
+            field.value = "true";
+        else if (field.key == "upscaler_mode")
+            field.value = "ultra_performance";
+    // Exercise the same command line the launcher passes to CreateProcessW.
+    // The adapter only checks that the chosen disc exists before launch.
+    const auto test_disc = test_directory / "disc with spaces.iso";
+    std::ofstream(test_disc).close();
+    auto profile = schema();
+    for (auto& field : profile)
+    {
+        if (field.kind == Kind::disc) field.value = utf8(test_disc.wstring());
+        else if (field.kind == Kind::toggle) field.value = field.initial == "true" ? "false" : "true";
+        else if (field.kind == Kind::choice)
+            field.value = field.initial == field.choices.back() ? field.choices.front() : field.choices.back();
+        else if (field.kind == Kind::slider) field.value = std::to_string(field.maximum);
+        else if (field.kind == Kind::binding) field.value = field.key + "/control/1/-32768/32767";
+        else if (field.key == "system_link_peer") field.value = "127.0.0.1:37681, 127.0.0.1:37682";
+        else if (field.key == "online_name") field.value = "Test Driver";
+        else if (field.key == "online_directory") field.value = "http://localhost:27986";
+        else if (field.key == "online_directory_key") field.value = "key with spaces";
+        else if (field.key == "race_frame_limit") field.value = "144";
+        if (field.value == field.initial)
+            throw std::runtime_error("Launcher command check needs a second value for " + field.key);
+    }
+    const auto command = configuration().launch_command(profile);
+    int argc = 0;
+    const std::unique_ptr<wchar_t*, decltype(&LocalFree)> args(CommandLineToArgvW(command.c_str(), &argc), LocalFree);
+    if (!args || argc != 2 + 2 * int(profile.size()) || std::wstring_view(args.get()[1]) != L"--play")
+        throw std::runtime_error("Launcher failed to build the complete Play command");
+    std::vector<std::string> overrides;
+    for (size_t i = 0; i < profile.size(); ++i)
+    {
+        const auto& field = profile[i];
+        overrides.push_back(utf8(args.get()[3 + 2 * i]));
+        if (std::wstring_view(args.get()[2 + 2 * i]) != L"--set" ||
+            overrides.back() != field.section + "." + field.key + "=" + field.value)
+            throw std::runtime_error("Play command changed launcher field " + field.key);
+    }
+    const auto parsed = launch_settings(overrides);
+    if (parsed.console_language != 7) throw std::runtime_error("Launcher lost the selected game language");
+    if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
+    for (const auto& field : profile)
+    {
+        if (field.section == "graphics" && (field.key == "vsync" || field.key == "race_frame_limit") &&
+            (field.restart || !field.live))
+            throw std::runtime_error("Launcher prevents live edits to " + field.key);
+    }
+    // Look up the decoded bindings by their guest control. Distinct values catch swapped rows.
+    for (size_t i = 0; i < parsed.graphics.wheel.axes.size(); ++i)
+        if (parsed.graphics.wheel.axes[i].encode() != wheel_axes[i] + std::string("/control/1/-32768/32767"))
+            throw std::runtime_error("Launcher axis mapping mismatch: " + std::string(wheel_axes[i]));
+    for (size_t i = 0; i < parsed.graphics.wheel.buttons.size(); ++i)
+        if (parsed.graphics.wheel.buttons[i].encode() != wheel_buttons[i] + std::string("/control/1/-32768/32767"))
+            throw std::runtime_error("Launcher button mapping mismatch: " + std::string(wheel_buttons[i]));
+    std::printf("Windows Play command passed all %zu launcher choices with non-default values.\n", profile.size());
+
+    const auto saved_path = test_directory / "launcher.ini";
+    std::ofstream(saved_path) << "[game]\nrealistic_car_physics = true\n[graphics]\ninferred_pbr_materials = false\nfxaa = true\nframe_generation = true\n";
+    save(saved_fields, saved_path);
+    std::ifstream imported(saved_path);
+    const auto stored = read_values(imported);
+    if (stored.count("graphics.inferred_pbr_materials") || stored.count("graphics.fxaa") ||
+        stored.at("graphics.pbr") != "true" ||
+        stored.count("game.realistic_car_physics") || stored.at("graphics.frame_generation") != "true")
+        throw std::runtime_error("Legacy settings migration failed");
+    auto saved = load_pc_settings(saved_path, true, false);
+    if (saved.online_name != "Panos" || !saved.graphics.ultrawide ||
+        saved.graphics.mirror_resolution_multiplier != 8 || saved.graphics.race_frame_limit != 143 ||
+        !saved.graphics.vsync || saved.graphics.upscaler_mode != "ultra_performance" || saved.graphics.fxaa)
+        throw std::runtime_error("Launcher persistence failed");
+    for (const auto& field : profile)
+    {
+        if (field.key == "fxaa")
+            throw std::runtime_error("Retired FXAA option remains in launcher");
+        if (field.key == "upscaler" &&
+            field.choices != std::vector<std::string>{"off", "dlss", "fsr", "xess"})
+            throw std::runtime_error("Unexpected upscaler choices in launcher");
+    }
+    const auto merged = launch_settings({"graphics.pbr=false", "graphics.screen_space_lighting=false", "graphics.ssr=false", "graphics.gran_turismo_7_tonemapping=false"});
+    if (merged.graphics.track_lighting || merged.graphics.headlight_illumination ||
+        merged.graphics.gtao || merged.graphics.ssgi ||
+        merged.graphics.dynamic_reflections || merged.graphics.auto_exposure || merged.graphics.fxaa)
+        throw std::runtime_error("Merged graphics toggles did not propagate");
+    imported.close();
+    std::ifstream baseline(saved_path, std::ios::binary);
+    const std::string valid_text{std::istreambuf_iterator<char>(baseline), std::istreambuf_iterator<char>()};
+    baseline.close();
+    saved_fields.front().value = "invalid\nvalue";
+    bool failed_save = false;
+    try
+    {
+        save(saved_fields, saved_path);
+    }
+    catch (...)
+    {
+        failed_save = true;
+    }
+    std::ifstream saved_file(saved_path, std::ios::binary);
+    const std::string retained{std::istreambuf_iterator<char>(saved_file),
+                               std::istreambuf_iterator<char>()};
+    saved_file.close();
+    if (!failed_save || retained != valid_text)
+        throw std::runtime_error("Failed edits changed saved launcher choices");
+    auto settings = launch_settings({"files.iso=disc with spaces.iso", "graphics.backend=vulkan",
+                                     "graphics.resolution_multiplier=5", "graphics.mirror_resolution_multiplier=4", "game.aspect_ratio=2",
+                                     "game.skip_intro=false"});
+    if (settings.graphics.backend != "vulkan" || settings.graphics.resolution_multiplier != 5 ||
+        settings.graphics.mirror_resolution_multiplier != 4 ||
+        !settings.graphics.ultrawide || settings.skip_intro ||
+        settings.iso != (package() / "disc with spaces.iso").lexically_normal())
+        throw std::runtime_error("Launch settings round-trip failed");
+    for (const auto& options :
+         std::vector<std::vector<std::string>>{{"graphics.backend=wrong"},
+                                               {"game.skip_intro=yes"},
+                                               {"graphics.race_frame_limit=29"},
+                                               {"graphics.race_frame_limit=1001"},
+                                               {"graphics.race_frame_limit=-1"},
+                                               {"graphics.race_frame_limit=144hz"},
+                                               {"graphics.race_frame_limit=60.5"},
+                                               {"graphics.vsync=yes"},
+                                               {"graphics.mirror_resolution_multiplier=0"},
+                                               {"graphics.mirror_resolution_multiplier=3"},
+                                               {"graphics.mirror_resolution_multiplier=16"},
+                                               {"graphics.mirror_resolution_multiplier=2junk"},
+                                               {"graphics.mirror_resolution_multiplier=2", "graphics.mirror_resolution_multiplier=4"},
+                                               {"files.iso=a\nb"},
+                                               {"unknown.key=1"},
+                                               {"game.skip_intro=true", "game.skip_intro=false"}})
+    {
+        bool rejected = false;
+        try
+        {
+            launch_settings(options);
+        }
+        catch (...)
+        {
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("Invalid launch setting accepted");
+    }
+    if (quote(L"C:\\folder with spaces\\") != L"\"C:\\folder with spaces\\\\\"")
+        throw std::runtime_error("Windows argument quoting failed");
+    const auto cfg = configuration();
+    for (const auto& field : profile)
+    {
+        if (field.kind != Kind::binding) continue;
+        const auto cmd = cfg.binding_command(field, profile);
+        if (cmd.find(L"--wheel-setup --control ") == std::wstring::npos ||
+            cmd.find(wide(field.key)) == std::wstring::npos)
+            throw std::runtime_error("Binding command failed for " + field.key);
+        const auto label = cfg.binding_text(field);
+        if (label.empty() || label == L"Unassigned")
+            throw std::runtime_error("Binding display label failed for " + field.key);
+    }
+    std::puts("Launcher verification passed: every default parsed, CLI overrides, relative disc "
+              "paths, validation, wheel binding chips and Windows quoting.");
+    return 0;
+}
+
+int clear_release_assets()
+{
+    const auto root = cache_directory();
+    check_cache_tree(root);
+    std::filesystem::remove_all(root);
+    std::puts("Removed the game cache.");
+    return 0;
+}
+} // namespace sgt::host

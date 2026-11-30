@@ -1,0 +1,254 @@
+name: Build & Auto Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version increment (minor: 1.0 -> 1.1, major: 1.x -> 2.0)"
+        required: false
+        default: "minor"
+        type: choice
+        options:
+          - minor
+          - major
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    # Skip bot-authored version bump commits or explicit [skip release] commits.
+    if: "!contains(github.event.head_commit.message, '[skip release]') && !startsWith(github.event.head_commit.message, 'chore(release):')"
+
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Visual Studio CMake generator
+        id: vs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $major = (& $vswhere -latest -property installationVersion).Split('.')[0]
+          $gen = switch ($major) {
+            '18' { 'Visual Studio 18 2026' }
+            '17' { 'Visual Studio 17 2022' }
+            default { throw "Unsupported Visual Studio major version: $major" }
+          }
+          "generator=$gen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "Detected CMake generator: $gen"
+
+      - name: Compute next automatic version and bulleted changelog
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bump = "${{ github.event.inputs.bump || 'minor' }}"
+
+          $lastTag = (git tag -l 'v[0-9]*.[0-9]*' --sort=-v:refname | Select-Object -First 1)
+          if (-not $lastTag) {
+            $nextVer = '1.0'
+          } else {
+            $parts = $lastTag.TrimStart('v', 'V').Split('.')
+            $maj = [int]$parts[0]
+            $min = [int]$parts[1]
+            if ($bump -eq 'major') {
+              $nextVer = "$($maj + 1).0"
+            } else {
+              $nextVer = "$maj.$($min + 1)"
+            }
+          }
+          $nextTag = "v$nextVer"
+          $assetName = "sega_gt_online_${nextTag}.exe"
+
+          if ($lastTag) {
+            $commits = @(git log "${lastTag}..HEAD" --no-merges --pretty=format:"- %s (%h)")
+          } else {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)")
+          }
+          if ($commits.Count -eq 0) {
+            $commits = @("- Maintenance update ($(git rev-parse --short HEAD))")
+          }
+
+          $lines = @(
+            "## Sega GT Online Recompilation $nextTag",
+            "",
+            "### What's Changed"
+          ) + $commits + @(
+            "",
+            "---",
+            "",
+            "### How to Install / Update",
+            "- **Already installed?** Just launch the app - it automatically detects **$nextTag**, downloads ``$assetName``, launches it, and removes the old executable.",
+            "- **First time?** Download ``$assetName``, run it, and select your own European Sega GT Online Xbox ISO."
+          )
+          Set-Content -Path release_notes.md -Value ($lines -join "`n") -Encoding UTF8
+
+          "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asset=$assetName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "Computed release: $nextTag ($assetName)"
+
+      - name: Setup Python and capstone
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install capstone
+
+      - name: Cache shader compilers (glslang + DXC)
+        id: cache-shader-tools
+        uses: actions/cache@v4
+        with:
+          path: .local/ci-tools
+          key: shader-tools-glslang-16.6.0-dxc-1.9.2609-win64
+
+      - name: Download glslangValidator and DXC (on cache miss)
+        if: steps.cache-shader-tools.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path .local\ci-tools -Force | Out-Null
+
+          $glslangZip = '.local\ci-tools\glslang.zip'
+          Invoke-WebRequest -Uri 'https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-windows-x86_64-release.zip' -OutFile $glslangZip
+          Expand-Archive -LiteralPath $glslangZip -DestinationPath .local\ci-tools\glslang -Force
+          Remove-Item $glslangZip -Force
+
+          $dxcZip = '.local\ci-tools\dxc.zip'
+          Invoke-WebRequest -Uri 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip' -OutFile $dxcZip
+          Expand-Archive -LiteralPath $dxcZip -DestinationPath .local\ci-tools\dxc -Force
+          Remove-Item $dxcZip -Force
+
+      - name: Add shader compilers (dxc + glslangValidator) to PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $glslang = Get-ChildItem '.local\ci-tools\glslang' -Recurse -Filter 'glslangValidator.exe' | Select-Object -First 1
+          if (-not $glslang) { throw 'glslangValidator.exe not found in cached archive' }
+          $glslang.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          $dxc = Get-ChildItem '.local\ci-tools\dxc' -Recurse -Filter 'dxc.exe' |
+            Where-Object { $_.FullName -like '*\x64\dxc.exe' } | Select-Object -First 1
+          if (-not $dxc) { throw 'x64 dxc.exe not found in cached archive' }
+          $dxc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Output "Using glslangValidator: $($glslang.FullName)"
+          Write-Output "Using DXC: $($dxc.FullName)"
+
+      - name: Fetch private build inputs from Dropbox secret (BUILD_INPUTS_URL)
+        shell: pwsh
+        env:
+          BUILD_INPUTS_URL: ${{ secrets.BUILD_INPUTS_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:BUILD_INPUTS_URL) {
+            throw "Missing repository secret BUILD_INPUTS_URL. Pack inputs with tools/pack_ci_inputs.ps1, upload to Dropbox, and add its link as secret BUILD_INPUTS_URL."
+          }
+          # Auto-convert Dropbox ?dl=0 share links to direct-download ?dl=1.
+          $url = $env:BUILD_INPUTS_URL.Trim() -replace '([?&])dl=0(&|$)', '${1}dl=1${2}'
+          if ($url -like '*dropbox.com*' -and $url -notmatch '[?&]dl=1(&|$)') {
+            $sep = if ($url.Contains('?')) { '&' } else { '?' }
+            $url = "${url}${sep}dl=1"
+          }
+          New-Item -ItemType Directory -Path .local\ci-inputs -Force | Out-Null
+          $zip = '.local\ci-inputs\inputs.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRedirection 10
+          Expand-Archive -LiteralPath $zip -DestinationPath .local\ci-inputs\unpacked -Force
+          Remove-Item $zip -Force
+
+          New-Item -ItemType Directory -Path original -Force | Out-Null
+          Copy-Item -LiteralPath .local\ci-inputs\unpacked\original\default.xbe -Destination original\default.xbe -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath original\default.xbe).Hash.ToLowerInvariant()
+          if ($hash -ne '612a55b9a7ed8e5c06490562f423dfafc19956ec4978be0a67d3c9dd18f0f237') {
+            throw "default.xbe SHA-256 mismatch (got $hash). Verify BUILD_INPUTS_URL points to the European default.xbe zip."
+          }
+          Write-Output "Verified European default.xbe and unpacked launcher/ + tools/x86/."
+
+      - name: Cache patched SDL3 build
+        id: cache-sdl
+        uses: actions/cache@v4
+        with:
+          path: .local/SDL3-3.4.16
+          key: sdl3-3.4.16-${{ steps.vs.outputs.generator }}-${{ hashFiles('tools/build-sdl.ps1', 'tools/patch_sdl_*.py') }}
+
+      - name: Build patched SDL3 (on cache miss)
+        if: steps.cache-sdl.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          .\tools\build-sdl.ps1 -Generator "${{ steps.vs.outputs.generator }}" -Python python
+
+      - name: Cache DLSS / FSR / XeSS SDKs
+        uses: actions/cache@v4
+        with:
+          path: |
+            .local/dlss-sdk
+            .local/fsr-sdk
+            .local/xess-sdk
+          key: upscalers-${{ hashFiles('tools/fetch-*.cmake') }}
+
+      - name: Configure and build Release standalone EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $launcherDir = (Resolve-Path '.local\ci-inputs\unpacked\launcher').Path
+          $x86Dir = (Resolve-Path '.local\ci-inputs\unpacked\tools\x86').Path
+          cmake -S . -B .local\build-ci -G "${{ steps.vs.outputs.generator }}" -A x64 `
+            -DSGT_PUBLISH=OFF `
+            "-DSGT_VERSION=${{ steps.version.outputs.version }}" `
+            "-DRECOMPILATIONS_LAUNCHER_DIR=$launcherDir" `
+            "-DRECOMPILATIONS_X86_DIR=$x86Dir"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+
+          cmake --build .local\build-ci --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
+
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $asset = "dist/${{ steps.version.outputs.asset }}"
+          Copy-Item -LiteralPath .local\build-ci\Release\sega_gt_online.exe -Destination $asset -Force
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+          Set-Content -Path dist/SHA256SUMS.txt -Value "$sha  ${{ steps.version.outputs.asset }}" -Encoding ASCII
+          Write-Output "Built $asset (SHA-256: $sha)"
+
+      - name: Commit bumped VERSION and push tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Content -Path VERSION -Value "${{ steps.version.outputs.version }}" -NoNewline -Encoding ASCII
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet VERSION
+          if ($LASTEXITCODE -ne 0) {
+            git add VERSION
+            git commit -m "chore(release): ${{ steps.version.outputs.tag }} [skip release]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          }
+          git tag -a "${{ steps.version.outputs.tag }}" -m "Sega GT Online Recompilation ${{ steps.version.outputs.tag }}"
+          git push origin "${{ steps.version.outputs.tag }}"
+
+      - name: Publish GitHub Release with standalone EXE and SHA256SUMS
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Sega GT Online Recompilation ${{ steps.version.outputs.tag }}"
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+          files: |
+            dist/${{ steps.version.outputs.asset }}
+            dist/SHA256SUMS.txt

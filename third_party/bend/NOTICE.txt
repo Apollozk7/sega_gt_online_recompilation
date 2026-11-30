@@ -1,0 +1,9 @@
+Bend Studio screen space shadows
+Copyright 2023 Sony Interactive Entertainment.
+Licensed under Apache-2.0; see LICENSE.txt.
+Source: https://www.bendstudio.com/blog/inside-bend-screen-space-shadows/
+Copied from Spartan Engine's bend_sss_cpu.h and bend_sss_gpu.hlsl.
+Spartan float-literal and minimum depth-thickness adaptations are retained.
+SDL adaptations: typed 2D resources, explicit far-depth border reads, bounded
+output writes, conventional depth, and native SDL GPU dispatch bindings.
+Shadow sample partitions and visual parameters are configurable at runtime.

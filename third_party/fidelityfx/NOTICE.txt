@@ -1,0 +1,4 @@
+AMD FidelityFX SSSR: GPUOpen-Effects/FidelityFX-SSSR commit 34dcacd1feefcfab2855b82e76c7d711f2020a75.
+AMD FidelityFX reflection denoiser: GPUOpen-Effects/FidelityFX-Denoiser commit d7dfecbabe7b9523b14e7b067216e06b86e8d189.
+MIT licensed. The SSSR header is adapted for bounded traversal and non-power-of-two depth mip dimensions. The temporal shader removes redundant scalar any() for SPIR-V validation. Shader adapters use direct dispatch over the full image rather than indirect tile lists.
+Blue-noise data is the first two dimensions of the upstream samplerCPP 1spp Owen-scrambled Sobol tile (128x128), stored as unsigned bytes; the adapter converts bytes to (value+0.5)/256 and rotates the tile per frame.

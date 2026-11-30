@@ -1,0 +1,6 @@
+/original/
+/.local/
+/build/
+.ruff_cache/
+__pycache__/
+*.pyc

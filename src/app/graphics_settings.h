@@ -1,0 +1,193 @@
+#pragma once
+#include <SDL3/SDL.h>
+#include <array>
+#include <filesystem>
+#include <string>
+#include <tuple>
+#include <istream>
+#include "input/wheel_input.h"
+
+namespace sgt::host
+{
+struct OcclusionSettings
+{
+    bool gtao_bent_normals = true;
+    float gtao_radius = 0.90f;
+    float gtao_intensity = 1.f;
+    float screen_space_shadows_intensity = 1.f;
+    float screen_space_shadows_surface_thickness = .005f;
+    float screen_space_shadows_bilinear_threshold = .04f;
+    float screen_space_shadows_contrast = 4.f;
+    unsigned screen_space_shadows_samples = 256;
+    unsigned screen_space_shadows_hard_samples = 0;
+    unsigned screen_space_shadows_fade_samples = 64;
+    bool screen_space_shadows_ignore_edge_pixels = true;
+    bool screen_space_shadows_bilinear_sampling_offset = true;
+    bool screen_space_shadows_precision_offset = false;
+
+    bool operator==(const OcclusionSettings& o) const
+    {
+        return std::tie(gtao_bent_normals, gtao_radius, gtao_intensity,
+                        screen_space_shadows_intensity, screen_space_shadows_surface_thickness,
+                        screen_space_shadows_bilinear_threshold, screen_space_shadows_contrast,
+                        screen_space_shadows_samples, screen_space_shadows_hard_samples,
+                        screen_space_shadows_fade_samples, screen_space_shadows_ignore_edge_pixels,
+                        screen_space_shadows_bilinear_sampling_offset,
+                        screen_space_shadows_precision_offset) ==
+               std::tie(o.gtao_bent_normals, o.gtao_radius, o.gtao_intensity,
+                        o.screen_space_shadows_intensity, o.screen_space_shadows_surface_thickness,
+                        o.screen_space_shadows_bilinear_threshold, o.screen_space_shadows_contrast,
+                        o.screen_space_shadows_samples, o.screen_space_shadows_hard_samples,
+                        o.screen_space_shadows_fade_samples,
+                        o.screen_space_shadows_ignore_edge_pixels,
+                        o.screen_space_shadows_bilinear_sampling_offset,
+                        o.screen_space_shadows_precision_offset);
+    }
+
+    bool operator!=(const OcclusionSettings& o) const
+    {
+        return !(*this == o);
+    }
+};
+
+struct GameplaySettings
+{
+
+
+    int ai_difficulty = -1; // -1 follows event progression; 0..4 are authored skill tiers.
+    bool goods_preview_360_rotation = true;
+    bool driving_camera_orbit = true;
+    bool hood_camera = true;
+    bool modern_controls = true;
+    bool ps5_haptics = true;
+    bool car_shop_turntable = true;
+    bool hide_car_scene_ui_on_idle = true;
+    bool enable_unused_cars = false;
+    bool shop_car_comparison = true;
+    bool garage_sorting_favourites = true;
+    bool quick_race_retry = true;
+    bool remember_menu_selections = true;
+    bool ps5_controller_prompts = true;
+    bool showroom_inspection_controls = true;
+    bool grounded_road_markings = true;
+    bool save_backup_rotation = true;
+};
+
+struct GraphicsSettings
+{
+    bool graphics_upgrades = true;
+    bool high_quality_fonts = true;
+    GameplaySettings gameplay;
+    WheelSettings wheel;
+    OcclusionSettings occlusion;
+    std::string backend = "direct3d12";
+    std::filesystem::path settings_file;
+    unsigned resolution_multiplier = 4;
+    unsigned mirror_resolution_multiplier = 1;
+    unsigned race_frame_limit = 60; // Global display cap; legacy key. Zero uncaps; logic stays at 60 Hz.
+    bool vsync = false;
+    bool widescreen = false;
+    bool ultrawide = false;
+    bool xbox_hd = false;
+    bool anisotropic_filtering = true;
+    bool hdr = true;
+    bool fxaa = false;
+    bool motion_blur = true;
+    bool dlss_enabled = true;
+    std::string dlss_mode = "quality";
+    std::string upscaler = "fsr";
+    std::string upscaler_mode = "quality";
+    std::string fsr_mode = "quality";
+    std::string xess_mode = "quality";
+    bool pbr = true;
+    bool screen_space_lighting = true;
+    bool gtao = true;
+    bool shadows = true;
+    bool ssr = true;
+    bool ssgi = true;
+    bool volumetric_lighting = true;
+    bool bloom = true;
+    bool gran_turismo_7_tonemapping = true;
+    bool fidelityfx_cas = true;
+    bool track_lighting = true;
+    bool headlight_illumination = true;
+    bool dynamic_reflections = true;
+    bool auto_exposure = true;
+
+    const char* driver() const
+    {
+        return backend == "auto" ? nullptr : backend.c_str();
+    }
+
+    SDL_GPUDevice* create_gpu() const;
+    SDL_Renderer* create_renderer(SDL_Window*) const;
+};
+
+// Ctrl+G is a temporary comparison override; individual settings are retained.
+void request_graphics_toggle();
+bool renderer_graphics_upgrades(SDL_Renderer*);
+unsigned renderer_resolution_multiplier(SDL_Renderer*);
+unsigned renderer_race_frame_limit(SDL_Renderer*);
+bool renderer_anisotropic_filtering(SDL_Renderer*);
+bool renderer_widescreen(SDL_Renderer*);
+bool renderer_hd(SDL_Renderer*);
+bool renderer_widescreen_ui_layout(SDL_Renderer*);
+float renderer_camera_aspect(SDL_Renderer*);
+bool renderer_hdr(SDL_Renderer*);
+bool renderer_fxaa(SDL_Renderer*);
+bool renderer_motion_blur(SDL_Renderer*);
+bool renderer_shadows(SDL_Renderer*);
+bool renderer_ssr(SDL_Renderer*);
+bool renderer_ssgi(SDL_Renderer*);
+bool renderer_volumetric_lighting(SDL_Renderer*);
+bool renderer_bloom(SDL_Renderer*);
+bool renderer_gt7_tonemapping(SDL_Renderer*);
+bool renderer_material_detail(SDL_Renderer*);
+bool renderer_cas(SDL_Renderer*);
+bool renderer_headlight_projector(SDL_Renderer*);
+bool renderer_ggx_multiscattering(SDL_Renderer*);
+bool renderer_histogram_exposure(SDL_Renderer*);
+bool renderer_distributed_reflection_filtering(SDL_Renderer*);
+bool renderer_track_lighting(SDL_Renderer*);
+bool renderer_headlight_illumination(SDL_Renderer*);
+bool renderer_headlight_shadows(SDL_Renderer*);
+bool renderer_dynamic_reflections(SDL_Renderer*);
+bool renderer_reflection_parallax(SDL_Renderer*);
+bool renderer_environment_lighting(SDL_Renderer*);
+bool renderer_auto_exposure(SDL_Renderer*);
+bool renderer_specular_antialiasing(SDL_Renderer*);
+bool renderer_temporal_gtao(SDL_Renderer*);
+
+unsigned renderer_ai_skill(SDL_Renderer*, unsigned event_skill);
+bool renderer_goods_preview_360_rotation(SDL_Renderer*);
+bool renderer_driving_camera_orbit(SDL_Renderer*);
+bool renderer_ps5_haptics(SDL_Renderer*);
+bool renderer_car_shop_turntable(SDL_Renderer*);
+bool renderer_qol(SDL_Renderer*, const char* key);
+bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer*);
+bool renderer_enable_unused_cars(SDL_Renderer*);
+bool renderer_pbr(SDL_Renderer*);
+bool renderer_gtao(SDL_Renderer*);
+bool renderer_screen_space_shadows(SDL_Renderer*);
+OcclusionSettings renderer_occlusion_settings(SDL_Renderer*);
+void verify_hdr_output(SDL_Renderer*);
+
+// Missing default file uses defaults; an explicitly requested path must exist.
+inline constexpr std::array<const char*, 7> xbox_languages{"english", "japanese", "german", "french", "spanish", "italian", "greek"};
+struct PcSettings
+{
+    GraphicsSettings graphics;
+    bool skip_intro = true;
+    bool developer_cheats = false;
+    unsigned console_language = 1;
+    std::filesystem::path iso;
+    std::string system_link_peer;
+    std::string online_directory, online_directory_key, online_name = "Player";
+};
+
+PcSettings load_pc_settings(const std::filesystem::path&, bool required, bool migrate = true);
+PcSettings parse_pc_settings(std::istream&, const std::filesystem::path&, bool legacy = false);
+// Poll/debounce the per-renderer settings watcher at safe frame boundaries.
+void poll_graphics_settings(SDL_Renderer*);
+std::filesystem::path renderer_settings_file(SDL_Renderer*);
+} // namespace sgt::host

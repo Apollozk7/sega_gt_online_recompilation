@@ -1,0 +1,103 @@
+# European XBE entry passes this startup routine to PsCreateSystemThreadEx.
+0018b398
+# Official Event placing routine reached by the Champion-final regression.
+00128e40
+# Indirect task callback reached during the first game update after XNet startup.
+0011e2d0
+# Indirect allocation callback reached after the SEGA logo during archive loading.
+0005c910
+# Title object update registered by its translated constructor at 0x5c730.
+0005afd0
+# Registered C++ termination handler encountered during the mode-4 selector.
+001fdf6e
+# Ctrl and Disp callbacks installed by the live scene constructor at 0x6ee50.
+0006e470
+0006e340
+# Scene 3 main-menu draw callback reached on the first phase-2 update.
+00070ff0
+# Career garage controller's registered update and draw callbacks.
+000c40f0
+000c6b90
+# Adjustor thunk reached when presenting main-menu destination 5.
+00148220
+# Display-pass callbacks reached after confirming menu selections 6 and 7.
+000dabb0
+00065b70
+# Car selector draw callback reached from Chronicle.
+00089c20
+# Destination 6 invokes this adjustor thunk before entering 0xfbb10.
+000fe380
+# Callback reached after drawing the lit car-selection mesh in Quick Battle.
+0005d070
+# Quick Battle course-selector draw callback enters the original carousel.
+0008a830
+# Callback reached from the career garage at phase 20.
+00043e40
+# Career garage object teardown callback for the +0x7c subobject.
+000498f0
+# Quick Battle camera update dispatched after the engine layers start.
+00017f80
+# Camera transition callback reached during Quick Battle grid setup.
+00022e40
+# Vehicle camera initialization dispatched during the Quick Battle countdown.
+0001d6d0
+# Race display task reached after driver-camera setup in grid phase 7.
+000b7860
+# Rival state branch dispatched on the first Quick Battle driving ticks after GO.
+0011206f
+# Watch fleet-selection preview camera callback reached after confirming one car.
+00079440
+# Watch race coordinator selects the exterior chase camera update thunk before the grid.
+00022ac0
+# My Garage update registered by constructor 0xc5b50 on the owned-car route.
+000c0fc0
+# Scalar deleting destructor dispatched through 0x2c012c after the Champion finish.
+00154a60
+# Champion podium draw callback reached in first-place reward phase 1.
+00135b80
+# Cash-prize draw callback reached after the Champion podium in reward phase 3.
+00135400
+# Deferred car-status cleanup callback reached when leaving Garage Parts.
+001136c0
+# Chronicle callback reached after accepting the first car and transmission.
+00054de0
+# Group-14 draw callback reached during Chronicle stage entry.
+00136440
+# Shop dialog result thunk invoked when confirming a Chronicle modification.
+00115b30
+# Rampant Cup draw-mode 3 callback for course markers illuminated by nearby cars.
+0002e250
+# Rampant Cup modes 8/12 callback drawing course markers from paired visibility counts.
+0002de80
+# C license entry dispatches the opening and stable trial panels.
+00135fa0
+# Chronicle final result child teardown after the sixth qualifying stage.
+00053c70
+# Chronicle completion presentation draw dispatched after the final result child.
+00055b50
+# Career garage row one, Event Race selector draw.
+001382e0
+# Event Race 37 dispatches the NOS HUD draw thunk for its race field.
+000376b0
+# Gathering race draw callback adjusts its subobject and tail-calls 0x1684a0.
+00168550
+# Replay Studio Edit dispatches the camera update installed by 0x1b8a0.
+0001b680
+# Replay editor draw dispatch for the authored backdrop, timer and paused overlay.
+00146d70
+# Three-player Quick Battle dispatches the original broadcast director for its fourth view.
+00017e90
+# Both career parts shops dispatch the offer panel after selecting the first category.
+00118450
+# Creating a System Link room dispatches its lobby overlay draw.
+000d3c00
+# Both System Link participants draw the car selector after the host starts setup.
+000ae090
+# Car Shop Sell dispatches this interface thunk when its confirmation closes.
+0004fc50
+# The WMA file media object's virtual initializer reads its ASF header from the Xbox disk.
+00240eda
+# Changing the Sound panel's user playlist releases the current WMA player.
+0015f970
+# The WMA media object releases its last reference when the playlist changes tracks.
+00241866
