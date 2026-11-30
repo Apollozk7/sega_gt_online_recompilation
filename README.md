@@ -1,5 +1,7 @@
 # Sega GT Online — PC Recompilation
 
+![Sega GT Online PC Recompilation — Ford Mustang GT Showroom](docs/media/compare-showroom-on.png)
+
 A complete, standalone native Windows recompilation of **Sega GT Online** (Original Xbox).
 
 > **[Download Latest Release (Windows x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
@@ -21,14 +23,14 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 ### Car Showroom
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
-| ![Car showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Car showroom with upgrades on](docs/media/compare-showroom-on.png) |
+| ![Ford Mustang GT showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Ford Mustang GT showroom with upgrades on](docs/media/compare-showroom-on.png) |
 
-### Starting Grid
-| Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
+### Restored Content & Localization
+| 11 Unreleased & Unfinished Cut Cars | Full Greek Localization & 4× HD Fonts |
 | :---: | :---: |
-| ![Starting grid with upgrades off](docs/media/compare-race-off.png) | ![Starting grid with upgrades on](docs/media/compare-race-on.png) |
+| ![Unreleased & Unfinished 11 cut models in Car Maker Select](docs/media/unreleased-cars.png) | ![Greek localization in SEGA GT 2002 career menu](docs/media/language-greek.png) |
 
-*(Interactive drag-slider comparisons are also available on [panoskarabelas.com/ports/sega-gt-online](https://panoskarabelas.com/ports/sega-gt-online/).)*
+*(Interactive drag-slider comparisons are available on [panoskarabelas.com/ports/sega-gt-online](https://panoskarabelas.com/ports/sega-gt-online/).)*
 
 ---
 
