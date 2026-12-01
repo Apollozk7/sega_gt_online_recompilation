@@ -1013,7 +1013,7 @@ class XboxGraphics
     bool use_modern_headlights() const { return use_mirror && use_projector; }
     SDL_GPUGraphicsPipeline* shadow_depth_pipeline(uint32_t stride, uint32_t uv_offset, bool strip, bool alpha_tested);
     void sample_race_headlights(Cpu& cpu);
-    void render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked);
+    void render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked, bool csm_only = false);
     void render_headlight_shadow_maps(SDL_GPUTexture* source);
     float ao_radius = 1, ao_intensity = 1;
     SceneFilter scene_depth, camera_velocity, race_velocity, motion_tiles, motion_neighbors, camera_blur;

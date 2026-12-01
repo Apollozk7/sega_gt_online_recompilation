@@ -1522,7 +1522,7 @@ void XboxGraphics::release_course_shadow_cache()
 void XboxGraphics::observe_course_draw(Cpu& cpu)
 {
     course_renderer_entered = true;
-    if (!use_shadows || !guest_memory) return;
+    if ((!use_shadows && !use_shafts) || !guest_memory) return;
     if (cpu.rd32(0x5230d0u) != 3u) return;
     build_course_shadow_cache(cpu);
 }
@@ -2174,10 +2174,10 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     course_shadow_cache.valid = (course_shadow_cache.opaque_vb != nullptr || course_shadow_cache.alpha_vb != nullptr);
 }
 
-void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked)
+void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked, bool csm_only)
 {
     frame_shadows = {};
-    if (!use_shadows) return;
+    if (!use_shadows && !csm_only) return;
 
     // Lazy-create shadow depth textures and comparison sampler once so contact_apply
     // always binds valid comparison-enabled shadow samplers even when a pass is skipped.
@@ -2228,9 +2228,10 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         shadow_compare_sampler = SDL_CreateGPUSampler(device, &smp);
         if (!shadow_compare_sampler) throw std::runtime_error(SDL_GetError());
     }
-    const bool has_local_point = stage_lighting.valid && stage_lighting.local_light_count > 0;
+    const bool has_local_point = !csm_only && stage_lighting.valid && stage_lighting.local_light_count > 0;
     const bool has_dir_light = depth_info.key_light[3] > 0.f;
     const bool use_course_cache = !parked && course_shadow_cache.valid && course_renderer_entered;
+    if (csm_only && !use_course_cache) return;
     if ((!use_course_cache && (shadow_casters_target != source || shadow_casters.empty())) ||
         !current_camera.valid || !current_camera.projection[0] || !current_camera.projection[5] ||
         !current_camera.projection[11] || (!has_dir_light && !has_local_point))
@@ -2449,7 +2450,7 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             }
         }
 
-        if (player_caster_count > 0 && pmin[0] < pmax[0] && pmin[1] < pmax[1] && pmin[2] < pmax[2])
+        if (!csm_only && player_caster_count > 0 && pmin[0] < pmax[0] && pmin[1] < pmax[1] && pmin[2] < pmax[2])
         {
             const float dx_car = has_car_bounds ? (car_wmax[0] - car_wmin[0]) : (pmax[0] - pmin[0]);
             const float dy_car = has_car_bounds ? (car_wmax[1] - car_wmin[1]) : (pmax[1] - pmin[1]);
@@ -2727,14 +2728,17 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                     }
                 }
 
-                for (size_t i = 0; i < shadow_casters.size(); ++i)
+                if (!csm_only)
                 {
-                    const auto& cu = culls[i];
-                    if (!cu.valid) continue;
-                    if (cu.bounded && (cu.max_x < plan.cx - plan.radius || cu.min_x > plan.cx + plan.radius ||
-                                       cu.max_y < plan.cy - plan.radius || cu.min_y > plan.cy + plan.radius))
-                        continue;
-                    submit_caster(cmd, pass, shadow_casters[i], plan.eye_to_clip, bound_pipe, bound_vb, bound_vb_off, bound_ib);
+                    for (size_t i = 0; i < shadow_casters.size(); ++i)
+                    {
+                        const auto& cu = culls[i];
+                        if (!cu.valid) continue;
+                        if (cu.bounded && (cu.max_x < plan.cx - plan.radius || cu.min_x > plan.cx + plan.radius ||
+                                           cu.max_y < plan.cy - plan.radius || cu.min_y > plan.cy + plan.radius))
+                            continue;
+                        submit_caster(cmd, pass, shadow_casters[i], plan.eye_to_clip, bound_pipe, bound_vb, bound_vb_off, bound_ib);
+                    }
                 }
             }
             SDL_EndGPURenderPass(pass);
@@ -3715,10 +3719,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     }
     const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
     if (!reconstruct && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
+    const bool render_csm_for_shafts = !shadows_ready && shafts && depth_image != scene_depths.end();
     frame_shadows = {};
-    if (shadows_ready)
+    if (shadows_ready || render_csm_for_shafts)
     {
-        render_shadow_maps(source, depth_image->second, parked);
+        render_shadow_maps(source, depth_image->second, parked, render_csm_for_shafts);
         if (do_gpu_prof) prof_mark("02_shadow_maps");
     }
     frame_headlights = {};

@@ -38,18 +38,28 @@ float samplePlayerVolumeSun(float3 rel)
     return playerShadow.SampleCmpLevelZero(playerShadowSampler, suv, saturate(sdepth - 0.0005));
 }
 
-float sampleScreenSpaceOcclusion(float3 samplePos, float3 sunView, float z)
+float sampleScreenSpaceOcclusion(float3 samplePos, float3 sunView, float z, float jitter)
 {
-    [unroll] for (int j = 0; j < 6; ++j)
+    // Continuous jittered linear screen-space raymarch fallback when CSM is unavailable,
+    // avoiding powers-of-two jumps that would stamp disconnected slices of occluders.
+    const int ssSteps = 12;
+    float maxDist = clamp(z * 0.35, 6.0, 32.0);
+    float dt = maxDist / float(ssSteps);
+    [unroll] for (int j = 0; j < ssSteps; ++j)
     {
-        float3 probe = samplePos + sunView * (max(0.85, z * 0.018) * float(1u << j));
+        float3 probe = samplePos + sunView * ((float(j) + jitter) * dt);
         if (probe.z <= 0.05) break;
         float2 tap = (probe.xy * focalOffset.xy / probe.z + focalOffset.zw) * float2(0.5, -0.5) + 0.5;
         if (any(tap < 0.0) || any(tap >= 1.0)) break;
         if (inShaftMirror(tap)) continue;
         float d = sceneDepth.SampleLevel(pointClamp, tap, 0);
-        if (d > 0.0 && d < 1.0 && shaftDepth(d) + max(0.12, probe.z * 0.006) < probe.z)
-            return 0.0;
+        if (d > 0.0 && d < 1.0)
+        {
+            float surfaceZ = shaftDepth(d);
+            float thickness = max(0.35, probe.z * 0.035);
+            if (surfaceZ + max(0.12, probe.z * 0.006) < probe.z && probe.z - surfaceZ < thickness)
+                return 0.0;
+        }
     }
     return 1.0;
 }
@@ -131,7 +141,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
         else
         {
-            visibility = sampleScreenSpaceOcclusion(rayPosZ * z, sunView, z);
+            visibility = sampleScreenSpaceOcclusion(rayPosZ * z, sunView, z, jitter);
         }
 
         float hRel = max(0.0, worldY - baseHeight);
