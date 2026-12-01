@@ -13,5 +13,5 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float4 orig = original.Load(int3(pixel, 0));
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw))
         return orig;
-    return float4(encodeSRGBFast(reconstructed.Load(int3(pixel, 0)).rgb), orig.a);
+    return float4(encodeSRGBFastHdr(reconstructed.Load(int3(pixel, 0)).rgb), orig.a);
 }

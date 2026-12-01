@@ -95,10 +95,10 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
     float3 oldBent=safeNormal(float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz)));
     float m1=now.x,m2=now.x*now.x,cnt=1;
     float curZTol=max(.08,zNow*.045);
-    [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x)
+    static const int2 kCross[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+    [unroll] for(int i=0;i<4;++i)
     {
-        if(x==0 && y==0) continue;
-        int2 q=clamp(pixel+int2(x,y),0,size-1);
+        int2 q=clamp(pixel+kCross[i],0,size-1);
 #ifdef XBOX_AO
         float4 gq=depth.Load(int3(q,0));
         float z=projection.z/max(1-gq.w,1e-7);

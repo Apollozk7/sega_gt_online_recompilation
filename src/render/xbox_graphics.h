@@ -263,7 +263,12 @@ class XboxGraphics
     unsigned previous_frame_limit = UINT32_MAX;
     int observed_vsync = -1;
     const bool hdr_output;
+    const bool float_scene;
     const SDL_GPUTextureFormat rgba_target_format;
+    bool extended_scene_active() const
+    {
+        return float_scene && (hdr_output || use_pbr || use_tonemap || use_bloom || use_exposure);
+    }
     float paper_white_nits = 80.f, display_headroom = 1.f;
     void update_hdr_display();
     // Xbox color math and HUD blending use sRGB code values. FP16 retains
@@ -950,11 +955,11 @@ class XboxGraphics
         unsigned count = 0;
         std::array<HeadlightSource, 6> lamps{};
     };
-    static constexpr unsigned sun_cascade_size = 4096;
+    static constexpr unsigned sun_cascade_size = 2048;
     static constexpr unsigned sun_cascade_count = 4;
     static constexpr unsigned sun_atlas_cols = 2;
     static constexpr unsigned sun_atlas_rows = 2;
-    static constexpr unsigned player_shadow_size = 4096;
+    static constexpr unsigned player_shadow_size = 2048;
     static constexpr unsigned point_shadow_size = 1536;
     static constexpr unsigned point_atlas_cols = 3;
     static constexpr unsigned point_atlas_rows = 2;
@@ -1545,7 +1550,10 @@ public:
     explicit XboxGraphics(SDL_Renderer* host)
         : renderer(host), device(SDL_GetGPURendererDevice(host)), frame_stats(host),
           hdr_output(sgt::host::renderer_hdr(host)),
-          rgba_target_format(hdr_output ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM),
+          float_scene(hdr_output || SDL_GPUTextureSupportsFormat(
+              device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
+              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)),
+          rgba_target_format(float_scene ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM),
           render_scale(sgt::host::renderer_resolution_multiplier(host)),
           anisotropic_filtering(sgt::host::renderer_anisotropic_filtering(host)), use_mirror(sgt::host::renderer_graphics_upgrades(host)),
           use_exposure(sgt::host::renderer_auto_exposure(host)), use_fxaa(sgt::host::renderer_fxaa(host)), use_tonemap(sgt::host::renderer_gt7_tonemapping(host)),

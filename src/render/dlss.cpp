@@ -139,7 +139,7 @@ struct Dlss::Impl
     std::shared_ptr<Context> context;
     NVSDK_NGX_Handle* handle = nullptr;
     NVSDK_NGX_PerfQuality_Value quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
-    bool hdr = false, alpha = false;
+    bool hdr = false, reversed_depth = false;
 
     ~Impl()
     {
@@ -162,7 +162,7 @@ struct Dlss::Impl
         options.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
                                        NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
                                        (p.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0) |
-                                       (p.alpha ? NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling : 0);
+                                       (p.reversed_depth ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
         // SDK defaults choose NVIDIA's recommended transformer model per mode.
         const auto result =
             NGX_D3D12_CREATE_DLSS_EXT(static_cast<ID3D12GraphicsCommandList*>(command), 1, 1,
@@ -210,7 +210,7 @@ struct Dlss::Impl
 };
 
 Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
-           const std::string& mode, bool alpha)
+           const std::string& mode, bool reversed_depth)
     : impl_(std::make_unique<Impl>())
 {
     auto& p = *impl_;
@@ -221,7 +221,7 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
     {
         p.context = context(device);
         p.hdr = hdr;
-        p.alpha = alpha;
+        p.reversed_depth = reversed_depth;
         p.output_width = output_width;
         p.output_height = output_height;
         p.quality = mode == "dlaa"               ? NVSDK_NGX_PerfQuality_Value_DLAA
@@ -256,8 +256,6 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
         if (!ok)
             throw std::runtime_error("NGX could not create DLSS Super Resolution");
         p.enabled = true;
-        if (p.alpha)
-            std::puts("DLSS alpha reconstruction enabled for transparent preview.");
         std::printf("DLSS %s: %dx%d -> %dx%d, %u jitter phases, auto exposure, UI excluded.\n",
                     mode.c_str(), p.width, p.height, output_width, output_height, p.phases);
         char milestone[160]{};
@@ -278,7 +276,7 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
 #else
     (void)device;
     (void)hdr;
-    (void)alpha;
+    (void)reversed_depth;
     (void)mode;
 #endif
 }

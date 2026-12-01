@@ -72,11 +72,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 m1 = now.rgb, m2 = now.rgb * now.rgb;
     float cnt = 1.0;
     float curZTol = max(0.08, zNow * 0.045);
-    [unroll] for (int y = -1; y <= 1; ++y)
-    [unroll] for (int x = -1; x <= 1; ++x)
+    static const int2 kCross[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    [unroll] for (int i = 0; i < 4; ++i)
     {
-        if (x == 0 && y == 0) continue;
-        int2 q = clamp(pixel + int2(x, y), 0, size - 1);
+        int2 q = clamp(pixel + kCross[i], 0, size - 1);
         float4 gq = geometry.Load(int3(q, 0));
         if (gq.w >= 0.999999) continue;
         float zq = 1.0 / max(1.0 - gq.w, 1e-7);

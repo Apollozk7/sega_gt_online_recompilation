@@ -36,10 +36,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     float3 sum = 0;
     float weights = 0;
-    [unroll] for (int y = -2; y <= 2; ++y)
-    [unroll] for (int x = -2; x <= 2; ++x)
+    [unroll] for (int y = -1; y <= 1; ++y)
+    [unroll] for (int x = -1; x <= 1; ++x)
     {
-        if (abs(x) + abs(y) > 2) continue;
         int2 q = center + int2(x, y);
         if (any(q < 0) || any(q >= bSize)) continue;
         float4 tap = bounce.Load(int3(q, 0));

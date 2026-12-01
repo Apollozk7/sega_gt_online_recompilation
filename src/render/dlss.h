@@ -13,7 +13,7 @@ class Dlss
     std::unique_ptr<Impl> impl_;
 
 public:
-    Dlss(SDL_GPUDevice*, int output_width, int output_height, bool hdr, const std::string& mode, bool alpha = false);
+    Dlss(SDL_GPUDevice*, int output_width, int output_height, bool hdr, const std::string& mode, bool reversed_depth = false);
     ~Dlss();
     bool active() const;
     int render_width() const;

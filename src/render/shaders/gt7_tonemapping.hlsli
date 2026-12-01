@@ -187,7 +187,11 @@ float gt7_evaluate_curve(float x, gt7_curve c)
         return c.ka + c.kb * exp(x * c.kc);
     }
 
-    // toe and linear blend for shadows and mids
+    // toe and linear blend for shadows and mids (skip pow completely in linear region)
+    if (x >= c.mid_point)
+    {
+        return x;
+    }
     float weight_linear = gt7_smooth_step(x, 0.0f, c.mid_point);
     float weight_toe    = 1.0f - weight_linear;
     float toe_mapped    = c.mid_point * pow(max(x / c.mid_point, 0.0f), c.toe_strength);
@@ -213,7 +217,7 @@ float3 gran_turismo_7(float3 rgb, float max_display_nits, bool is_hdr)
     const float fade_end    = 1.16f;
 
     // For neutral grey (fb_target, fb_target, fb_target), LMS == fb_target so I == inverse_eotf(fb_target).
-    float ucs_target_lum = gt7_inverse_eotf(fb_target);
+    float ucs_target_lum = is_hdr ? gt7_inverse_eotf(fb_target) : 0.585122381f;
 
     // analyze brightness using ictcp
     float3 ucs;

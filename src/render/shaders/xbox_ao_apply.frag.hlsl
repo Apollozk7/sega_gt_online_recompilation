@@ -110,6 +110,15 @@ float3 reconstructDepthNormal(float2 uv, float3 fallback)
 }
 
 #ifdef XBOX_CONTACT_SHADOWS
+static const float2 kVogel6[6] = {
+    float2( 0.288675,  0.000000),
+    float2(-0.368723,  0.337546),
+    float2( 0.056400, -0.643008),
+    float2( 0.428643,  0.631553),
+    float2(-0.857827, -0.123107),
+    float2( 0.777221, -0.613528)
+};
+
 static const float2 kVogel8[8] = {
     float2( 0.250000,  0.000000),
     float2(-0.319323,  0.292323),
@@ -119,6 +128,19 @@ static const float2 kVogel8[8] = {
     float2( 0.673093, -0.531331),
     float2(-0.181841,  0.903227),
     float2(-0.569820, -0.793111)
+};
+
+static const float2 kVogel10[10] = {
+    float2( 0.223607,  0.000000),
+    float2(-0.285611,  0.261462),
+    float2( 0.043687, -0.498072),
+    float2( 0.332026,  0.489199),
+    float2(-0.664470, -0.095358),
+    float2( 0.602033, -0.475237),
+    float2(-0.162643,  0.807871),
+    float2(-0.509662, -0.709380),
+    float2( 0.920663,  0.129322),
+    float2(-0.804469,  0.581163)
 };
 
 static const float2 kVogel12[12] = {
@@ -187,13 +209,13 @@ bool sunCascadeCoords(float3 worldPos, int cascade, out float2 uv, out float dep
     return all(uv > 0.01) && all(uv < 0.99) && depth > 0.002 && depth < 0.998;
 }
 
-float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, float ca, float sa)
+float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, bool isParked, float ca, float sa)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
     float texel = sunRight.w;
     float worldTexel = 2.0 * texel / origin.w;
-    float normalBias = min(worldTexel * (1.0 + 2.2 * slope), 0.35);
+    float normalBias = min(max(worldTexel * (1.8 + 3.2 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), 0.35);
     float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - origin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
@@ -201,9 +223,25 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     if (any(uv <= 0.001) || any(uv >= 0.999) || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = max(0.00008, worldTexel * (0.35 + 0.85 * slope) * depthRange.y);
+    float bias = max(isParked ? 0.00045 : 0.00018, worldTexel * (0.75 + 1.5 * slope) * depthRange.y);
     float reference = depth - bias;
     float angularRadius = sunUp.w;
+    float halfTexel = 0.5 * texel;
+    float maxTexel = 1.0 - halfTexel;
+
+    // Distant cascades (52..460m) have sub-pixel penumbrae; rotated 4-tap PCF matches PCSS
+    // visually while eliminating blocker search and extra atlas fetches per distant pixel.
+    [branch] if (cascade >= 2)
+    {
+        float farRadius = 1.35 * texel;
+        float vis = 0.0;
+        [unroll] for (int j = 0; j < 4; ++j)
+        {
+            float2 q = clamp(uv + rotVogel(kVogel8[j * 2], ca, sa) * farRadius, halfTexel, maxTexel);
+            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
+        }
+        return vis * 0.25;
+    }
 
     uint width, height;
     sunShadow.GetDimensions(width, height);
@@ -212,8 +250,6 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.08, texel * 1.5, 8.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
-    float halfTexel = 0.5 * texel;
-    float maxTexel = 1.0 - halfTexel;
     int2 centerPx = min(int2(sunAtlasUV(clamp(uv, halfTexel, maxTexel), cascade) * atlasDim), atlasMax);
     float centerTap = sunShadow.Load(int3(centerPx, 0));
     if (centerTap < reference)
@@ -221,9 +257,9 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
         blockerDepth += centerTap;
         blockers += 1.0;
     }
-    [unroll] for (int i = 0; i < 8; ++i)
+    [unroll] for (int i = 0; i < 6; ++i)
     {
-        float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel6[i], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = min(int2(sunAtlasUV(q, cascade) * atlasDim), atlasMax);
         float tap = sunShadow.Load(int3(px, 0));
         if (tap < reference)
@@ -241,16 +277,16 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.30, blockers * (1.0 / 9.0));
+    float blockerRamp = smoothstep(0.0, 0.30, blockers * (1.0 / 7.0));
     float separation = max(0.0, (depth - avgBlocker) / depthRange.y);
     float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 10.0 * texel);
     float vis = 0.0;
-    [unroll] for (int j = 0; j < 16; ++j)
+    [unroll] for (int j = 0; j < 10; ++j)
     {
-        float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * radius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel10[j], ca, sa) * radius, halfTexel, maxTexel);
         vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
     }
-    return vis * 0.0625;
+    return vis * 0.1;
 }
 
 float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float ca, float sa)
@@ -286,9 +322,9 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
         blockerDepth += centerTap;
         blockers += 1.0;
     }
-    [unroll] for (int i = 0; i < 8; ++i)
+    [unroll] for (int i = 0; i < 6; ++i)
     {
-        float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel6[i], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = min(int2(q * mapDim), mapMax);
         float tap = playerShadow.Load(int3(px, 0));
         if (tap < reference)
@@ -306,16 +342,16 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.25, blockers * (1.0 / 9.0));
+    float blockerRamp = smoothstep(0.0, 0.25, blockers * (1.0 / 7.0));
     float separation = max(0.0, (depth - avgBlocker) / playerDepthRange.y);
     float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 14.0 * texel);
     float vis = 0.0;
-    [unroll] for (int j = 0; j < 16; ++j)
+    [unroll] for (int j = 0; j < 10; ++j)
     {
-        float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * radius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel10[j], ca, sa) * radius, halfTexel, maxTexel);
         vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, reference);
     }
-    vis *= 0.0625;
+    vis *= 0.1;
     float2 edge = min(uv, 1.0 - uv);
     float borderFade = smoothstep(0.0, 0.03, min(edge.x, edge.y));
     return lerp(1.0, vis, borderFade);
@@ -624,8 +660,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool hasSsgi = doSsgi && any(indirectIrr > 0) && dot(indirectIrr, float3(0.2126, 0.7152, 0.0722)) > 1e-5;
     bool hasAo = doAo && aoValid && ao < 0.999;
 
-    // Evaluate shadows first (without decoding sRGB or fetching pbrSpec until needed).
-    float3 diffShadow = float3(1.0, 1.0, 1.0);
+    // Evaluate shadows first (without decoding sRGB, fetching pbrSpec, or reading stageIbl until needed).
+    float shadowFactor = 0.0;
+    float shadowLightRatio = 1.0;
     float specShadow = 1.0;
     bool hasShadow = false;
     if (hasDir || hasPoint)
@@ -643,7 +680,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float ptDist = length(toPoint);
         float3 L_pt = ptDist > 1e-4 ? (toPoint / ptDist) : float3(0, 1, 0);
         float ptNdotL = dot(worldNormal, L_pt);
-        float ptRangeFade = hasPoint ? saturate(1.0 - pow(saturate(ptDist / max(pointLightPos.w, 1.0)), 4.0)) : 0.0;
+        float ptRatio = saturate(ptDist / max(pointLightPos.w, 1.0));
+        float ptRatio2 = ptRatio * ptRatio;
+        float ptRangeFade = hasPoint ? saturate(1.0 - ptRatio2 * ptRatio2) : 0.0;
         float ptFacing = (hasPoint && ptRangeFade > 0.001) ? smoothstep(0.0, 0.16, ptNdotL) : 0.0;
 
         if (dirFacing > 0.001 || ptFacing > 0.001)
@@ -699,21 +738,20 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                             }
                             if (chosen >= 0)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, ca, sa);
-                                if (chosen < 3)
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, isParked, ca, sa);
+                                float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
+                                float blend = smoothstep(0.82, 0.96, maxCoord);
+                                [branch] if (blend > 0.001)
                                 {
-                                    float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
-                                    float blend = smoothstep(0.82, 0.96, maxCoord);
-                                    if (blend > 0.001)
+                                    float vNext = 1.0;
+                                    if (chosen < 3)
                                     {
                                         float2 nextUV;
                                         float nextDepth;
                                         if (sunCascadeCoords(worldPos, chosen + 1, nextUV, nextDepth))
-                                        {
-                                            float vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, ca, sa);
-                                            csmVis = lerp(csmVis, vNext, blend);
-                                        }
+                                            vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, isParked, ca, sa);
                                     }
+                                    csmVis = lerp(csmVis, vNext, blend);
                                 }
                             }
                             float farFade = smoothstep(sunForward.w, sunForward.w * 0.85, eyeZ);
@@ -725,7 +763,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             }
 
             float ptVis = 1.0;
-            if (ptFacing > 0.001)
+            [branch] if (ptFacing > 0.001)
                 ptVis = samplePointShadowPCSS(worldPos, worldNormal, ptNdotL, ca, sa);
 
             if (hasPoint)
@@ -733,30 +771,23 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 float ptAtt = 1.0 / max(pointLightAtten.x + ptDist * (pointLightAtten.y + ptDist * pointLightAtten.z), 0.15);
                 float dirE = hasDir ? max(pointShadowProj.w, options.x) * max(NdotL, 0.05) * dirFacing : 0.0;
                 float ptE = pointLightColor.w * ptAtt * ptRangeFade * max(ptNdotL, 0.05) * ptFacing;
-                float ambFloor = isParked ? 0.22 : 0.28;
+                float ambFloor = isParked ? 0.30 : 0.36;
                 float unshadowed = ambFloor + dirE + ptE;
                 float shadowed = ambFloor + dirE * dirVis + ptE * ptVis;
-                float lightRatio = saturate(shadowed / max(unshadowed, 1e-4));
-                float shadowFactor = saturate(1.0 - lightRatio);
+                shadowLightRatio = saturate(shadowed / max(unshadowed, 1e-4));
+                shadowFactor = saturate(1.0 - shadowLightRatio);
                 if (shadowFactor > 0.0005)
                 {
-                    float3 shadowTint = isParked ? float3(0.96, 0.97, 1.0) : float3(0.88, 0.94, 1.06);
-                    diffShadow = lerp(float3(1.0, 1.0, 1.0), shadowTint, shadowFactor) * lightRatio;
-                    specShadow = lerp(1.0, isParked ? 0.42 : 0.68, shadowFactor);
+                    specShadow = lerp(1.0, isParked ? 0.45 : 0.58, shadowFactor);
                     hasShadow = true;
                 }
             }
             else
             {
-                float shadowFactor = (1.0 - dirVis) * dirFacing;
+                shadowFactor = (1.0 - dirVis) * dirFacing;
                 if (shadowFactor > 0.0005)
                 {
-                    float directDarken = isParked
-                        ? clamp(options.x * 1.15, 0.48, 0.72)
-                        : clamp(options.x * 1.45, 0.58, 0.85);
-                    float3 skyTint = isParked ? float3(1.0, 1.0, 1.0) : float3(0.88, 0.94, 1.06);
-                    diffShadow = lerp(float3(1.0, 1.0, 1.0), (1.0 - directDarken) * skyTint, shadowFactor);
-                    specShadow = lerp(1.0, 0.72, shadowFactor);
+                    specShadow = lerp(1.0, 0.52, shadowFactor);
                     hasShadow = true;
                 }
             }
@@ -765,13 +796,36 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     if (!hasShadow && !hasAo && !hasSsgi) return color;
 
-    float3 linColor = decodeSRGBFast(color.rgb);
+    StageIblData ibl = loadStageIbl(stageIbl);
+    float3 linColor = decodeSRGBFastHdr(color.rgb);
     float4 specBuf = hasPbrSpec ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
 
     // Apply shadows.
     if (hasShadow)
     {
+        float3 shadowSkyTint = float3(0.74, 0.90, 1.34);
+        if (stageIblValid(ibl) && ibl.liveValid > 0.05)
+        {
+            float zL = dot(ibl.skyZenith, float3(0.2126, 0.7152, 0.0722));
+            if (zL > 0.01)
+                shadowSkyTint = lerp(float3(0.76, 0.90, 1.30), clamp(ibl.skyZenith / zL, 0.68, 1.42), 0.65);
+        }
+        float3 skyTint = isParked ? float3(0.95, 0.97, 1.03) : shadowSkyTint;
+        float3 diffShadow;
+        if (hasPoint)
+        {
+            diffShadow = lerp(float3(1.0, 1.0, 1.0), skyTint, shadowFactor) * shadowLightRatio;
+        }
+        else
+        {
+            // Sky-lit cast shadows: keep asphalt texture visible & cool sky-tinted
+            // instead of crushing sunlit shadows into opaque black ink.
+            float directDarken = isParked
+                ? clamp(options.x * 0.84, 0.36, 0.54)
+                : clamp(options.x * 0.80, 0.34, 0.50);
+            diffShadow = lerp(float3(1.0, 1.0, 1.0), (1.0 - directDarken) * skyTint, shadowFactor);
+        }
         if (hasPbrSpec && rough > 0.001)
         {
             float3 specIbl0 = min(max(specBuf.rgb, 0.0), linColor);
@@ -796,18 +850,19 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         if (hasAo)
         {
             bool bentEnabled = aoParams.z > 0.5;
-            float aoVis = pow(ao, aoParams.x);
+            // Deepen tight near-field contact crevices (tires, wheel wells, under-chassis)
+            // so cars look physically planted without muddying open mid-range surfaces.
+            float aoVis = pow(ao, aoParams.x * 1.22) * lerp(0.76, 1.0, smoothstep(0.08, 0.48, ao));
             float occAmount = saturate(1.0 - aoVis);
             float NoV = max(dot(N, V), 0.001);
             float3 R = reflect(-V, N);
 
-            StageIblData ibl = loadStageIbl(stageIbl);
             float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
             float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
-            float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
+            float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.20, 0.58) : 0.30;
             float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
             float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
-            float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
+            float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.45, 1.0) : 1.0;
 
             if (hasPbrSpec && rough > 0.001)
             {
@@ -818,10 +873,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                     float3 L = normalize(aoSunLight.xyz);
                     float NoL = saturate(dot(N, L));
                     float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
-                    sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+                    sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.22 * smoothstep(0.28, 0.78, aoVis);
                 }
 
-                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
+                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.38);
                 float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
 
                 float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
@@ -838,7 +893,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             }
             else
             {
-                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
+                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.38);
                 float bentFactor = bentDiffShift;
                 if (bentEnabled)
                 {
@@ -878,13 +933,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             }
 
             float linLum = dot(aoLin, float3(0.2126, 0.7152, 0.0722));
-            float shoulder = 1.0 / (1.0 + linLum * 0.55);
+            float shoulder = 1.0 / (1.0 + linLum * 0.35);
             float3 diffuseBounce = estAlbedo * indirectIrr * (aoParams.y * diffuseShare * shoulder);
             linColor = max(aoLin + max(diffuseBounce, 0.0), aoLin);
         }
     }
 
-    color.rgb = encodeSRGBFast(max(linColor, 0.0));
+    color.rgb = encodeSRGBFastHdr(max(linColor, 0.0));
     return color;
 #else
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw)) return color;
@@ -1025,7 +1080,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool bentEnabled = (flags & 1u) != 0u;
     bool hasSpecBuf = (flags & 2u) != 0u;
     float3 skyUp = dot(viewUp.xyz, viewUp.xyz) > 0.25 ? normalize(viewUp.xyz) : float3(0, 1, 0);
-    float3 preAoLin = decodeSRGBFast(color.rgb);
+    float3 preAoLin = decodeSRGBFastHdr(color.rgb);
     float4 specBuf = hasSpecBuf ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
     float3 specIbl = (rough > 0.001) ? min(max(specBuf.rgb, 0), preAoLin) : float3(0, 0, 0);
@@ -1034,7 +1089,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 aoLin = preAoLin;
     if (ao < 0.999)
     {
-        float aoVis = pow(ao, options.x);
+        float aoVis = pow(ao, options.x * 1.22) * lerp(0.76, 1.0, smoothstep(0.08, 0.48, ao));
         float occAmount = saturate(1.0 - aoVis);
         float NoV = max(dot(N, V), 0.001);
         float3 R = reflect(-V, N);
@@ -1042,10 +1097,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         StageIblData ibl = loadStageIbl(stageIbl);
         float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
         float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
-        float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
+        float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.20, 0.58) : 0.30;
         float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
         float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
-        float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
+        float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.45, 1.0) : 1.0;
 
         if (rough > 0.001)
         {
@@ -1056,10 +1111,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 float3 L = normalize(sunLight.xyz);
                 float NoL = saturate(dot(N, L));
                 float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
-                sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+                sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.22 * smoothstep(0.28, 0.78, aoVis);
             }
 
-            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
+            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.38);
             float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
 
             float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
@@ -1077,7 +1132,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
         else
         {
-            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
+            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.38);
             float bentFactor = bentDiffShift;
             if (bentEnabled)
             {
@@ -1117,12 +1172,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
 
         float linLum = dot(aoLin, float3(0.2126, 0.7152, 0.0722));
-        float shoulder = 1.0 / (1.0 + linLum * 0.55);
+        float shoulder = 1.0 / (1.0 + linLum * 0.35);
         float3 diffuseBounce = estAlbedo * indirectIrr * (ssgiParams.x * diffuseShare * shoulder);
         finalLin = max(aoLin + max(diffuseBounce, 0), aoLin);
     }
 
-    color.rgb = encodeSRGBFast(max(finalLin, 0));
+    color.rgb = encodeSRGBFastHdr(max(finalLin, 0));
     return color;
 #endif
 }

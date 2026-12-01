@@ -1658,11 +1658,11 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
             }
             g.target_scales.emplace(g.surfaces[i], g.render_scale);
             if (i == 3) continue;
-            if (g.hdr_output) g.hdr_surfaces.insert(g.surfaces[i]);
+            if (g.float_scene) g.hdr_surfaces.insert(g.surfaces[i]);
             const auto props = SDL_CreateProperties();
             if (props && SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB) &&
                 SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, g.surfaces[i]) &&
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, g.hdr_output ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
+                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, g.float_scene ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
                 SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, desc.width) &&
                 SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, desc.height))
                 g.display_textures[i] = SDL_CreateTextureWithProperties(g.renderer, props);
@@ -2546,7 +2546,7 @@ void XboxGraphics::bind_surface(Cpu& cpu, uint32_t value, bool depth, std::ostre
                 texture = SDL_CreateGPUTexture(device, &desc);
                 if (!texture) throw std::runtime_error(SDL_GetError());
                 target_scales.emplace(texture, scale);
-                if (hdr_output && desc.format == rgba_target_format) hdr_surfaces.insert(texture);
+                if (float_scene && desc.format == rgba_target_format) hdr_surfaces.insert(texture);
             }
             target = texture;
             if (!depth && swizzled_color_descriptor) swizzled_bind_revision = texture_revisions[target];

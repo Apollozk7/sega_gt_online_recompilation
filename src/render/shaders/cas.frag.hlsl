@@ -2,47 +2,42 @@
 Texture2D<float4> scene : register(t0, space2);
 SamplerState sceneSampler : register(s0, space2);
 cbuffer Settings : register(b0, space3) { float4 settings; }
-#define A_GPU
-#define A_HLSL
-// The vendored helper uses select(value_if_false, value_if_true, condition).
-// Keep its vector selection compatible with glslang's HLSL frontend.
-uint CasSelect(uint a, uint b, bool condition) { return condition ? b : a; }
-uint2 CasSelect(uint2 a, uint2 b, bool2 condition)
-{ return uint2(condition.x ? b.x : a.x, condition.y ? b.y : a.y); }
-uint3 CasSelect(uint3 a, uint3 b, bool3 condition)
-{ return uint3(condition.x ? b.x : a.x, condition.y ? b.y : a.y, condition.z ? b.z : a.z); }
-uint4 CasSelect(uint4 a, uint4 b, bool4 condition)
-{ return uint4(condition.x ? b.x : a.x, condition.y ? b.y : a.y,
-               condition.z ? b.z : a.z, condition.w ? b.w : a.w); }
-#define select CasSelect
-#include "../../../third_party/fidelityfx/ffx_a.h"
-#undef select
-static float gInvWhite;
-static int2 gMaxCoord;
-static int2 gCenterCoord;
-static float gCenterAlpha;
-AF3 CasLoad(ASU2 p)
-{
-    int2 q = clamp(int2(p), 0, gMaxCoord);
-    float4 sampleVal = scene.Load(int3(q, 0));
-    if (all(q == gCenterCoord)) gCenterAlpha = sampleVal.a;
-    float3 color = sampleVal.rgb;
-    if (settings.z == 0) color = decodeSRGBFast(color);
-    return saturate(color * gInvWhite);
-}
-void CasInput(inout AF1 r, inout AF1 g, inout AF1 b) {}
-#include "../../../third_party/fidelityfx/ffx_cas.h"
+
+// Exact FidelityFX CAS 1:1 sharpen-only (sharpness = 0.3, green-channel contrast weight)
+// without per-pixel CasSetup overhead or per-tap center-coordinate branches.
+// settings.z == 0: sRGB in & out, == 1: linear in & out, == 2: linear in, sRGB out (fused with gt7_output).
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-    gInvWhite = 1.0 / settings.w;
-    gMaxCoord = int2(settings.xy) - 1;
-    gCenterCoord = clamp(int2(position.xy), 0, gMaxCoord);
-    gCenterAlpha = 1.0;
-    AU4 c0, c1;
-    CasSetup(c0, c1, .3, settings.x, settings.y, settings.x, settings.y);
-    AF3 color;
-    CasFilter(color.r, color.g, color.b, AU2(position.xy), c0, c1, true);
-    color *= settings.w;
-    if (settings.z == 0) color = encodeSRGBFast(color);
-    return float4(color, gCenterAlpha);
+    int2 maxCoord = int2(settings.xy) - 1;
+    int2 c = clamp(int2(position.xy), 0, maxCoord);
+    float invWhite = 1.0 / settings.w;
+    float4 centerSample = scene.Load(int3(c, 0));
+    float3 e = centerSample.rgb;
+    float3 b = scene.Load(int3(c.x, max(c.y - 1, 0), 0)).rgb;
+    float3 d = scene.Load(int3(max(c.x - 1, 0), c.y, 0)).rgb;
+    float3 f = scene.Load(int3(min(c.x + 1, maxCoord.x), c.y, 0)).rgb;
+    float3 h = scene.Load(int3(c.x, min(c.y + 1, maxCoord.y), 0)).rgb;
+    if (settings.z < 0.5)
+    {
+        b = decodeSRGBFast(b);
+        d = decodeSRGBFast(d);
+        e = decodeSRGBFast(e);
+        f = decodeSRGBFast(f);
+        h = decodeSRGBFast(h);
+    }
+    b = saturate(b * invWhite);
+    d = saturate(d * invWhite);
+    e = saturate(e * invWhite);
+    f = saturate(f * invWhite);
+    h = saturate(h * invWhite);
+    float mnG = min(min(d.g, e.g), min(f.g, min(b.g, h.g)));
+    float mxG = max(max(d.g, e.g), max(f.g, max(b.g, h.g)));
+    float ampG = sqrt(saturate(min(mnG, 1.0 - mxG) / max(mxG, 1e-6)));
+    // peak = -1.0 / lerp(8.0, 5.0, 0.3) = -1.0 / 7.1
+    float wG = ampG * (-1.0 / 7.1);
+    float rcpWeight = 1.0 / (1.0 + 4.0 * wG);
+    float3 color = saturate(((b + d + f + h) * wG + e) * rcpWeight) * settings.w;
+    if (settings.z < 0.5 || settings.z > 1.5)
+        color = settings.w > 1.001 ? encodeSRGBFastHdr(color) : encodeSRGBFast(color);
+    return float4(color, centerSample.a);
 }

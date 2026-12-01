@@ -81,7 +81,7 @@ struct TemporalUpscaler::Impl
     std::string provider;
     std::unique_ptr<Dlss> dlss;
     int width = 0, height = 0, output_width = 0, output_height = 0;
-    bool enabled = false, reset_history = true;
+    bool enabled = false, reset_history = true, reversed_depth = false;
     unsigned frame = 0, phases = 8;
     Uint64 last_time = 0;
 #ifdef _WIN32
@@ -162,8 +162,8 @@ struct TemporalUpscaler::Impl
                 options.frameTimeDelta = f.delta_ms;
                 options.preExposure = 1;
                 options.reset = p.reset_history;
-                options.cameraNear = f.near_plane;
-                options.cameraFar = f.far_plane;
+                options.cameraNear = p.reversed_depth ? f.far_plane : f.near_plane;
+                options.cameraFar = p.reversed_depth ? f.near_plane : f.far_plane;
                 options.cameraFovAngleVertical = f.fov;
                 options.viewSpaceToMetersFactor = 1;
                 // CAS is controlled independently, avoiding a second sharpening pass.
@@ -182,8 +182,8 @@ struct TemporalUpscaler::Impl
 };
 
 TemporalUpscaler::TemporalUpscaler(SDL_GPUDevice* device, int width, int height, bool linear,
-                                   const std::string& provider, const std::string& mode, bool alpha,
-                                   bool infinite_depth)
+                                   const std::string& provider, const std::string& mode,
+                                   bool reversed_depth, bool infinite_depth)
     : impl_(std::make_unique<Impl>())
 {
     auto& p = *impl_;
@@ -191,9 +191,10 @@ TemporalUpscaler::TemporalUpscaler(SDL_GPUDevice* device, int width, int height,
     p.provider = provider;
     p.width = p.output_width = width;
     p.height = p.output_height = height;
+    p.reversed_depth = reversed_depth;
     if (provider == "dlss")
     {
-        p.dlss = std::make_unique<Dlss>(device, width, height, linear, mode, alpha);
+        p.dlss = std::make_unique<Dlss>(device, width, height, linear, mode, reversed_depth);
         return;
     }
 #ifdef _WIN32
@@ -224,7 +225,8 @@ TemporalUpscaler::TemporalUpscaler(SDL_GPUDevice* device, int width, int height,
                                      : mode == "ultra_performance" ? XESS_QUALITY_SETTING_ULTRA_PERFORMANCE
                                                                    : XESS_QUALITY_SETTING_QUALITY;
             options.initFlags =
-                XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK | XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
+                XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK | XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE |
+                (reversed_depth ? XESS_INIT_FLAG_INVERTED_DEPTH : 0u);
             options.creationNodeMask = options.visibleNodeMask = 1;
             check_xess(init(p.xess, &options), "XeSS initialize");
             xess_2d_t optimal{}, minimum{}, maximum{};
@@ -258,6 +260,7 @@ TemporalUpscaler::TemporalUpscaler(SDL_GPUDevice* device, int width, int height,
             p.fsr_options.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
                                     &p.fsr_api_version.header};
             p.fsr_options.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+                                  (reversed_depth ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u) |
                                   (infinite_depth ? FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0u) |
                                   FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
             p.fsr_options.maxRenderSize = {uint32_t(p.width), uint32_t(p.height)};

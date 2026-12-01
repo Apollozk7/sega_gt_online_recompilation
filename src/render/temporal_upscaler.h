@@ -14,7 +14,7 @@ class TemporalUpscaler
 
 public:
     TemporalUpscaler(SDL_GPUDevice*, int width, int height, bool linear,
-                     const std::string& provider, const std::string& mode, bool alpha = false,
+                     const std::string& provider, const std::string& mode, bool reversed_depth = false,
                      bool infinite_depth = true);
     ~TemporalUpscaler();
     bool active() const;

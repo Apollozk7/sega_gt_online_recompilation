@@ -37,7 +37,10 @@ inline bool original_shadow_texture_key(uint32_t texture_key)
         0x07700008, // kage1.dds
         0x08400004, // ac_kage00a.dds
         0x08400029, // ame_kage1.dds
+        0x0840002a, // ame_kage2.dds
         0x0840002b, // ame_kage3.dds
+        0x0840002c, // ame_kage5.dds
+        0x0840002d, // ame_kage8.dds
         0x08400067, // ame_tree_d2kage_M.dds
         0x08400083, // c02_ovl_treekage0_M.dds
         0x08400084, // c02_ovl_treekage1_M.dds

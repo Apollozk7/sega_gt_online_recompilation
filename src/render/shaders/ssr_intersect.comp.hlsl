@@ -67,8 +67,8 @@ void main(uint2 pixel : SV_DispatchThreadID)
     if(g_projection.w>2.5)
     {
         float hitLuma=dot(color,float3(.2126,.7152,.0722));
-        float hot=smoothstep(.60,1.0,hitLuma);
-        color*=1.0+.65*hot*hot;
+        float hot=smoothstep(.45,1.0,hitLuma);
+        color*=1.0+1.8*hot*hot;
     }
     hitConfidence[pixel]=confidence;
     radiance[pixel]=float4(confidence>0?color:fallback,confidence>0?min(length(delta),1000):0);

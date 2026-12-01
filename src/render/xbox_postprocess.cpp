@@ -1084,8 +1084,8 @@ void XboxGraphics::start_pipeline_warmup()
                     p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
                     p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
                     p.rasterizer_state.enable_depth_bias = true;
-                    p.rasterizer_state.depth_bias_constant_factor = 0.5f;
-                    p.rasterizer_state.depth_bias_slope_factor = 1.25f;
+                    p.rasterizer_state.depth_bias_constant_factor = 1.5f;
+                    p.rasterizer_state.depth_bias_slope_factor = 2.0f;
                     p.rasterizer_state.enable_depth_clip = false;
                     p.depth_stencil_state.enable_depth_test = true;
                     p.depth_stencil_state.enable_depth_write = true;
@@ -1198,7 +1198,7 @@ void XboxGraphics::start_pipeline_warmup()
         mt.threadcount_z = 1;
         add_compute("motion_tile", mt);
         add_filter("motion_neighbor", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 1);
-        add_filter("xbox_camera_blur", color_fmt, 4);
+        add_filter("xbox_camera_blur", color_fmt, 5);
     }
     if (enable_blur || enable_gtao || enable_ssgi)
         add_filter("xbox_camera_velocity", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 1);
@@ -1487,8 +1487,8 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
     p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     p.rasterizer_state.enable_depth_bias = true;
-    p.rasterizer_state.depth_bias_constant_factor = 0.5f;
-    p.rasterizer_state.depth_bias_slope_factor = 1.25f;
+    p.rasterizer_state.depth_bias_constant_factor = 1.5f;
+    p.rasterizer_state.depth_bias_slope_factor = 2.0f;
     p.rasterizer_state.enable_depth_clip = false;
     p.depth_stencil_state.enable_depth_test = true;
     p.depth_stencil_state.enable_depth_write = true;
@@ -1558,9 +1558,10 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     std::unordered_set<uint32_t> seen_models;
     const auto collect_range = [&](uint32_t first, uint32_t last, uint32_t flags)
     {
-        // Match 0x2cf90 flags: bit 3 (0x8) = skybox/camera-attached backdrop,
-        // bit 2 (0x4) = depth-disabled overlay, bit 5 (0x20) = hidden when night_flag != 0.
-        if (flags & 0x0cu) return;
+        // Match 0x2cf90 flags: bit 0 (0x1) = fog-disabled sky/backdrop,
+        // bit 2 (0x4) = depth-disabled overlay, bit 3 (0x8) = skybox/camera-attached backdrop,
+        // bit 5 (0x20) = hidden when night_flag != 0.
+        if (flags & 0x0du) return;
         if ((flags & 0x20u) && night_flag != 0u) return;
         if (first > last || last >= 0x8000u) return;
         for (uint32_t idx = first; idx <= last; ++idx)
@@ -1824,13 +1825,15 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                 continue;
             }
             if (tex_key && (tex_key >> 20) == 0x2fu) continue;
-            // Sorted-pass materials (0x40) carry trees, foliage, fences, and trusses.
-            // On general course geometry, require Z-write (0x8000) so flat decals/glass do not cast shadows;
+            // Sorted-pass materials (0x40) carry translucent glass, decals, fences, and foliage.
+            // On general course geometry, require both Z-write (0x8000) and explicit alpha-test (0x10000)
+            // so translucent windows/overlays never cast solid shadows (matching the live caster filter);
             // on dedicated tree lists (force_tree), bake all textured non-additive foliage materials.
             const bool sorted_alpha = (mat_flags & 0x40u) != 0u;
             const bool zwrite_enabled = (mat_flags & 0x8000u) != 0u;
-            if (sorted_alpha && !zwrite_enabled && !force_tree) continue;
-            const bool alpha_tested = ((mat_flags & 0x10000u) != 0u) || sorted_alpha;
+            const bool explicit_alpha_test = (mat_flags & 0x10000u) != 0u;
+            if (sorted_alpha && (!zwrite_enabled || !explicit_alpha_test) && !force_tree) continue;
+            const bool alpha_tested = explicit_alpha_test || sorted_alpha;
             SDL_GPUTexture* alpha_tex = nullptr;
             SDL_GPUSampler* alpha_smp = nullptr;
             if (alpha_tested)
@@ -2667,11 +2670,23 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                         SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
                         SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                         SDL_PushGPUVertexUniformData(cmd, 0, plan.world_to_clip.data(), sizeof(plan.world_to_clip));
+                        // Coalesce consecutive overlapping opaque chunks with contiguous index ranges into fewer draw calls.
+                        uint32_t run_first = 0, run_count = 0;
                         for (const auto& ch : course_shadow_cache.opaque_chunks)
                         {
                             if (!chunk_overlaps(ch, plan)) continue;
-                            SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                            if (run_count && ch.first_index == run_first + run_count)
+                            {
+                                run_count += ch.index_count;
+                            }
+                            else
+                            {
+                                if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
+                                run_first = ch.first_index;
+                                run_count = ch.index_count;
+                            }
                         }
+                        if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
                         bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
                     }
                     if (course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())
@@ -2687,9 +2702,17 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                         SDL_PushGPUFragmentUniformData(cmd, 0, alpha_params.data(), sizeof(alpha_params));
                         SDL_GPUTexture* bound_tex = nullptr;
                         SDL_GPUSampler* bound_smp = nullptr;
+                        // Skip tiny sub-texel alpha foliage/sign fragments in distant cascades (52..460m).
+                        const float min_alpha_extent = (c <= 1u) ? 0.f : (c == 2u ? 1.25f : 3.0f);
                         for (const auto& ch : course_shadow_cache.alpha_chunks)
                         {
-                            if (!ch.alpha_texture || !ch.alpha_sampler || !chunk_overlaps(ch, plan)) continue;
+                            if (!ch.alpha_texture || !ch.alpha_sampler) continue;
+                            if (min_alpha_extent > 0.f)
+                            {
+                                const float max_ext = (std::max)({ch.wmax[0] - ch.wmin[0], ch.wmax[1] - ch.wmin[1], ch.wmax[2] - ch.wmin[2]});
+                                if (max_ext < min_alpha_extent) continue;
+                            }
+                            if (!chunk_overlaps(ch, plan)) continue;
                             if (ch.alpha_texture != bound_tex || ch.alpha_sampler != bound_smp)
                             {
                                 const SDL_GPUTextureSamplerBinding smp{ch.alpha_texture, ch.alpha_sampler};
@@ -3434,7 +3457,7 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
         m[8] / m[11] + (ssr_jittered ? current_jitter_ndc[0] : 0.f),
         m[9] / m[11] + (ssr_jittered ? current_jitter_ndc[1] : 0.f)};
     const unsigned flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
-                           (hdr_output ? 4u : 0u) | (parked ? 8u : 0u);
+                           (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u);
     constexpr float kNearZ = 0.1f;
     const std::array<float, 4> prep_constants[]{
         depth_proj,
@@ -3851,6 +3874,8 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const bool fuse_contact_ao = contact && ao && !check_geometry;
     const bool fuse_contact_ssgi = fuse_contact_ao && indirect;
     const bool fuse_ao_ssgi = !fuse_contact_ao && ao && indirect && !check_geometry;
+    const bool fuse_tonemap_cas_linear = use_tonemap && use_cas && !check_geometry &&
+        rgba_target_format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     // The guest composites code values; light-dependent passes decode to linear
     // and re-encode their result. The UI is drawn after the display tone curve.
     const Pass passes[]{
@@ -3873,10 +3898,10 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&shafts_trace, shafts, "xbox_shafts_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
         {&shafts_apply, shafts, "xbox_shafts_apply", {}, pre_w, pre_h, 3, 1},
         {&temporal_output, reconstruct, "xbox_temporal_output", frame_mirror_rect, width, height, 2},
-        {&fxaa, use_fxaa, "fxaa", {1.f / width, 1.f / height, float(hdr_output), 0}, width, height},
+        {&fxaa, use_fxaa, "fxaa", {1.f / width, 1.f / height, float(extended_scene_active()), 0}, width, height},
         {&motion_tiles, blur, "motion_tile", {}, tiles_w, tiles_h},
         {&motion_neighbors, blur, "motion_neighbor", {}, tiles_w, tiles_h},
-        {&camera_blur, blur, "xbox_camera_blur", {}, width, height, 4},
+        {&camera_blur, blur, "xbox_camera_blur", {}, width, height, 5},
         {&percentile, use_exposure, "exposure_percentile", {}, 1, 1, 0, 1},
         {&adapt, use_exposure, "exposure_adapt", {dt, float(history), exposure_min, exposure_max}, 1, 1, 2},
         // When GT7 tonemapping is active, fuse exposure + bloom composite directly into gt7_output
@@ -3884,9 +3909,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&exposure_output, use_exposure && !use_tonemap, "exposure_output", {0, 0, 0, float(extended_pre_tonemap)}, width, height, 2},
         {&bloom_composite, use_bloom && !use_tonemap, "bloom_composite", {0, 0, float(extended_pre_tonemap), 0}, width, height, 2},
         {&tonemap, use_tonemap, "gt7_output", {float(hdr_output), paper_white_nits * display_headroom, paper_white_nits, 1.f}, width, height, 3},
-        {&cas, use_cas, "cas", {float(width), float(height), 0, display_headroom}, width, height},
+        {&cas, use_cas, "cas", {float(width), float(height), fuse_tonemap_cas_linear ? 2.f : 0.f, display_headroom}, width, height},
     };
     bool reconstructed = false;
+    bool temporal_fused_into_blur = false;
+    SDL_GPUTexture* temporal_orig_source = nullptr;
     std::vector<uint32_t> reference_depth;
     for (const auto& [filter, enabled, name, params, w, h, samplers, storage] : passes)
     {
@@ -3969,6 +3996,14 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             if (!result) continue;
             input = result;
             reconstructed = true;
+            // Fuse temporal sRGB output, alpha restore, and mirror preservation directly into
+            // xbox_camera_blur to eliminate a full-resolution RGBA16F pass and per-tap sRGB decodes.
+            if (blur && !check_geometry)
+            {
+                temporal_fused_into_blur = true;
+                temporal_orig_source = pre_dlss_scaled ? source : alpha_source;
+                continue;
+            }
         }
         const bool first_camera_blur = filter == &camera_blur && !filter->pipeline;
         const bool velocity = filter == &camera_velocity || filter == &race_velocity;
@@ -4005,7 +4040,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         SDL_GPUTexture* pass_output = nullptr;
         if (use_color_pool)
         {
-            pass_output = pick_color_pool(w, h, input, pre_ao_scene, alpha_source, source);
+            auto* const keep_tex = (filter == &camera_blur && temporal_fused_into_blur && temporal_orig_source)
+                ? temporal_orig_source : alpha_source;
+            pass_output = pick_color_pool(w, h, input, pre_ao_scene, keep_tex, source);
             filter->width = w;
             filter->height = h;
         }
@@ -4099,7 +4136,8 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             {scene, (ao_surface || filter == &ao_resolve || filter == &scene_depth || velocity || tiles || filter == &percentile || filter == &adapt) ? point_sampler() : screen_sampler},
             {secondary, (filter == &temporal_output || filter == &camera_blur || filter == &ssgi_trace || filter == &adapt || filter == &exposure_output) ? point_sampler() : screen_sampler},
             {filter == &ao_resolve ? ao_trace.output : blur ? depth_image->second.texture : nullptr, filter == &ao_resolve || blur ? point_sampler() : nullptr},
-            {motion_neighbors.output, blur ? point_sampler() : nullptr}};
+            {motion_neighbors.output, blur ? point_sampler() : nullptr},
+            {temporal_fused_into_blur && temporal_orig_source ? temporal_orig_source : scene, point_sampler()}};
         SDL_BindGPUGraphicsPipeline(pass, filter->pipeline);
         if (baseline_pass)
         {
@@ -4319,7 +4357,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect,
-                    {fuse_ao_ssgi ? 1.15f : 0.f, 0.f, 0.f, 0.f}};
+                    {fuse_ao_ssgi ? 1.85f : 0.f, 0.f, 0.f, 0.f}};
                 SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
             }
             else
@@ -4328,7 +4366,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 const std::array<float, 4> constants[]{
                     depth_image->second.projection,
                     focal,
-                    {float(ao_w), float(ao_h), float(w) / float(ao_w), 1.15f},
+                    {float(ao_w), float(ao_h), float(w) / float(ao_w), 1.85f},
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect};
@@ -4470,7 +4508,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_shadows.point_color,
                 frame_shadows.point_atten,
                 frame_shadows.point_proj,
-                {fuse_contact_ao ? ao_intensity : 0.f, fuse_contact_ssgi ? 1.15f : 0.f, ao_bent_normals ? 1.f : 0.f, ao_sun_share},
+                {fuse_contact_ao ? ao_intensity : 0.f, fuse_contact_ssgi ? 1.85f : 0.f, ao_bent_normals ? 1.f : 0.f, ao_sun_share},
                 {r_axis[1], u_axis[1], f_axis[1], ao_sun_share},
                 {ao_sun[0] * sx, ao_sun[1] * sy, ao_sun[2] * sz, 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
@@ -4480,7 +4518,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const auto& m = current_camera.projection;
             const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11], m[9] / m[11]};
             const unsigned ssr_flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
-                                       (hdr_output ? 4u : 0u) | (parked ? 8u : 0u);
+                                       (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u);
             const std::array<float, 4> constants[]{
                 depth_image->second.projection,
                 focal,
@@ -4517,7 +4555,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float sz = std::copysign(1.f, m[11]);
             const unsigned shaft_flags = (frame_shadows.has_csm ? 1u : 0u) |
                                          (frame_shadows.has_player ? 2u : 0u) |
-                                         (hdr_output ? 4u : 0u) |
+                                         (extended_scene_active() ? 4u : 0u) |
                                          ((stage_lighting.valid && stage_lighting.is_night) ? 8u : 0u);
             std::array<float, 4> sun_world{};
             std::array<float, 4> sun_view{};
@@ -4584,7 +4622,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float tick_rate = current_camera.tick_rate ? float(current_camera.tick_rate) : 60.f;
             const std::array<float, 4> settings[]{
                 {float(blur_vel_w), float(blur_vel_h), float(width), float(height)},
-                {(tick_rate / 240.f) * interp_blur_scale, 32.f, 0, float(hdr_output)}, jitter_uv, depth_image->second.projection,
+                {(tick_rate / 240.f) * interp_blur_scale, 32.f, (filter == &camera_blur && temporal_fused_into_blur) ? 1.f : 0.f, float(hdr_output)}, jitter_uv, depth_image->second.projection,
                 frame_mirror_rect};
             SDL_PushGPUFragmentUniformData(cmd, 0, settings, sizeof(settings[0]) * (filter == &camera_blur ? 5 : 4));
         }
@@ -4592,7 +4630,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const std::array<float, 4> grade_constants[]{
                 params,
-                {use_exposure ? 1.f : 0.f, use_bloom ? 1.f : 0.f, dark_stage_weight, 0.f}};
+                {use_exposure ? 1.f : 0.f, use_bloom ? 1.f : 0.f, dark_stage_weight, fuse_tonemap_cas_linear ? 1.f : 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, grade_constants, sizeof(grade_constants));
         }
         else SDL_PushGPUFragmentUniformData(cmd, 0, params.data(), sizeof(params));

@@ -444,7 +444,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !planar_base && !points && !projected_texture && !check_geometry;
     std::array<uint32_t, 7> resolved_pipeline_key{};
     const bool static_packed_vb_draw = direct && direct->static_vb;
-    const auto pipeline_for = [&](bool normal_input, bool wheel_mask = false, bool expanded = false, bool baseline = false, bool table = false, bool refl_table = false, bool spec_out = false, bool velocity_out = false, bool ssr_out = false) -> SDL_GPUGraphicsPipeline*
+    const auto pipeline_for = [&](bool normal_input, bool wheel_mask = false, bool expanded = false, bool baseline = false, bool table = false, bool refl_table = false, bool spec_rt = false, bool velocity_out = false, bool ssr_rt = false, bool spec_write = false, bool ssr_write = false) -> SDL_GPUGraphicsPipeline*
     {
         auto key = pipeline_key;
         const bool color_input = packed_color && !expanded;
@@ -466,11 +466,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (!color_input) key[4] &= ~(1u << 18);
         if (wheel_mask) key[4] |= 1u << 20;
         if (baseline) key[4] |= 1u << 22;
-        if (spec_out) key[4] |= 1u << 26;
+        if (spec_rt) key[4] |= 1u << 26;
         const bool velocity_write = velocity_out && fixed && (!blend.enable_blend || draw_depth.enable_depth_write || showroom_floor_pass) && (mask & 7) == 7;
         if (velocity_out) key[4] |= 1u << 27;
         if (velocity_write) key[4] |= 1u << 28;
-        if (ssr_out) key[4] |= 1u << 29;
+        if (ssr_rt) key[4] |= 1u << 29;
+        if (spec_write) key[4] |= 1u << 30;
+        if (ssr_write) key[4] |= 1u << 31;
         const bool relight = track_lighting && !wheel_mask;
         if (relight && !table) key[4] |= 1u << 21;
         if (!normal_input) key[4] &= ~(1u << 19);
@@ -503,13 +505,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const char* vertex_name = draw_table_vs ? (static_packed_input ? "xbox_static_table" : normal_input ? "xbox_normal_table" : color_input ? "xbox_texture_table" : "xbox_unpacked_table") : wheel_mask ? "xbox_wheel_mask" : normal_input ? "xbox_normal" : color_input ? "xbox_color" : "xbox_textured";
         auto vs = load_shader(device, vertex_name, SDL_GPU_SHADERSTAGE_VERTEX, 0, draw_table_vs ? 0 : 1, draw_table_vs ? 2 : 0);
         const char* fragment_name = wheel_mask ? "xbox_wheel_mask" : relight ? (material.diffuse ? "xbox_track_diffuse" : "xbox_track_textured") : material.shader_name;
-        if (table) fragment_name = spec_out ? "xbox_track_texture_table_ao" : "xbox_track_texture_table";
+        if (table) fragment_name = spec_write ? "xbox_track_texture_table_ao" : "xbox_track_texture_table";
         else if (refl_table) fragment_name = material.is_reflections
-            ? (spec_out ? "xbox_reflections_table_ao" : "xbox_reflections_table")
-            : (spec_out ? "xbox_masked_reflections_table_ao" : "xbox_masked_reflections_table");
+            ? (spec_write ? "xbox_reflections_table_ao" : "xbox_reflections_table")
+            : (spec_write ? "xbox_masked_reflections_table_ao" : "xbox_masked_reflections_table");
         if (baseline) fragment_name = "xbox_reflections_baseline";
         std::string resolved_fragment = fragment_name;
-        if (velocity_out && !wheel_mask && !baseline && !spec_out) resolved_fragment += "_vel";
+        if (velocity_out && !wheel_mask && !baseline && !spec_write) resolved_fragment += "_vel";
         const unsigned fs_samplers = table ? 16 : wheel_mask ? 0 : material.sampler_count;
         const unsigned fs_uniforms = draw_table_vs ? 0 : (relight ? 2 : 1);
         const unsigned fs_storage = (table || refl_table) ? 3 : 0;
@@ -618,25 +620,46 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         SDL_GPUColorTargetDescription targets[4]{};
         targets[0] = color;
         unsigned num_targets = 1;
-        if (baseline || spec_out)
+        const uint8_t all_rgba = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+        if (baseline)
         {
-            targets[num_targets].format = spec_out ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
+            targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
             ++num_targets;
+            if (velocity_out)
+            {
+                targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                targets[num_targets].blend_state.enable_blend = false;
+                targets[num_targets].blend_state.enable_color_write_mask = true;
+                targets[num_targets].blend_state.color_write_mask = velocity_write ? all_rgba : 0;
+                ++num_targets;
+            }
         }
-        if (velocity_out)
+        else
         {
-            targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            targets[num_targets].blend_state.enable_blend = false;
-            targets[num_targets].blend_state.enable_color_write_mask = true;
-            targets[num_targets].blend_state.color_write_mask = velocity_write
-                ? (SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A)
-                : 0;
-            ++num_targets;
-        }
-        if (ssr_out)
-        {
-            targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            ++num_targets;
+            if (velocity_out)
+            {
+                targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                targets[num_targets].blend_state.enable_blend = false;
+                targets[num_targets].blend_state.enable_color_write_mask = true;
+                targets[num_targets].blend_state.color_write_mask = velocity_write ? all_rgba : 0;
+                ++num_targets;
+            }
+            if (spec_rt)
+            {
+                targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                targets[num_targets].blend_state.enable_blend = false;
+                targets[num_targets].blend_state.enable_color_write_mask = true;
+                targets[num_targets].blend_state.color_write_mask = spec_write ? all_rgba : 0;
+                ++num_targets;
+            }
+            if (ssr_rt)
+            {
+                targets[num_targets].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                targets[num_targets].blend_state.enable_blend = false;
+                targets[num_targets].blend_state.enable_color_write_mask = true;
+                targets[num_targets].blend_state.color_write_mask = ssr_write ? all_rgba : 0;
+                ++num_targets;
+            }
         }
         p.target_info.color_target_descriptions = targets;
         p.target_info.num_color_targets = num_targets;
@@ -1147,7 +1170,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
             }
         }
-        constants.lighting_options = {1u | (unsigned(hdr_output && color_format == rgba_target_format) << 4) | (unsigned(normalize_normals != 0) << 1) |
+        constants.lighting_options = {1u | (unsigned(extended_scene_active() && color_format == rgba_target_format) << 4) | (unsigned(normalize_normals != 0) << 1) |
             (unsigned(specular != 0) << 2) | (unsigned(track_lighting) << 3), light_control, color_material, active_lights};
     }
     else if (use_pbr && use_ssr && showroom_floor_pass && !lighting && texture_table && !material.diffuse)
@@ -1991,7 +2014,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     fragment[5] = {(fog_color & 255) / 255.f, ((fog_color >> 8) & 255) / 255.f, ((fog_color >> 16) & 255) / 255.f, float(count_visibility)};
     const bool draw_legacy_projector = use_projector && (mirror_active || !(use_modern_headlights() && !check_purchase && cpu.rd32(0x51fc60) >= 3u));
     fragment[8] = material.fragment_blend[unsigned(draw_legacy_projector)];
-    fragment[9] = {1, 1, 1, float(hdr_output && color_format == rgba_target_format && (fixed || preview || points || projected_texture || unit.texture))};
+    fragment[9] = {1, 1, 1, float(extended_scene_active() && color_format == rgba_target_format && (fixed || preview || points || projected_texture || unit.texture))};
     if (!direct_table)
     {
         fragment[2] = rgba(combiners[1].factor0);
@@ -2201,6 +2224,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool capture_velocity = want_scene_velocity &&
         (fixed || (velocity_source == color_target && velocity_depth == depth_target));
     const bool capture_ssr_surface = use_ssr && capture_pbr_spec && capture_velocity;
+    // Keep auxiliary MRT targets bound across the entire 3D render pass once velocity is active
+    // and mask non-writing pipelines to color_write_mask = 0 to eliminate mid-frame pass breaks.
+    const bool attach_pbr_spec = !capture_baseline && capture_velocity && use_pbr && (use_gtao || use_ssgi || use_ssr);
+    const bool attach_ssr_surface = attach_pbr_spec && use_ssr;
+    const bool write_pbr_spec = attach_pbr_spec && capture_pbr_spec;
+    const bool write_ssr_surface = attach_ssr_surface && capture_ssr_surface;
     bool clear_baseline = false, clear_pbr_spec = false, clear_velocity = false, clear_ssr_surface = false;
     if (capture_baseline)
     {
@@ -2225,7 +2254,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         baseline_source = color_target;
         baseline_depth = depth_target;
     }
-    if (capture_pbr_spec)
+    if (attach_pbr_spec)
     {
         const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
         const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
@@ -2271,7 +2300,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         velocity_source = color_target;
         velocity_depth = depth_target;
     }
-    if (capture_ssr_surface)
+    if (attach_ssr_surface)
     {
         const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
         const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
@@ -2296,7 +2325,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     // Compatible Xbox draws can change shaders, samplers and scissor inside
     // one render pass. Finish it for a target change, clear or feedback copy.
-    const bool additive_hud = hdr_output && color_format == rgba_target_format && !count_visibility && !mirror_active &&
+    const bool additive_hud = float_scene && color_format == rgba_target_format && !count_visibility && !mirror_active &&
         !fixed && !preview && !points && !projected_texture && !unit.texture && blend.enable_blend &&
         blend.dst_color_blendfactor == SDL_GPU_BLENDFACTOR_ONE && blend.color_blend_op == SDL_GPU_BLENDOP_ADD;
     const auto scale_rect = [scale](SDL_Rect r) -> SDL_Rect {
@@ -2479,10 +2508,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool record_interp = interp_recording_active() && is_guest_surface_recordable(color_target) && !count_visibility;
     const bool skip_guest_gpu = record_interp &&
         (!interp.need_guest_depth || !full_3d || mirror_active || !draw_depth.enable_depth_write || blend.enable_blend);
-    auto* const secondary_target = record_interp ? nullptr : (capture_baseline ? race_baseline : capture_pbr_spec ? pbr_spec_target : nullptr);
-    const bool clear_secondary = record_interp ? false : (capture_baseline ? clear_baseline : capture_pbr_spec ? clear_pbr_spec : false);
+    auto* const secondary_target = record_interp ? nullptr : (capture_baseline ? race_baseline : attach_pbr_spec ? pbr_spec_target : nullptr);
+    const bool clear_secondary = record_interp ? false : (capture_baseline ? clear_baseline : attach_pbr_spec ? clear_pbr_spec : false);
     auto* const velocity_target = record_interp ? nullptr : (capture_velocity ? scene_velocity : nullptr);
-    auto* const ssr_target = record_interp ? nullptr : (capture_ssr_surface ? ssr_surface_target : nullptr);
+    auto* const ssr_target = record_interp ? nullptr : (attach_ssr_surface ? ssr_surface_target : nullptr);
     const bool guest_clear_velocity = record_interp ? false : clear_velocity;
     const bool guest_clear_ssr = record_interp ? false : clear_ssr_surface;
     if (!skip_guest_gpu && (limit_hud != additive_hud || (limit_hud && !SDL_RectsEqual(&hud_bounds, &hud_area)) ||
@@ -2663,29 +2692,51 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         SDL_GPUColorTargetInfo targets[4]{};
         targets[0] = color;
         unsigned num_targets = 1;
-        if (secondary_target)
+        if (capture_baseline)
         {
-            targets[num_targets].texture = secondary_target;
-            targets[num_targets].load_op = clear_secondary ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-            targets[num_targets].clear_color.a = capture_baseline ? -1.f : 0.f;
-            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-            ++num_targets;
+            if (secondary_target)
+            {
+                targets[num_targets].texture = secondary_target;
+                targets[num_targets].load_op = clear_secondary ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                targets[num_targets].clear_color.a = -1.f;
+                targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                ++num_targets;
+            }
+            if (velocity_target)
+            {
+                targets[num_targets].texture = velocity_target;
+                targets[num_targets].load_op = clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                targets[num_targets].clear_color = {0, 0, 0, 0};
+                targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                ++num_targets;
+            }
         }
-        if (velocity_target)
+        else
         {
-            targets[num_targets].texture = velocity_target;
-            targets[num_targets].load_op = clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-            targets[num_targets].clear_color = {0, 0, 0, 0};
-            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-            ++num_targets;
-        }
-        if (ssr_target)
-        {
-            targets[num_targets].texture = ssr_target;
-            targets[num_targets].load_op = clear_ssr_surface ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-            targets[num_targets].clear_color = {0, 0, 0, 0};
-            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-            ++num_targets;
+            if (velocity_target)
+            {
+                targets[num_targets].texture = velocity_target;
+                targets[num_targets].load_op = clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                targets[num_targets].clear_color = {0, 0, 0, 0};
+                targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                ++num_targets;
+            }
+            if (secondary_target)
+            {
+                targets[num_targets].texture = secondary_target;
+                targets[num_targets].load_op = clear_secondary ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                targets[num_targets].clear_color = {0, 0, 0, 0};
+                targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                ++num_targets;
+            }
+            if (ssr_target)
+            {
+                targets[num_targets].texture = ssr_target;
+                targets[num_targets].load_op = clear_ssr_surface ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                targets[num_targets].clear_color = {0, 0, 0, 0};
+                targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                ++num_targets;
+            }
         }
         mesh_pass = SDL_BeginGPURenderPass(command, targets, num_targets, depth_target ? &depth : nullptr);
         if (!mesh_pass)
@@ -3187,9 +3238,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.color_format = color_format;
         op.is_mirror = mirror_active;
         op.capture_baseline = capture_baseline;
-        op.capture_pbr_spec = capture_pbr_spec;
+        op.capture_pbr_spec = attach_pbr_spec;
         op.capture_velocity = capture_velocity;
-        op.capture_ssr_surface = capture_ssr_surface;
+        op.capture_ssr_surface = attach_ssr_surface;
         op.additive_hud = additive_hud;
         op.hud_bounds = hud_bounds;
         op.feedback_copy = need_feedback_copy;
@@ -3200,8 +3251,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
 
         auto* const replay_override =
             capture_baseline ? pipeline_for(packed_normal, false, false, true, false, false, false, capture_velocity) :
-            capture_pbr_spec ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, true, capture_velocity, capture_ssr_surface) :
-            capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, false, true) : nullptr;
+            capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, attach_pbr_spec, true, attach_ssr_surface, write_pbr_spec, write_ssr_surface) : nullptr;
         op.pipeline = replay_override ? replay_override : textured_pipeline;
         op.bounds = bounds;
         op.scissor = clip;
@@ -3467,8 +3517,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         draw(command, mesh_pass, bounds, clip, false, true,
              record_interp ? nullptr :
              capture_baseline ? pipeline_for(packed_normal, false, false, true, false, false, false, capture_velocity) :
-             capture_pbr_spec ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, true, capture_velocity, capture_ssr_surface) :
-             capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, false, true) : nullptr);
+             capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, attach_pbr_spec, true, attach_ssr_surface, write_pbr_spec, write_ssr_surface) : nullptr);
     }
     if (use_shadows && fixed && depth_target && draw_depth.enable_depth_write && !mirror_active && !count_visibility &&
         !points && !projected_texture && !preview && !showroom_floor_pass && !translucent_particle && !emissive_only_material &&
@@ -3761,7 +3810,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                  baseline ? pipeline_for(packed_normal, false, false, true) : nullptr, replay_group, indirect);
             SDL_EndGPURenderPass(pass);
             if (!SDL_SubmitGPUCommandBuffer(cmd)) throw std::runtime_error(SDL_GetError());
-            return read_target(trial_color.get(), surface_clip.w, surface_clip.h, hdr_output && color_format == rgba_target_format);
+            return read_target(trial_color.get(), surface_clip.w, surface_clip.h, float_scene && color_format == rgba_target_format);
         };
         const auto enhanced = trial();
         if (!group_reference.empty())

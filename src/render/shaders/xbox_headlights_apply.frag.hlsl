@@ -146,6 +146,30 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (eyeZ <= 0.05 || eyeZ >= 78.0) return color;
 
     float3 p = reconstructViewPos(uv, eyeZ);
+    float4 eyePos = float4(p * viewSign.xyz, 1.0);
+    float3 worldPos = float3(dot(eyePos, invViewRow0), dot(eyePos, invViewRow1), dot(eyePos, invViewRow2));
+
+    // Fast range + forward cone rejection BEFORE 4-tap bilateral normal reconstruction.
+    float range = shadowProj.w;
+    float rangeSq = range * range;
+    bool anyLampNear = false;
+    [loop]
+    for (uint li = 0u; li < lampCount && li < 6u; ++li)
+    {
+        float3 d0 = worldPos - lampPos[li].xyz;
+        float d2 = dot(d0, d0);
+        if (d2 >= 0.0625 && d2 <= rangeSq)
+        {
+            float z0 = dot(d0, lampFwd[li].xyz);
+            if (z0 > shadowProj.z && z0 < range)
+            {
+                anyLampNear = true;
+                break;
+            }
+        }
+    }
+    if (!anyLampNear) return color;
+
     float3 V = normalize(-p);
 
     // Plane-aware normal reconstruction matching xbox_ao_apply / xbox_contact_apply.
@@ -196,8 +220,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     N = normalize(N);
     if (dot(N, V) < 0.0) N = -N;
 
-    float4 eyePos = float4(p * viewSign.xyz, 1.0);
-    float3 worldPos = float3(dot(eyePos, invViewRow0), dot(eyePos, invViewRow1), dot(eyePos, invViewRow2));
     float3 N_eye = N * viewSign.xyz;
     float3 worldNormal = normalize(float3(dot(N_eye, invViewRow0.xyz), dot(N_eye, invViewRow1.xyz), dot(N_eye, invViewRow2.xyz)));
     float3 camWorldPos = float3(invViewRow0.w, invViewRow1.w, invViewRow2.w);
@@ -225,8 +247,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float gv = 0.0;
 
     float3 addedLight = 0.0;
-    float range = shadowProj.w;
-    float rangeSq = range * range;
     [loop]
     for (uint i = 0u; i < lampCount && i < 6u; ++i)
     {
@@ -259,7 +279,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         if (!surfaceReady)
         {
             surfaceReady = true;
-            linColor = decodeSRGBFast(max(color.rgb, 0.0));
+            linColor = decodeSRGBFastHdr(max(color.rgb, 0.0));
             float3 diffuseLit = linColor;
             if (hasPbrSpec)
             {
@@ -323,5 +343,5 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     addedLight *= 1.0 / (1.0 + 0.90 * peak);
 
     float3 outLin = linColor + addedLight;
-    return float4(encodeSRGBFast(max(outLin, 0.0)), color.a);
+    return float4(encodeSRGBFastHdr(max(outLin, 0.0)), color.a);
 }

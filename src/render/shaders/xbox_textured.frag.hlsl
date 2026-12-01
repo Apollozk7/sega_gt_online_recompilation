@@ -471,7 +471,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         float outA = hasTexAlbedo ? (reflectionBlend.z == 5 ? texel.a : saturate(litAlpha * texel.a)) : litAlpha;
         if (alphaTest.w == 4) outA *= saturate(secondaryColor.a + secondCube.a);
         else if (alphaTest.w == 10) outA *= secondaryColor.a;
-        result = float4(colorRange(encodeSRGB(pbrLin)), saturate(outA));
+        result = float4(colorRange(encodeSRGBFastHdr(pbrLin)), saturate(outA));
     }
     else
 #endif
@@ -547,7 +547,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         {
             float litAlpha = 1;
             float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, 1, false, 0, 0, false, 1, fogColor.rgb, litAlpha);
-            result = float4(colorRange(encodeSRGB(pbrLin)), litAlpha);
+            result = float4(colorRange(encodeSRGBFastHdr(pbrLin)), litAlpha);
         }
 #endif
     }
@@ -585,12 +585,12 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         {
             float litAlpha = 1;
             float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, pbrTexRgb, true, 0, 0, false, 1, fogColor.rgb, litAlpha);
-            result.rgb = colorRange(encodeSRGB(pbrLin));
+            result.rgb = colorRange(encodeSRGBFastHdr(pbrLin));
             result.a = saturate(litAlpha * base.a * ((alphaTest.w == 18 || alphaTest.w == 16) ? detail.a : 1));
         }
         else if ((lightingOptions.x & 128u) != 0u)
         {
-            result.rgb = colorRange(encodeSRGB(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
+            result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, uvq.xy / uvq.z, fogColor.rgb)));
         }
 #endif
     }
@@ -609,7 +609,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
             if (alphaTest.w == 19) outA *= dotFactor.a;
             if (alphaTest.w == 21) outA = texel.a;
             if (alphaTest.w == 13 || alphaTest.w == 23 || alphaTest.w == 1) outA = litAlpha;
-            result = float4(colorRange(encodeSRGB(pbrLin)), saturate(outA));
+            result = float4(colorRange(encodeSRGBFastHdr(pbrLin)), saturate(outA));
         }
         else
 #endif
@@ -625,7 +625,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
             if (alphaTest.w == 1) result = colorRange(float4(texel.rgb, color.a));
 #ifdef XBOX_TRACK_LIGHTING
             if ((lightingOptions.x & 128u) != 0u)
-                result.rgb = colorRange(encodeSRGB(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
+                result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, uv, fogColor.rgb)));
 #endif
         }
     }
@@ -683,21 +683,23 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     // Preserves exact original fogColor.rgb whenever upgrades are off or fogFactor == 1.
     if (fogFactor < 0.999 && dot(eyePos, eyePos) > 1e-4)
     {
-        StageIblData fogIbl = loadStageIbl(stageIbl);
+        StageIblData fogIbl = getStageIblCached();
         if (stageIblValid(fogIbl) && stageIblEnhancedAtmosphere(fogIbl))
         {
-            float3 fogLin = decodeSRGB(max(fogColor.rgb, 0));
-            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.15);
-            float atmoBlend = (stageIblIsNight(fogIbl) ? 0.15 : 0.42) * fogIbl.liveValid;
+            float3 fogLin = decodeSRGBFast(fogColor.rgb);
+            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.18);
+            float atmoBlend = (stageIblIsNight(fogIbl) ? 0.18 : 0.56) * fogIbl.liveValid;
             float3 atmoLin = lerp(fogLin, horizonLin, atmoBlend);
             if (fogIbl.sunStrength > 0.03 && dot(fogIbl.sunEyeDir, fogIbl.sunEyeDir) > 0.25)
             {
                 float3 viewRay = normalize(eyePos);
                 float3 sunDir = normalize(fogIbl.sunEyeDir);
-                float sunGlow = pow(saturate(dot(viewRay, sunDir)), 5.0);
-                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.28);
+                float sDot = saturate(dot(viewRay, sunDir));
+                float sDot2 = sDot * sDot;
+                float sunGlow = sDot2 * sDot2 * sDot;
+                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.48);
             }
-            effectiveFog = colorRange(encodeSRGB(max(atmoLin, 0)));
+            effectiveFog = colorRange(encodeSRGBFastHdr(atmoLin));
         }
     }
 #endif
@@ -758,8 +760,8 @@ ReflectionOutput main(float4 position : SV_Position, float4 color : COLOR0, floa
 struct PbrSpecOutput
 {
     float4 color : SV_Target0;
-    float4 spec : SV_Target1;
-    float4 velocity : SV_Target2;
+    float4 velocity : SV_Target1;
+    float4 spec : SV_Target2;
     float4 ssrSurface : SV_Target3;
 };
 PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 uvq : TEXCOORD0,

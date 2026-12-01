@@ -814,7 +814,7 @@ void XboxGraphics::ensure_interp_display_surface(SDL_GPUTexture* guest_present)
             return;
         }
         g.target_scales[g.interp.display_surface] = s.scale;
-        if (g.hdr_output)
+        if (g.float_scene)
             g.hdr_surfaces.insert(g.interp.display_surface);
 
         const SDL_PropertiesID props = SDL_CreateProperties();
@@ -822,7 +822,7 @@ void XboxGraphics::ensure_interp_display_surface(SDL_GPUTexture* guest_present)
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB) &&
             SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, g.interp.display_surface) &&
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                                  g.hdr_output ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
+                                  g.float_scene ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, s.w) &&
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, s.h))
         {
@@ -959,7 +959,7 @@ SDL_GPUTexture* XboxGraphics::replay_target_for(SDL_GPUTexture* guest_tex, bool 
     entry.scale = actual_scale;
     entry.depth = is_depth;
     target_scales[entry.texture] = actual_scale;
-    if (!is_depth && hdr_output && actual_fmt == rgba_target_format)
+    if (!is_depth && float_scene && actual_fmt == rgba_target_format)
         hdr_surfaces.insert(entry.texture);
     return entry.texture;
 }
@@ -1714,11 +1714,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         if (have_cam && can_interp_cam && t < 0.9999f)
         {
             const XMMATRIX mv_curr_r = nv2a_to_row(sc.curr_mv);
+            XMMATRIX mv_t = mv_curr_r;
+            bool did_interp = false;
             if (sc.is_static_world)
             {
-                const XMMATRIX mv_t = mv_curr_r * cam_delta_m;
-                if (matrix_finite(mv_t))
-                    out.model_view = row_to_nv2a(mv_t);
+                mv_t = mv_curr_r * cam_delta_m;
+                did_interp = matrix_finite(mv_t);
             }
             else if (sc.has_prev_mv)
             {
@@ -1726,19 +1727,27 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 const XMMATRIX w_prev = nv2a_to_row(sc.prev_mv) * prev_inv_view_m;
                 if (matrix_finite(w_curr) && matrix_finite(w_prev))
                 {
-                    const XMMATRIX w_t = interpolate_rigid_row(w_prev, w_curr, t);
-                    const XMMATRIX mv_t = w_t * interp_view_m;
-                    if (matrix_finite(mv_t))
-                        out.model_view = row_to_nv2a(mv_t);
+                    const XMMATRIX w_t = interpolate_rigid_row(w_prev, w_curr, t, &did_interp);
+                    if (did_interp)
+                    {
+                        mv_t = w_t * interp_view_m;
+                        did_interp = matrix_finite(mv_t);
+                    }
                 }
             }
-            else if (sc.is_car && sc.car_owner < 16 && car_world_valid[sc.car_owner])
+            if (!did_interp && sc.is_car && sc.car_owner < 16 && car_world_valid[sc.car_owner])
             {
                 const XMMATRIX local_in_car = mv_curr_r * curr_inv_view_m * car_world_curr_inv[sc.car_owner];
-                const XMMATRIX mv_t = local_in_car * car_world_t[sc.car_owner] * interp_view_m;
-                if (matrix_finite(mv_t))
-                    out.model_view = row_to_nv2a(mv_t);
+                mv_t = local_in_car * car_world_t[sc.car_owner] * interp_view_m;
+                did_interp = matrix_finite(mv_t);
             }
+            if (!did_interp)
+            {
+                mv_t = mv_curr_r * cam_delta_m;
+                did_interp = matrix_finite(mv_t);
+            }
+            if (did_interp)
+                out.model_view = row_to_nv2a(mv_t);
         }
         shadow_casters.push_back(out);
     }
@@ -1768,6 +1777,18 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     bool replay_table_bound = false;
     std::array<SDL_GPUTextureSamplerBinding, 16> replay_table_samplers{};
     bool replay_table_samplers_valid = false;
+    // Per-subframe caches: consecutive car/track sub-meshes share identical MV/comp & light blocks.
+    bool replay_xform_cache_valid = false;
+    std::array<float, 16> cached_curr_mv{}, cached_curr_comp{}, cached_prev_mv{};
+    bool cached_is_static = false, cached_has_prev_mv = false, cached_rev_z = false;
+    uint32_t cached_car_owner = 0;
+    std::array<float, 16> cached_interp_mv{}, cached_interp_comp{}, cached_interp_raw_comp{}, cached_inv_mv{};
+    bool cached_mv_changed = false, cached_has_inv_mv = false;
+
+    bool replay_light_cache_valid = false;
+    uint32_t cached_light_offset = 0, cached_light_count = 0, cached_light_base = 0;
+    bool cached_light_mv_changed = false;
+
     const auto reset_replay_pass_bindings = [&]() {
         mesh_pipeline = nullptr;
         mesh_sampler_count = 0;
@@ -1781,6 +1802,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         replay_table_samplers_valid = false;
         mesh_texture_slots_bound = false;
         mesh_draw_table_mode = 0;
+        replay_light_cache_valid = false;
     };
 
     // 7. Execute recorded ops in exact original order.
@@ -2093,26 +2115,47 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 targets[0].load_op = SDL_GPU_LOADOP_LOAD;
                 targets[0].store_op = SDL_GPU_STOREOP_STORE;
                 unsigned num_targets = 1;
-                if (secondary_target)
+                if (op.capture_baseline)
                 {
-                    targets[num_targets].texture = secondary_target;
-                    targets[num_targets].load_op = clear_sec ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-                    targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                    ++num_targets;
+                    if (secondary_target)
+                    {
+                        targets[num_targets].texture = secondary_target;
+                        targets[num_targets].load_op = clear_sec ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        targets[num_targets].clear_color.a = -1.f;
+                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                        ++num_targets;
+                    }
+                    if (velocity_target)
+                    {
+                        targets[num_targets].texture = velocity_target;
+                        targets[num_targets].load_op = need_clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                        ++num_targets;
+                    }
                 }
-                if (velocity_target)
+                else
                 {
-                    targets[num_targets].texture = velocity_target;
-                    targets[num_targets].load_op = need_clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-                    targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                    ++num_targets;
-                }
-                if (ssr_target)
-                {
-                    targets[num_targets].texture = ssr_target;
-                    targets[num_targets].load_op = need_clear_ssr ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-                    targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                    ++num_targets;
+                    if (velocity_target)
+                    {
+                        targets[num_targets].texture = velocity_target;
+                        targets[num_targets].load_op = need_clear_velocity ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                        ++num_targets;
+                    }
+                    if (secondary_target)
+                    {
+                        targets[num_targets].texture = secondary_target;
+                        targets[num_targets].load_op = clear_sec ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                        ++num_targets;
+                    }
+                    if (ssr_target)
+                    {
+                        targets[num_targets].texture = ssr_target;
+                        targets[num_targets].load_op = need_clear_ssr ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                        ++num_targets;
+                    }
                 }
                 SDL_GPUDepthStencilTargetInfo depth_info{};
                 if (r_depth)
@@ -2139,11 +2182,29 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             std::array<float, 16> interp_comp = op.curr_comp;
             std::array<float, 16> interp_raw_comp = op.curr_comp;
             bool mv_changed = false;
+            bool have_cached_inv_mv = false;
 
             if (op.is_3d && have_cam)
             {
                 if (can_interp_cam && t < 0.9999f)
                 {
+                    if (replay_xform_cache_valid &&
+                        cached_is_static == op.is_static_world &&
+                        cached_has_prev_mv == op.has_prev_mv &&
+                        cached_rev_z == op.rev_z &&
+                        cached_car_owner == op.car_owner &&
+                        cached_curr_mv == op.curr_mv &&
+                        cached_curr_comp == op.curr_comp &&
+                        (!op.has_prev_mv || cached_prev_mv == op.prev_mv))
+                    {
+                        interp_mv = cached_interp_mv;
+                        interp_comp = cached_interp_comp;
+                        interp_raw_comp = cached_interp_raw_comp;
+                        mv_changed = cached_mv_changed;
+                        have_cached_inv_mv = cached_has_inv_mv;
+                    }
+                    else
+                    {
                     const XMMATRIX mv_curr_r = nv2a_to_row(op.curr_mv);
                     XMMATRIX mv_t = mv_curr_r;
                     bool did_interp = false;
@@ -2250,6 +2311,20 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                             }
                         }
                     }
+                    replay_xform_cache_valid = true;
+                    cached_is_static = op.is_static_world;
+                    cached_has_prev_mv = op.has_prev_mv;
+                    cached_rev_z = op.rev_z;
+                    cached_car_owner = op.car_owner;
+                    cached_curr_mv = op.curr_mv;
+                    cached_curr_comp = op.curr_comp;
+                    cached_prev_mv = op.prev_mv;
+                    cached_interp_mv = interp_mv;
+                    cached_interp_comp = interp_comp;
+                    cached_interp_raw_comp = interp_raw_comp;
+                    cached_mv_changed = mv_changed;
+                    cached_has_inv_mv = false;
+                    }
                 }
                 else if (op.is_3d && !op.rev_z)
                 {
@@ -2293,14 +2368,16 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
             }
 
-            // Flush before exhausting draw_table / draw_lights capacity so we can safely write entries.
+            // Flush before exhausting draw_table / draw_lights / draw_arguments capacity so we can safely write entries.
             if (op.uses_draw_table)
             {
                 ensure_draw_table_buffers();
                 ensure_stage_ibl_resources();
                 const uint32_t entry_count = op.refl_table ? 2u : 1u;
+                const uint32_t cmd_words = op.indexed ? indexed_words : plain_words;
                 if (draw_table_base + draw_table_count + entry_count > draw_table_capacity ||
-                    draw_lights_base + draw_lights_count + op.light_count > draw_lights_capacity)
+                    draw_lights_base + draw_lights_count + op.light_count > draw_lights_capacity ||
+                    argument_count + cmd_words > draw_arguments.size())
                 {
                     submit_draws();
                     command = draw_commands();
@@ -2309,26 +2386,46 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     targets[0].load_op = SDL_GPU_LOADOP_LOAD;
                     targets[0].store_op = SDL_GPU_STOREOP_STORE;
                     unsigned num_targets = 1;
-                    if (secondary_target)
+                    if (op.capture_baseline)
                     {
-                        targets[num_targets].texture = secondary_target;
-                        targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
-                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                        ++num_targets;
+                        if (secondary_target)
+                        {
+                            targets[num_targets].texture = secondary_target;
+                            targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
+                            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                            ++num_targets;
+                        }
+                        if (velocity_target)
+                        {
+                            targets[num_targets].texture = velocity_target;
+                            targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
+                            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                            ++num_targets;
+                        }
                     }
-                    if (velocity_target)
+                    else
                     {
-                        targets[num_targets].texture = velocity_target;
-                        targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
-                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                        ++num_targets;
-                    }
-                    if (ssr_target)
-                    {
-                        targets[num_targets].texture = ssr_target;
-                        targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
-                        targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
-                        ++num_targets;
+                        if (velocity_target)
+                        {
+                            targets[num_targets].texture = velocity_target;
+                            targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
+                            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                            ++num_targets;
+                        }
+                        if (secondary_target)
+                        {
+                            targets[num_targets].texture = secondary_target;
+                            targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
+                            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                            ++num_targets;
+                        }
+                        if (ssr_target)
+                        {
+                            targets[num_targets].texture = ssr_target;
+                            targets[num_targets].load_op = SDL_GPU_LOADOP_LOAD;
+                            targets[num_targets].store_op = SDL_GPU_STOREOP_STORE;
+                            ++num_targets;
+                        }
                     }
                     SDL_GPUDepthStencilTargetInfo depth_info{};
                     if (r_depth)
@@ -2351,29 +2448,85 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
             }
 
+            // Detect state changes that require flushing the current batched indirect draw group.
+            const SDL_GPUViewport viewport{float(op.bounds.x), float(op.bounds.y), float(op.bounds.w), float(op.bounds.h), 0.f, 1.f};
+            SDL_GPUBuffer* vb = op.dynamic_vb ? interp.replay_vb : op.static_vb;
+            SDL_GPUBuffer* ib = op.indexed ? (op.dynamic_ib ? interp.replay_ib : op.static_ib) : nullptr;
+            const bool pipe_changed = (mesh_pipeline != op.pipeline);
+            const bool vp_changed = (!replay_has_viewport || replay_viewport.x != viewport.x || replay_viewport.y != viewport.y ||
+                replay_viewport.w != viewport.w || replay_viewport.h != viewport.h);
+            const bool sc_changed = (!replay_has_scissor || !SDL_RectsEqual(&mesh_scissor, &op.scissor));
+            const bool blend_changed = (op.blend_constants && (!replay_has_blend || mesh_blend_alpha != op.blend_alpha));
+            const bool vb_changed = (replay_bound_vb != vb || replay_bound_vb_offset != op.vb_offset);
+            const bool ib_changed = (op.indexed && replay_bound_ib != ib);
+
+            // Check whether texture_table packing can append to the current 16-slot group or needs a flush.
+            const auto match_pair = [](const SDL_GPUTextureSamplerBinding& a, const SDL_GPUTextureSamplerBinding& b) {
+                return a.texture == b.texture && a.sampler == b.sampler;
+            };
+            bool table_full = false;
+            bool refl_sampler_changed = false;
+            if (op.uses_draw_table && !op.refl_table)
+            {
+                if (!op.material_diffuse)
+                {
+                    unsigned s0 = 0;
+                    while (s0 < group_texture_count && !match_pair(group_textures[s0], samplers[0])) ++s0;
+                    if (op.table_mix && op.sampler_count >= 2)
+                    {
+                        if (match_pair(samplers[0], samplers[1]))
+                            table_full = (s0 == group_textures.size());
+                        else
+                        {
+                            unsigned s1 = 0;
+                            while (s1 < group_texture_count && !match_pair(group_textures[s1], samplers[1])) ++s1;
+                            const unsigned need = unsigned(s0 == group_texture_count) + unsigned(s1 == group_texture_count);
+                            table_full = (group_texture_count + need > group_textures.size());
+                        }
+                    }
+                    else
+                    {
+                        table_full = (s0 == group_textures.size());
+                    }
+                }
+            }
+            else if (op.uses_draw_table && op.refl_table && op.sampler_count)
+            {
+                bool same_s = (mesh_sampler_count == op.sampler_count && group_texture_count == 0);
+                for (unsigned i = 0; same_s && i < op.sampler_count; ++i)
+                    same_s = match_pair(mesh_samplers[i], samplers[i]);
+                refl_sampler_changed = !same_s;
+            }
+
+            if (argument_count > group_start &&
+                (!op.uses_draw_table || pipe_changed || vp_changed || sc_changed || blend_changed ||
+                 vb_changed || ib_changed || group_indexed != op.indexed || table_full || refl_sampler_changed ||
+                 (op.refl_table && group_texture_count != 0)))
+            {
+                flush_mesh_group();
+            }
+
             // Bind pipeline, viewport, scissor, blend constants.
-            if (mesh_pipeline != op.pipeline)
+            if (pipe_changed)
             {
                 SDL_BindGPUGraphicsPipeline(mesh_pass, op.pipeline);
                 mesh_pipeline = op.pipeline;
                 mesh_sampler_count = 0;
                 replay_table_samplers_valid = false;
             }
-            const SDL_GPUViewport viewport{float(op.bounds.x), float(op.bounds.y), float(op.bounds.w), float(op.bounds.h), 0.f, 1.f};
-            if (!replay_has_viewport || replay_viewport.x != viewport.x || replay_viewport.y != viewport.y ||
-                replay_viewport.w != viewport.w || replay_viewport.h != viewport.h)
+            if (vp_changed)
             {
                 SDL_SetGPUViewport(mesh_pass, &viewport);
                 replay_viewport = viewport;
                 replay_has_viewport = true;
             }
-            if (!replay_has_scissor || !SDL_RectsEqual(&mesh_scissor, &op.scissor))
+            if (sc_changed)
             {
                 SDL_SetGPUScissor(mesh_pass, &op.scissor);
                 mesh_scissor = op.scissor;
                 replay_has_scissor = true;
             }
-            if (op.blend_constants && (!replay_has_blend || mesh_blend_alpha != op.blend_alpha))
+            if (blend_changed)
             {
                 SDL_SetGPUBlendConstants(mesh_pass, SDL_FColor{op.blend_alpha, op.blend_alpha, op.blend_alpha, op.blend_alpha});
                 mesh_blend_alpha = op.blend_alpha;
@@ -2381,23 +2534,18 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
 
             // Bind vertex & index buffers.
-            SDL_GPUBuffer* vb = op.dynamic_vb ? interp.replay_vb : op.static_vb;
             const SDL_GPUBufferBinding vbind{vb, op.vb_offset};
-            if (replay_bound_vb != vb || replay_bound_vb_offset != op.vb_offset)
+            if (vb_changed)
             {
                 SDL_BindGPUVertexBuffers(mesh_pass, 0, &vbind, 1);
                 replay_bound_vb = vb;
                 replay_bound_vb_offset = op.vb_offset;
             }
-            if (op.indexed)
+            if (ib_changed)
             {
-                SDL_GPUBuffer* ib = op.dynamic_ib ? interp.replay_ib : op.static_ib;
                 const SDL_GPUBufferBinding ibind{ib, 0};
-                if (replay_bound_ib != ib)
-                {
-                    SDL_BindGPUIndexBuffer(mesh_pass, &ibind, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                    replay_bound_ib = ib;
-                }
+                SDL_BindGPUIndexBuffer(mesh_pass, &ibind, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                replay_bound_ib = ib;
             }
 
             if (op.uses_draw_table)
@@ -2438,65 +2586,68 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     replay_table_bound = true;
                 }
 
-                // Bind samplers: texture_table uses 16-slot array; refl_table binds material samplers directly.
+                // Pack up to 16 unique textures per indirect draw group (matching xbox_draw.cpp).
                 uint32_t slot0 = 0, slot1 = 0;
                 if (!op.refl_table)
                 {
-                    std::array<SDL_GPUTextureSamplerBinding, 16> tbl{};
-                    const SDL_GPUTextureSamplerBinding b0 = op.material_diffuse
-                        ? SDL_GPUTextureSamplerBinding{dummy_table_texture, dummy_table_sampler}
-                        : samplers[0];
-                    tbl.fill(b0);
-                    if (op.table_mix && op.sampler_count >= 2)
+                    if (op.material_diffuse)
                     {
-                        tbl[1] = samplers[1];
-                        slot1 = 1;
+                        if (!group_texture_count)
+                            group_textures[group_texture_count++] = {dummy_table_texture, dummy_table_sampler};
                     }
-                    bool same_tbl = replay_table_samplers_valid;
-                    for (size_t i = 0; same_tbl && i < 2; ++i)
+                    else
                     {
-                        same_tbl = (replay_table_samplers[i].texture == tbl[i].texture &&
-                                    replay_table_samplers[i].sampler == tbl[i].sampler);
-                    }
-                    if (!same_tbl)
-                    {
-                        SDL_BindGPUFragmentSamplers(mesh_pass, 0, tbl.data(), 16);
-                        replay_table_samplers = tbl;
-                        replay_table_samplers_valid = true;
-                        mesh_sampler_count = 0;
+                        const auto alloc_slot = [&](const SDL_GPUTextureSamplerBinding& b) -> uint32_t {
+                            unsigned idx = 0;
+                            while (idx < group_texture_count && !match_pair(group_textures[idx], b)) ++idx;
+                            if (idx == group_texture_count) group_textures[group_texture_count++] = b;
+                            return idx;
+                        };
+                        slot0 = alloc_slot(samplers[0]);
+                        if (op.table_mix && op.sampler_count >= 2)
+                            slot1 = alloc_slot(samplers[1]);
                     }
                 }
-                else if (op.sampler_count)
+                else if (op.sampler_count && refl_sampler_changed)
                 {
-                    bool same_s = (mesh_sampler_count == op.sampler_count);
-                    for (unsigned i = 0; same_s && i < op.sampler_count; ++i)
-                        same_s = (mesh_samplers[i].texture == samplers[i].texture && mesh_samplers[i].sampler == samplers[i].sampler);
-                    if (!same_s)
-                    {
-                        SDL_BindGPUFragmentSamplers(mesh_pass, 0, samplers.data(), op.sampler_count);
-                        std::copy_n(samplers.begin(), op.sampler_count, mesh_samplers.begin());
-                        mesh_sampler_count = op.sampler_count;
-                        replay_table_samplers_valid = false;
-                    }
+                    SDL_BindGPUFragmentSamplers(mesh_pass, 0, samplers.data(), op.sampler_count);
+                    std::copy_n(samplers.begin(), op.sampler_count, mesh_samplers.begin());
+                    mesh_sampler_count = op.sampler_count;
+                    replay_table_samplers_valid = false;
                 }
 
                 uint32_t light_base = 0;
                 if (op.light_count)
                 {
-                    light_base = uint32_t(draw_lights_base + draw_lights_count);
-                    ShaderLight* dst_lights = draw_lights_mapped
-                        ? (static_cast<ShaderLight*>(draw_lights_mapped) + light_base)
-                        : (draw_lights_cpu.data() + draw_lights_count);
-                    for (unsigned l = 0; l < op.light_count; ++l)
+                    if (replay_light_cache_valid &&
+                        cached_light_offset == op.light_offset &&
+                        cached_light_count == op.light_count &&
+                        cached_light_mv_changed == mv_changed)
                     {
-                        XboxInterpShaderLight isl = rec.lights[op.light_offset + l];
-                        if (mv_changed)
-                            transform_shader_light(isl, cam_delta_arr);
-                        std::memcpy(&dst_lights[l], &isl, sizeof(ShaderLight));
+                        light_base = cached_light_base;
                     }
-                    if (draw_lights_mapped)
-                        mapped_draw_writes = true;
-                    draw_lights_count += op.light_count;
+                    else
+                    {
+                        light_base = uint32_t(draw_lights_base + draw_lights_count);
+                        ShaderLight* dst_lights = draw_lights_mapped
+                            ? (static_cast<ShaderLight*>(draw_lights_mapped) + light_base)
+                            : (draw_lights_cpu.data() + draw_lights_count);
+                        for (unsigned l = 0; l < op.light_count; ++l)
+                        {
+                            XboxInterpShaderLight isl = rec.lights[op.light_offset + l];
+                            if (mv_changed)
+                                transform_shader_light(isl, cam_delta_arr);
+                            std::memcpy(&dst_lights[l], &isl, sizeof(ShaderLight));
+                        }
+                        if (draw_lights_mapped)
+                            mapped_draw_writes = true;
+                        draw_lights_count += op.light_count;
+                        replay_light_cache_valid = true;
+                        cached_light_offset = op.light_offset;
+                        cached_light_count = op.light_count;
+                        cached_light_mv_changed = mv_changed;
+                        cached_light_base = light_base;
+                    }
                 }
 
                 const uint32_t draw_id = uint32_t(draw_table_base + draw_table_count);
@@ -2511,7 +2662,13 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     if (op.has_mv_lighting)
                     {
                         entry.model = interp_mv;
-                        entry.inverse_model = inverse_transpose_3x3_nv2a(interp_mv);
+                        if (!have_cached_inv_mv)
+                        {
+                            cached_inv_mv = inverse_transpose_3x3_nv2a(interp_mv);
+                            cached_has_inv_mv = true;
+                            have_cached_inv_mv = true;
+                        }
+                        entry.inverse_model = cached_inv_mv;
                     }
                     if (op.has_unlit_pbr)
                     {
@@ -2556,10 +2713,19 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     ++draw_table_count;
                 }
 
+                group_indexed = op.indexed;
                 if (op.indexed)
-                    SDL_DrawGPUIndexedPrimitives(mesh_pass, op.count, 1, op.ib_offset, Sint32(op.first_vertex), draw_id);
+                {
+                    const SDL_GPUIndexedIndirectDrawCommand args{op.count, 1, op.ib_offset, Sint32(op.first_vertex), draw_id};
+                    std::memcpy(&draw_arguments[argument_count], &args, sizeof(args));
+                    argument_count += indexed_words;
+                }
                 else
-                    SDL_DrawGPUPrimitives(mesh_pass, op.count, 1, op.first_vertex, draw_id);
+                {
+                    const SDL_GPUIndirectDrawCommand args{op.count, 1, op.first_vertex, draw_id};
+                    std::memcpy(&draw_arguments[argument_count], &args, sizeof(args));
+                    argument_count += plain_words;
+                }
             }
             else
             {
@@ -2656,6 +2822,14 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 SceneDepth sd{};
                 sd.texture = r_depth;
                 sd.projection = op.depth_projection;
+                if (have_cam && can_interp_cam && t < 0.9999f && interp_proj_arr[11] != 0.f && interp_proj_arr[15] == 0.f)
+                {
+                    const float m10 = interp_proj_arr[10], m11 = interp_proj_arr[11];
+                    const float m14 = interp_proj_arr[14], m15 = interp_proj_arr[15];
+                    sd.projection = display_reversed_depth()
+                        ? std::array<float, 4>{float(double(m11) - double(m10)), m11, float(double(m15) - double(m14)), m15}
+                        : std::array<float, 4>{m10, m11, m14, m15};
+                }
                 sd.parked = op.parked;
                 sd.sun_radiance = op.sun_radiance;
                 sd.key_light = op.key_light;

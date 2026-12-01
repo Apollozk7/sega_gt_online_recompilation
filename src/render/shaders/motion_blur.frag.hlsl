@@ -10,7 +10,10 @@ SamplerState sceneSampler : register(s0, space2);
 SamplerState velocitySampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
 SamplerState neighborSampler : register(s3, space2);
-#ifndef XBOX_CAMERA_MOTION
+#ifdef XBOX_CAMERA_MOTION
+Texture2D<float4> origScene : register(t4, space2);
+SamplerState origSampler : register(s4, space2);
+#else
 Texture2D<float4> wheelMask : register(t4, space2);
 SamplerState wheelSampler : register(s4, space2);
 #endif
@@ -19,12 +22,20 @@ SamplerState wheelSampler : register(s4, space2);
 
 float3 linearColor(float3 color)
 {
-    return exposure.w != 0 ? color : decodeSRGBFast(color);
+#ifdef XBOX_CAMERA_MOTION
+    return (exposure.w != 0 || exposure.z != 0) ? max(color, 0.0) : decodeSRGBFastHdr(color);
+#else
+    return exposure.w != 0 ? color : decodeSRGBFastHdr(color);
+#endif
 }
 
 float3 outputColor(float3 color)
 {
-    return exposure.w != 0 ? color : encodeSRGBFast(color);
+#ifdef XBOX_CAMERA_MOTION
+    if (exposure.z != 0)
+        return encodeSRGBFastHdr(color);
+#endif
+    return exposure.w != 0 ? color : encodeSRGBFastHdr(color);
 }
 
 float linearDepth(float2 uv)
@@ -164,11 +175,16 @@ float4 blurWheel(float2 uv, float4 center, float4 wheel)
 float4 main(Input input) : SV_Target0
 {
     float2 uv = input.uv;
-    float4 center = scene.SampleLevel(sceneSampler, uv, 0);
+    int2 pixel = int2(input.position.xy);
 #ifdef XBOX_CAMERA_MOTION
+    bool fusedTemporal = exposure.z != 0;
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw))
-        return center;
+        return fusedTemporal ? origScene.Load(int3(pixel, 0)) : scene.Load(int3(pixel, 0));
+    float4 center = scene.Load(int3(pixel, 0));
+    float outAlpha = fusedTemporal ? origScene.Load(int3(pixel, 0)).a : center.a;
 #else
+    float4 center = scene.SampleLevel(sceneSampler, uv, 0);
+    float outAlpha = center.a;
     float4 wheel = wheelMask.SampleLevel(wheelSampler, uv + jitterUV.xy, 0);
     if (wheel.w >= 1 && wheel.w <= 64 && abs(wheel.z) > 0.00001)
         return blurWheel(uv, center, wheel);
@@ -182,15 +198,22 @@ float4 main(Input input) : SV_Target0
     float2 scaleRatio = dimensions.zw * invMotionSize;
     float radius = length(dominant * scaleRatio);
     if (radius < 0.75)
+    {
+#ifdef XBOX_CAMERA_MOTION
+        return float4(fusedTemporal ? outputColor(max(center.rgb, 0.0)) : center.rgb, outAlpha);
+#else
         return center;
+#endif
+    }
     float4 centerMotion = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
     float2 local = halfMotion(centerMotion);
+    float localLen = length(local);
     float centerRadius = length(local * scaleRatio);
     float centerDepth = linearDepth(uv);
     // Scale stratified tap count with perceptual screen-fraction motion rather than raw
-    // 4x/5x supersample pixel count, keeping 7..17 stratified samples smooth and fast.
+    // 4x/5x supersample pixel count, keeping 5..13 stratified samples smooth and fast.
     float perceptualRadius = length(dominant) * (1080.0 * invMotionSize.y);
-    int pairs = int(clamp(ceil(perceptualRadius * 0.5), 3, 8));
+    int pairs = int(clamp(ceil(perceptualRadius * 0.42), 2, 6));
     float weight = float(pairs) / max(centerRadius, 1);
     float3 sum = linearColor(center.rgb) * weight;
     // Spatially stable stratification avoids coherent bands without temporal noise.
@@ -200,6 +223,9 @@ float4 main(Input input) : SV_Target0
     {
         float t = (i + 0.25 + phase * 0.5) * invPairs;
         float2 path = ((i & 3) == 0 && centerRadius > 0.75) ? local : dominant;
+        float pathLen = length(path);
+        float deltaLen = pathLen * t;
+        float centerCoverage = saturate(1.0 - deltaLen / max(localLen, 0.001));
         [unroll] for (int side = -1; side <= 1; side += 2)
         {
             float2 delta = path * (t * side);
@@ -235,8 +261,7 @@ float4 main(Input input) : SV_Target0
             if (centerMotion.w >= 2 && tapVector.w != centerMotion.w && tapDepth >= centerDepth)
                 continue;
             float2 tapMotion = halfMotion(tapVector);
-            float tapCoverage = coverage(delta, tapMotion);
-            float centerCoverage = coverage(delta, local);
+            float tapCoverage = saturate(1.0 - deltaLen / max(length(tapMotion), 0.001));
             float contribution = foreground * tapCoverage + background * centerCoverage +
                                  2 * tapCoverage * centerCoverage;
             if (contribution <= 0)
@@ -246,5 +271,5 @@ float4 main(Input input) : SV_Target0
         }
     }
     // HDR radiance stays linear; UI and isolated transparent previews never enter this pass.
-    return float4(outputColor(sum / max(weight, 0.0001)), center.a);
+    return float4(outputColor(sum / max(weight, 0.0001)), outAlpha);
 }
