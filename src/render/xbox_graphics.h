@@ -919,8 +919,8 @@ class XboxGraphics
         std::array<float, 4> sun_right{};
         std::array<float, 4> sun_up{};
         std::array<float, 4> sun_forward{};
-        std::array<std::array<float, 4>, 3> sun_origins{};
-        std::array<std::array<float, 4>, 3> sun_depth_ranges{};
+        std::array<std::array<float, 4>, 4> sun_origins{};
+        std::array<std::array<float, 4>, 4> sun_depth_ranges{};
         std::array<float, 4> player_origin{};
         std::array<float, 4> player_depth_range{};
         std::array<float, 4> point_pos{};    // xyz = world position, w = range
@@ -946,8 +946,10 @@ class XboxGraphics
         unsigned count = 0;
         std::array<HeadlightSource, 6> lamps{};
     };
-    static constexpr unsigned sun_cascade_size = 2048;
-    static constexpr unsigned sun_cascade_count = 3;
+    static constexpr unsigned sun_cascade_size = 4096;
+    static constexpr unsigned sun_cascade_count = 4;
+    static constexpr unsigned sun_atlas_cols = 2;
+    static constexpr unsigned sun_atlas_rows = 2;
     static constexpr unsigned player_shadow_size = 4096;
     static constexpr unsigned point_shadow_size = 1536;
     static constexpr unsigned point_atlas_cols = 3;
@@ -966,6 +968,8 @@ class XboxGraphics
     SDL_GPUTexture* shadow_casters_target = nullptr;
     uint64_t car_lighting_frame = 0;
     FrameShadows frame_shadows{};
+    std::array<float, sun_cascade_count> stable_cascade_radius{};
+    float stable_player_radius = 0.f;
     FrameHeadlights sampled_headlights{};
     FrameHeadlights frame_headlights{};
     struct CourseShadowChunk

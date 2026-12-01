@@ -1083,8 +1083,8 @@ void XboxGraphics::start_pipeline_warmup()
                     p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
                     p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
                     p.rasterizer_state.enable_depth_bias = true;
-                    p.rasterizer_state.depth_bias_constant_factor = 1.5f;
-                    p.rasterizer_state.depth_bias_slope_factor = 2.0f;
+                    p.rasterizer_state.depth_bias_constant_factor = 0.5f;
+                    p.rasterizer_state.depth_bias_slope_factor = 1.25f;
                     p.rasterizer_state.enable_depth_clip = false;
                     p.depth_stencil_state.enable_depth_test = true;
                     p.depth_stencil_state.enable_depth_write = true;
@@ -1486,8 +1486,8 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
     p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     p.rasterizer_state.enable_depth_bias = true;
-    p.rasterizer_state.depth_bias_constant_factor = 1.5f;
-    p.rasterizer_state.depth_bias_slope_factor = 2.0f;
+    p.rasterizer_state.depth_bias_constant_factor = 0.5f;
+    p.rasterizer_state.depth_bias_slope_factor = 1.25f;
     p.rasterizer_state.enable_depth_clip = false;
     p.depth_stencil_state.enable_depth_test = true;
     p.depth_stencil_state.enable_depth_write = true;
@@ -1659,49 +1659,83 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
         return;
 
     release_course_shadow_cache();
+    stable_cascade_radius = {};
+    stable_player_radius = 0.f;
 
     struct OpaqueVert { float x, y, z; };
     struct AlphaVert { float x, y, z, u, v; };
+    struct ShadowBucket
+    {
+        std::vector<uint32_t> indices;
+        std::array<float, 3> wmin{FLT_MAX, FLT_MAX, FLT_MAX};
+        std::array<float, 3> wmax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    };
+    struct AlphaBucketKey
+    {
+        SDL_GPUTexture* tex = nullptr;
+        SDL_GPUSampler* smp = nullptr;
+        int tile_x = 0;
+        int tile_z = 0;
+        bool operator<(const AlphaBucketKey& o) const
+        {
+            if (tex != o.tex) return tex < o.tex;
+            if (smp != o.smp) return smp < o.smp;
+            if (tile_x != o.tile_x) return tile_x < o.tile_x;
+            return tile_z < o.tile_z;
+        }
+    };
+    constexpr float shadow_tile_size = 64.f;
+    constexpr float inv_shadow_tile = 1.f / shadow_tile_size;
     std::vector<OpaqueVert> opaque_verts;
     std::vector<uint32_t> opaque_indices;
     std::vector<AlphaVert> alpha_verts;
     std::vector<uint32_t> alpha_indices;
+    std::map<std::pair<int, int>, ShadowBucket> opaque_buckets;
+    std::map<AlphaBucketKey, ShadowBucket> alpha_buckets;
     opaque_verts.reserve(131072);
     opaque_indices.reserve(262144);
 
     const float yaw_scale = cpu.rdf32(0x29ac8cu);
-    std::unordered_map<uint32_t, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>> resolved_alpha_tex;
+    std::unordered_map<uint64_t, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>> resolved_alpha_tex;
 
     const auto resolve_alpha_texture = [&](uint32_t mat) -> std::pair<SDL_GPUTexture*, SDL_GPUSampler*>
     {
         if (!readable(mat + 0xa0u, 4u)) return {nullptr, nullptr};
-        const uint32_t tex_obj = cpu.rd32(mat + 0xa0u);
+        const uint32_t tex_wrapper = cpu.rd32(mat + 0xa0u);
+        if (!tex_wrapper || !readable(tex_wrapper, 0x3cu)) return {nullptr, nullptr};
+        const bool mipmapped = (cpu.rd8(tex_wrapper + 12u) & 3u) == 1u;
+        const uint32_t handle_off = mipmapped ? 0x114u : 0x38u;
+        if (!readable(tex_wrapper, handle_off + 4u)) return {nullptr, nullptr};
+        const uint32_t tex_obj = cpu.rd32(tex_wrapper + handle_off);
         if (!tex_obj || !readable(tex_obj, 20u)) return {nullptr, nullptr};
-        if (const auto it = resolved_alpha_tex.find(tex_obj); it != resolved_alpha_tex.end())
+        const uint32_t flags = cpu.rd32(mat + 0x94u);
+        const uint32_t wrap_u = (flags & 4u) ? 2u : (flags & 1u) ? 3u : 1u;
+        const uint32_t wrap_v = ((flags >> 1) & 4u) ? 2u : ((flags >> 1) & 1u) ? 3u : 1u;
+        const uint64_t cache_key = (uint64_t(tex_obj) << 16) | (uint64_t(wrap_u) << 4) | uint64_t(wrap_v);
+        if (const auto it = resolved_alpha_tex.find(cache_key); it != resolved_alpha_tex.end())
             return it->second;
         const uint32_t offset = cpu.rd32(tex_obj + 4u);
         const uint32_t format = cpu.rd32(tex_obj + 12u);
         const uint32_t extent = cpu.rd32(tex_obj + 16u);
-        const unsigned fmt_code = (format >> 8) & 127u;
+        const unsigned fmt_code = (format >> 8) & 255u;
         const bool cube = ((format >> 2) & 1u) != 0u;
-        if (!offset || cube || fmt_code == 0u)
+        const bool volume = ((format >> 4) & 15u) == 3u;
+        const bool pitched = (fmt_code == 0x11u || fmt_code == 0x12u || fmt_code == 0x1eu);
+        if (!offset || cube || volume || fmt_code == 0u || (pitched && !extent))
         {
-            resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
+            resolved_alpha_tex.emplace(cache_key, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
             return {nullptr, nullptr};
         }
         uint32_t tex_probe = 0;
         if (!guest_memory->try_dma_address(offset, 16u, tex_probe))
         {
-            resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
+            resolved_alpha_tex.emplace(cache_key, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{nullptr, nullptr});
             return {nullptr, nullptr};
         }
         TextureUnit unit{};
         unit.offset = offset;
         unit.format = format;
         unit.filter = 0x01012000u; // linear, non-mipmapped (safe level 0)
-        const uint32_t flags = cpu.rd32(mat + 0x94u);
-        const uint32_t wrap_u = (flags & 4u) ? 2u : (flags & 1u) ? 3u : 1u;
-        const uint32_t wrap_v = ((flags >> 1) & 4u) ? 2u : ((flags >> 1) & 1u) ? 3u : 1u;
         unit.address_mode = wrap_u | (wrap_v << 8) | (1u << 16);
         if (extent)
         {
@@ -1740,11 +1774,11 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
             gpu_tex = nullptr;
             gpu_smp = nullptr;
         }
-        resolved_alpha_tex.emplace(tex_obj, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{gpu_tex, gpu_smp});
+        resolved_alpha_tex.emplace(cache_key, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>{gpu_tex, gpu_smp});
         return {gpu_tex, gpu_smp};
     };
 
-    const auto emit_model = [&](uint32_t model_idx, float tx, float ty, float tz, float cy, float sy, bool record_baked_mats)
+    const auto mark_model_baked = [&](uint32_t model_idx)
     {
         if (model_idx >= 0x8000u) return;
         const uint32_t slot_addr = 0x55d8f8u + model_idx * 8u;
@@ -1755,19 +1789,46 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
         const int32_t mat_count = static_cast<int32_t>(cpu.rd32(model_ptr + 0x24u));
         const uint32_t mat_array = cpu.rd32(model_ptr + 0x28u);
         if (mat_count <= 0 || mat_count > 512 || !mat_array || !readable(mat_array, uint32_t(mat_count) * 0xe8u)) return;
+        for (int32_t mi = 0; mi < mat_count; ++mi)
+            course_shadow_cache.baked_materials.insert(mat_array + uint32_t(mi) * 0xe8u);
+    };
 
-        // Group opaque submeshes of this model into one chunk per model for minimal draw overhead.
-        const uint32_t model_opaque_start = uint32_t(opaque_indices.size());
-        std::array<float, 3> model_min{FLT_MAX, FLT_MAX, FLT_MAX};
-        std::array<float, 3> model_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    const auto emit_model = [&](uint32_t model_idx, float tx, float ty, float tz, float cy, float sy, bool record_baked_mats, bool force_tree) -> bool
+    {
+        if (model_idx >= 0x8000u) return false;
+        const uint32_t slot_addr = 0x55d8f8u + model_idx * 8u;
+        if (!readable(slot_addr, 8u)) return false;
+        if ((cpu.rd8(slot_addr + 4u) & 7u) != 2u) return false;
+        const uint32_t model_ptr = cpu.rd32(slot_addr);
+        if (!model_ptr || !readable(model_ptr, 0x2cu)) return false;
+        const int32_t mat_count = static_cast<int32_t>(cpu.rd32(model_ptr + 0x24u));
+        const uint32_t mat_array = cpu.rd32(model_ptr + 0x28u);
+        if (mat_count <= 0 || mat_count > 512 || !mat_array || !readable(mat_array, uint32_t(mat_count) * 0xe8u)) return false;
+
+        bool model_emitted_any = false;
 
         for (int32_t mi = 0; mi < mat_count; ++mi)
         {
             const uint32_t mat = mat_array + uint32_t(mi) * 0xe8u;
             const uint32_t mat_flags = cpu.rd32(mat + 4u);
-            // Skip transparent sorted pass (0x40) and additive/blended pass (0x400000).
-            if (mat_flags & 0x400040u) continue;
-            const bool alpha_tested = (mat_flags & 0x10000u) != 0u;
+            const uint32_t tex_key = (cpu.rd32(mat + 0x8cu) > 0u) ? cpu.rd32(mat + 0x90u) : 0u;
+            // Skip additive pass (0x400000) and additive DSTBLEND (0x0800 -> D3DBLEND_ONE).
+            if (mat_flags & 0x400000u) continue;
+            if ((mat_flags & 0x7800u) == 0x0800u) continue;
+            // Skip original baked ground shadow decals and effect.afs particles/flares.
+            if (sgt::host::original_shadow_texture_key(tex_key))
+            {
+                if (record_baked_mats) course_shadow_cache.baked_materials.insert(mat);
+                continue;
+            }
+            if (tex_key && (tex_key >> 20) == 0x2fu) continue;
+            // Sorted-pass materials (0x40) carry trees, foliage, fences, and trusses.
+            // On general course geometry, require Z-write (0x8000) so flat decals/glass do not cast shadows;
+            // on dedicated tree lists (force_tree), bake all textured non-additive foliage materials.
+            const bool sorted_alpha = (mat_flags & 0x40u) != 0u;
+            const bool zwrite_enabled = (mat_flags & 0x8000u) != 0u;
+            if (sorted_alpha && !zwrite_enabled && !force_tree) continue;
+            const bool alpha_tested = ((mat_flags & 0x10000u) != 0u) || sorted_alpha;
             SDL_GPUTexture* alpha_tex = nullptr;
             SDL_GPUSampler* alpha_smp = nullptr;
             if (alpha_tested)
@@ -1782,9 +1843,6 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
             const uint32_t mesh_array = cpu.rd32(mat + 0x7cu);
             if (mesh_count <= 0 || mesh_count > 256 || !mesh_array || !readable(mesh_array, uint32_t(mesh_count) * 0x48u)) continue;
 
-            const uint32_t mat_alpha_start = uint32_t(alpha_indices.size());
-            std::array<float, 3> amin{FLT_MAX, FLT_MAX, FLT_MAX};
-            std::array<float, 3> amax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
             bool emitted_any = false;
 
             for (int32_t ji = 0; ji < mesh_count; ++ji)
@@ -1887,14 +1945,14 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                     if (uv_off + 8u > stride) continue;
                 }
 
-                // Remap referenced vertices densely into the unified world-space VB.
-                const uint32_t vert_base = alpha_tested ? uint32_t(alpha_verts.size()) : uint32_t(opaque_verts.size());
+                // Remap referenced vertices densely into the unified world-space VB and bin triangles into 64m XZ tiles.
                 std::vector<uint32_t> remap(max_v + 1u, UINT32_MAX);
                 const auto emit_tri = [&](uint16_t i0, uint16_t i1, uint16_t i2)
                 {
                     if (i0 == i1 || i1 == i2 || i2 == i0) return;
                     const uint16_t tri[3]{i0, i1, i2};
                     uint32_t mapped_tri[3]{};
+                    float tri_x[3]{}, tri_y[3]{}, tri_z[3]{};
                     for (int ti = 0; ti < 3; ++ti)
                     {
                         const uint16_t vi = tri[ti];
@@ -1917,27 +1975,42 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                                 std::memcpy(&v, vp + uv_off + 4, 4);
                                 mapped = uint32_t(alpha_verts.size());
                                 alpha_verts.push_back({wx, wy, wz, u, v});
-                                if (wx < amin[0]) amin[0] = wx; if (wx > amax[0]) amax[0] = wx;
-                                if (wy < amin[1]) amin[1] = wy; if (wy > amax[1]) amax[1] = wy;
-                                if (wz < amin[2]) amin[2] = wz; if (wz > amax[2]) amax[2] = wz;
                             }
                             else
                             {
                                 mapped = uint32_t(opaque_verts.size());
                                 opaque_verts.push_back({wx, wy, wz});
-                                if (wx < model_min[0]) model_min[0] = wx; if (wx > model_max[0]) model_max[0] = wx;
-                                if (wy < model_min[1]) model_min[1] = wy; if (wy > model_max[1]) model_max[1] = wy;
-                                if (wz < model_min[2]) model_min[2] = wz; if (wz > model_max[2]) model_max[2] = wz;
                             }
                         }
                         mapped_tri[ti] = mapped;
+                        if (alpha_tested)
+                        {
+                            const auto& v = alpha_verts[mapped];
+                            tri_x[ti] = v.x; tri_y[ti] = v.y; tri_z[ti] = v.z;
+                        }
+                        else
+                        {
+                            const auto& v = opaque_verts[mapped];
+                            tri_x[ti] = v.x; tri_y[ti] = v.y; tri_z[ti] = v.z;
+                        }
                     }
+                    const int tile_x = int(std::floor(((tri_x[0] + tri_x[1] + tri_x[2]) * (1.f / 3.f)) * inv_shadow_tile));
+                    const int tile_z = int(std::floor(((tri_z[0] + tri_z[1] + tri_z[2]) * (1.f / 3.f)) * inv_shadow_tile));
+                    ShadowBucket& bucket = alpha_tested
+                        ? alpha_buckets[AlphaBucketKey{alpha_tex, alpha_smp, tile_x, tile_z}]
+                        : opaque_buckets[std::pair<int, int>{tile_x, tile_z}];
                     for (int ti = 0; ti < 3; ++ti)
                     {
-                        if (alpha_tested) alpha_indices.push_back(mapped_tri[ti]);
-                        else opaque_indices.push_back(mapped_tri[ti]);
+                        bucket.indices.push_back(mapped_tri[ti]);
+                        if (tri_x[ti] < bucket.wmin[0]) bucket.wmin[0] = tri_x[ti];
+                        if (tri_x[ti] > bucket.wmax[0]) bucket.wmax[0] = tri_x[ti];
+                        if (tri_y[ti] < bucket.wmin[1]) bucket.wmin[1] = tri_y[ti];
+                        if (tri_y[ti] > bucket.wmax[1]) bucket.wmax[1] = tri_y[ti];
+                        if (tri_z[ti] < bucket.wmin[2]) bucket.wmin[2] = tri_z[ti];
+                        if (tri_z[ti] > bucket.wmax[2]) bucket.wmax[2] = tri_z[ti];
                     }
                     emitted_any = true;
+                    model_emitted_any = true;
                 };
 
                 if (topo_sel == 2u) // D3DPT_TRIANGLELIST
@@ -1958,30 +2031,18 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                     for (uint32_t t = 0; t < prim_count; ++t)
                         emit_tri(idx_src[0], idx_src[t + 1u], idx_src[t + 2u]);
                 }
-                (void)vert_base;
             }
 
             if (emitted_any && record_baked_mats)
                 course_shadow_cache.baked_materials.insert(mat);
-            if (alpha_tested && alpha_indices.size() > mat_alpha_start)
-            {
-                course_shadow_cache.alpha_chunks.push_back({
-                    mat_alpha_start, uint32_t(alpha_indices.size() - mat_alpha_start),
-                    amin, amax, true, alpha_tex, alpha_smp});
-            }
         }
 
-        if (opaque_indices.size() > model_opaque_start)
-        {
-            course_shadow_cache.opaque_chunks.push_back({
-                model_opaque_start, uint32_t(opaque_indices.size() - model_opaque_start),
-                model_min, model_max, false, nullptr, nullptr});
-        }
+        return model_emitted_any;
     };
 
     // 1. All static world-space course models across every PVS sector / range list.
     for (uint32_t idx : static_model_indices)
-        emit_model(idx, 0.f, 0.f, 0.f, 1.f, 0.f, true);
+        emit_model(idx, 0.f, 0.f, 0.f, 1.f, 0.f, true, false);
 
     // 2. Static course instances (Draw_course_static_instances at course_desc + 0x14).
     if (course_desc && readable(course_desc, 0x20u))
@@ -2000,10 +2061,12 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                 const float tx = cpu.rdf32(rec + 8u);
                 const float ty = cpu.rdf32(rec + 12u);
                 const float tz = cpu.rdf32(rec + 16u);
-                emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true);
+                emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true, false);
             }
         }
         // 3. Static 3D trees / foliage (FUN_0002cca0 list 2 at course_desc + 0x1c).
+        //    0x2cca0 draws both midx (3D tree) and midx + 1 (camera-facing billboard proxy);
+        //    mark midx + 1 baked as well so the proxy never emits a second popping billboard shadow.
         const uint32_t tree3d_ptr = cpu.rd32(course_desc + 0x1cu);
         if (tree3d_ptr && readable(tree3d_ptr, 16u))
         {
@@ -2018,7 +2081,15 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                 const float tx = cpu.rdf32(rec + 0u);
                 const float ty = cpu.rdf32(rec + 4u);
                 const float tz = cpu.rdf32(rec + 8u);
-                emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true);
+                if (emit_model(midx, tx, ty, tz, std::cos(angle), std::sin(angle), true, true))
+                {
+                    mark_model_baked(uint32_t(midx) + 1u);
+                }
+                else
+                {
+                    emit_model(uint32_t(midx) + 1u, tx, ty, tz, 1.f, 0.f, true, true);
+                    emit_model(uint32_t(midx) + 1u, tx, ty, tz, 0.f, 1.f, false, true);
+                }
             }
         }
         // 4. Billboard trees/props (FUN_0002cca0 list 1 at course_desc + 0x18):
@@ -2035,10 +2106,27 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                 const float tx = cpu.rdf32(rec + 0u);
                 const float ty = cpu.rdf32(rec + 4u);
                 const float tz = cpu.rdf32(rec + 8u);
-                emit_model(uint32_t(midx), tx, ty, tz, 1.f, 0.f, true);
-                emit_model(uint32_t(midx), tx, ty, tz, 0.f, 1.f, false);
+                emit_model(uint32_t(midx), tx, ty, tz, 1.f, 0.f, true, true);
+                emit_model(uint32_t(midx), tx, ty, tz, 0.f, 1.f, false, true);
             }
         }
+    }
+
+    for (auto& [tile, bucket] : opaque_buckets)
+    {
+        if (bucket.indices.empty()) continue;
+        const uint32_t first = uint32_t(opaque_indices.size());
+        opaque_indices.insert(opaque_indices.end(), bucket.indices.begin(), bucket.indices.end());
+        course_shadow_cache.opaque_chunks.push_back({
+            first, uint32_t(bucket.indices.size()), bucket.wmin, bucket.wmax, false, nullptr, nullptr});
+    }
+    for (auto& [key, bucket] : alpha_buckets)
+    {
+        if (bucket.indices.empty()) continue;
+        const uint32_t first = uint32_t(alpha_indices.size());
+        alpha_indices.insert(alpha_indices.end(), bucket.indices.begin(), bucket.indices.end());
+        course_shadow_cache.alpha_chunks.push_back({
+            first, uint32_t(bucket.indices.size()), bucket.wmin, bucket.wmax, true, key.tex, key.smp});
     }
 
     const auto upload_buf = [&](const void* data, uint32_t bytes, SDL_GPUBufferUsageFlags usage) -> SDL_GPUBuffer*
@@ -2093,8 +2181,8 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         desc.type = SDL_GPU_TEXTURETYPE_2D;
         desc.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
         desc.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        desc.width = sun_cascade_size * sun_cascade_count;
-        desc.height = sun_cascade_size;
+        desc.width = sun_cascade_size * sun_atlas_cols;
+        desc.height = sun_cascade_size * sun_atlas_rows;
         desc.layer_count_or_depth = desc.num_levels = 1;
         sun_shadow_atlas = SDL_CreateGPUTexture(device, &desc);
         if (!sun_shadow_atlas) throw std::runtime_error(SDL_GetError());
@@ -2265,24 +2353,35 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
     }
 
     auto* cmd = draw_commands();
-    frame_shadows.sun_forward = {0.f, -1.f, 0.f, parked ? 40.f : 420.f};
+    frame_shadows.sun_forward = {0.f, -1.f, 0.f, parked ? 40.f : 460.f};
 
-    // Build orthonormal directional light basis when a directional light is active.
+    // Build orthonormal directional light basis directly from world-space stage sun when available
+    // so camera rotation never introduces world -> eye -> world round-trip basis drift.
     bool dir_basis_valid = false;
     std::array<float, 3> sun_r{1.f, 0.f, 0.f}, sun_u{0.f, 0.f, 1.f}, sun_fwd{0.f, -1.f, 0.f};
     if (has_dir_light)
     {
-        const auto& kl = depth_info.key_light;
-        float tx = kl[0] * inv[0] + kl[1] * inv[4] + kl[2] * inv[8];
-        float ty = kl[0] * inv[1] + kl[1] * inv[5] + kl[2] * inv[9];
-        float tz = kl[0] * inv[2] + kl[1] * inv[6] + kl[2] * inv[10];
+        float tx = 0.f, ty = 0.f, tz = 0.f;
+        if (stage_lighting.valid && (stage_lighting.sun_world_dir[0] != 0.f || stage_lighting.sun_world_dir[1] != 0.f || stage_lighting.sun_world_dir[2] != 0.f))
+        {
+            tx = stage_lighting.sun_world_dir[0];
+            ty = stage_lighting.sun_world_dir[1];
+            tz = stage_lighting.sun_world_dir[2];
+        }
+        else
+        {
+            const auto& kl = depth_info.key_light;
+            tx = kl[0] * inv[0] + kl[1] * inv[4] + kl[2] * inv[8];
+            ty = kl[0] * inv[1] + kl[1] * inv[5] + kl[2] * inv[9];
+            tz = kl[0] * inv[2] + kl[1] * inv[6] + kl[2] * inv[10];
+        }
         float tlen = std::sqrt(tx * tx + ty * ty + tz * tz);
         if (tlen > 1e-5f && std::isfinite(tlen))
         {
             tx /= tlen; ty /= tlen; tz /= tlen;
-            if (ty < 0.08f)
+            if (ty < 0.12f)
             {
-                ty = 0.08f;
+                ty = 0.12f;
                 tlen = std::sqrt(tx * tx + ty * ty + tz * tz);
                 tx /= tlen; ty /= tlen; tz /= tlen;
             }
@@ -2303,14 +2402,18 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
     {
         frame_shadows.sun_right = {sun_r[0], sun_r[1], sun_r[2], 1.f / float(sun_cascade_size)};
         frame_shadows.sun_up = {sun_u[0], sun_u[1], sun_u[2], 0.00465f};
-        frame_shadows.sun_forward = {sun_fwd[0], sun_fwd[1], sun_fwd[2], parked ? 40.f : 420.f};
+        frame_shadows.sun_forward = {sun_fwd[0], sun_fwd[1], sun_fwd[2], parked ? 40.f : 460.f};
 
         const auto build_world_to_light_clip = [&](const std::array<float, 3>& origin, float inv_half, float z_near, float inv_z)
         {
+            const double ox = origin[0], oy = origin[1], oz = origin[2];
+            const double or_ = ox * sun_r[0] + oy * sun_r[1] + oz * sun_r[2];
+            const double ou_ = ox * sun_u[0] + oy * sun_u[1] + oz * sun_u[2];
+            const double of_ = ox * sun_fwd[0] + oy * sun_fwd[1] + oz * sun_fwd[2];
             return std::array<float, 16>{
-                sun_r[0] * inv_half,   sun_r[1] * inv_half,   sun_r[2] * inv_half,   -dot3(origin, sun_r) * inv_half,
-                sun_u[0] * inv_half,   sun_u[1] * inv_half,   sun_u[2] * inv_half,   -dot3(origin, sun_u) * inv_half,
-                sun_fwd[0] * inv_z,    sun_fwd[1] * inv_z,    sun_fwd[2] * inv_z,    (-dot3(origin, sun_fwd) - z_near) * inv_z,
+                sun_r[0] * inv_half,   sun_r[1] * inv_half,   sun_r[2] * inv_half,   float(-or_ * double(inv_half)),
+                sun_u[0] * inv_half,   sun_u[1] * inv_half,   sun_u[2] * inv_half,   float(-ou_ * double(inv_half)),
+                sun_fwd[0] * inv_z,    sun_fwd[1] * inv_z,    sun_fwd[2] * inv_z,    float((-of_ - double(z_near)) * double(inv_z)),
                 0.f,                   0.f,                   0.f,                   1.f};
         };
         const auto build_light_clip = [&](const std::array<float, 3>& origin, float inv_half, float z_near, float inv_z)
@@ -2342,21 +2445,27 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
 
         if (player_caster_count > 0 && pmin[0] < pmax[0] && pmin[1] < pmax[1] && pmin[2] < pmax[2])
         {
-            const float span_x = pmax[0] - pmin[0];
-            const float span_y = pmax[1] - pmin[1];
-            const float half_extent = (std::max)(span_x, span_y) * 0.5f + 0.35f;
-            if (half_extent > 0.2f && half_extent < 25.f && std::isfinite(half_extent))
+            const float dx_car = has_car_bounds ? (car_wmax[0] - car_wmin[0]) : (pmax[0] - pmin[0]);
+            const float dy_car = has_car_bounds ? (car_wmax[1] - car_wmin[1]) : (pmax[1] - pmin[1]);
+            const float dz_car = has_car_bounds ? (car_wmax[2] - car_wmin[2]) : (pmax[2] - pmin[2]);
+            const float r_exact = (std::max)(
+                0.5f * std::sqrt(dx_car * dx_car + dy_car * dy_car + dz_car * dz_car),
+                0.5f * (std::max)(pmax[0] - pmin[0], pmax[1] - pmin[1])) + 0.45f;
+            if (r_exact > 0.2f && r_exact < 25.f && std::isfinite(r_exact))
             {
-                const float texel = (2.f * half_extent) / float(player_shadow_size);
-                const float cx = std::floor(((pmin[0] + pmax[0]) * 0.5f) / texel) * texel;
-                const float cy = std::floor(((pmin[1] + pmax[1]) * 0.5f) / texel) * texel;
-                const float cz = (pmin[2] + pmax[2]) * 0.5f;
+                if (stable_player_radius <= 0.f || r_exact > stable_player_radius || r_exact < stable_player_radius * 0.72f)
+                    stable_player_radius = std::ceil((r_exact * 1.10f) * 4.f) * 0.25f;
+                const float half_extent = stable_player_radius;
+                const double d_texel = (2.0 * double(half_extent)) / double(player_shadow_size);
+                const double d_cx = std::floor((0.5 * (double(pmin[0]) + double(pmax[0]))) / d_texel) * d_texel;
+                const double d_cy = std::floor((0.5 * (double(pmin[1]) + double(pmax[1]))) / d_texel) * d_texel;
+                const double d_cz = std::floor(0.5 * (double(pmin[2]) + double(pmax[2])));
                 const std::array<float, 3> origin{
-                    sun_r[0] * cx + sun_u[0] * cy + sun_fwd[0] * cz,
-                    sun_r[1] * cx + sun_u[1] * cy + sun_fwd[1] * cz,
-                    sun_r[2] * cx + sun_u[2] * cy + sun_fwd[2] * cz};
-                const float z_near = (pmin[2] - cz) - 0.5f;
-                const float z_far = (pmax[2] - cz) + (parked ? 12.f : 22.f);
+                    float(sun_r[0] * d_cx + sun_u[0] * d_cy + sun_fwd[0] * d_cz),
+                    float(sun_r[1] * d_cx + sun_u[1] * d_cy + sun_fwd[1] * d_cz),
+                    float(sun_r[2] * d_cx + sun_u[2] * d_cy + sun_fwd[2] * d_cz)};
+                const float z_near = (pmin[2] - float(d_cz)) - 0.5f;
+                const float z_far = (pmax[2] - float(d_cz)) + (parked ? 12.f : 30.f);
                 const float inv_half = 1.f / half_extent;
                 const float inv_z = 1.f / (std::max)(z_far - z_near, 1.f);
                 const auto eye_to_clip = build_light_clip(origin, inv_half, z_near, inv_z);
@@ -2391,8 +2500,8 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         }
 
         // 2. World directional shadow atlas:
-        //    - Outdoor races: 3-cascade CSM across all casters.
-        //    - Indoor parked scenes (Garage / Showroom): tight 2048x2048 Cascade 0 for
+        //    - Outdoor races: 4-cascade 4096x4096 CSM (2x2 8192x8192 atlas) across all casters.
+        //    - Indoor parked scenes (Garage / Showroom): tight 4096x4096 Cascade 0 for
         //      non-ceiling room props, railings, toolboxes, workbenches, and second cars.
         if (!parked)
         {
@@ -2404,8 +2513,10 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             const float sx = std::copysign(1.f, m[0]);
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);
-            static constexpr float split_near[sun_cascade_count]{0.1f, 24.f, 95.f};
-            static constexpr float split_far[sun_cascade_count]{28.f, 110.f, 420.f};
+            static constexpr float split_near[sun_cascade_count]{0.1f, 16.f, 52.f, 155.f};
+            static constexpr float split_far[sun_cascade_count]{20.f, 62.f, 175.f, 460.f};
+            static constexpr float radius_step[sun_cascade_count]{1.f, 2.f, 5.f, 10.f};
+            const float k2 = (1.f / (focal_x * focal_x)) + (1.f / (focal_y * focal_y));
 
             struct CascadePlan
             {
@@ -2417,55 +2528,59 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
 
             for (unsigned c = 0; c < sun_cascade_count; ++c)
             {
-                std::array<std::array<float, 3>, 8> corners{};
-                std::array<float, 3> center{0, 0, 0};
-                unsigned idx = 0;
+                // Compute rotation-invariant minimum enclosing sphere strictly in view space.
+                const float zn = split_near[c];
+                const float zf = split_far[c];
+                const float zc = (std::min)(zf, 0.5f * (zf + zn) * (1.f + k2));
+                const float ec_x = (-off_x * zc / focal_x) * sx;
+                const float ec_y = (-off_y * zc / focal_y) * sy;
+                const float ec_z = zc * sz;
+                float max_r2 = 0.f;
                 for (int zi = 0; zi < 2; ++zi)
                 {
-                    const float z = zi ? split_far[c] : split_near[c];
+                    const float z = zi ? zf : zn;
                     for (int yi = 0; yi < 2; ++yi)
                     {
                         const float ny = yi ? 1.f : -1.f;
                         for (int xi = 0; xi < 2; ++xi)
                         {
                             const float nx = xi ? 1.f : -1.f;
-                            const float px = (nx - off_x) * z / focal_x;
-                            const float py = (ny - off_y) * z / focal_y;
-                            const float ex = px * sx, ey = py * sy, ez = z * sz;
-                            corners[idx] = {
-                                ex * inv[0] + ey * inv[4] + ez * inv[8]  + inv[12],
-                                ex * inv[1] + ey * inv[5] + ez * inv[9]  + inv[13],
-                                ex * inv[2] + ey * inv[6] + ez * inv[10] + inv[14]};
-                            center[0] += corners[idx][0];
-                            center[1] += corners[idx][1];
-                            center[2] += corners[idx][2];
-                            ++idx;
+                            const float ex = ((nx - off_x) * z / focal_x) * sx;
+                            const float ey = ((ny - off_y) * z / focal_y) * sy;
+                            const float ez = z * sz;
+                            const float dx = ex - ec_x, dy = ey - ec_y, dz = ez - ec_z;
+                            const float r2 = dx * dx + dy * dy + dz * dz;
+                            if (r2 > max_r2) max_r2 = r2;
                         }
                     }
                 }
-                center[0] *= 0.125f; center[1] *= 0.125f; center[2] *= 0.125f;
-                float max_r2 = 0.f;
-                for (const auto& pt : corners)
-                {
-                    const float dx = pt[0] - center[0], dy = pt[1] - center[1], dz = pt[2] - center[2];
-                    const float r2 = dx * dx + dy * dy + dz * dz;
-                    if (r2 > max_r2) max_r2 = r2;
-                }
-                const float radius = std::ceil(std::sqrt(max_r2) * 4.f) * 0.25f;
-                const float texel = (2.f * radius) / float(sun_cascade_size);
-                const float cx = std::floor(dot3(center, sun_r) / texel) * texel;
-                const float cy = std::floor(dot3(center, sun_u) / texel) * texel;
-                const float cz = dot3(center, sun_fwd);
+                const float r_exact = std::sqrt(max_r2);
+                const float step = radius_step[c];
+                if (stable_cascade_radius[c] <= 0.f || r_exact > stable_cascade_radius[c] || r_exact < stable_cascade_radius[c] * 0.72f)
+                    stable_cascade_radius[c] = std::ceil((r_exact * 1.08f) / step) * step;
+                const float radius = stable_cascade_radius[c];
+
+                const std::array<double, 3> center{
+                    double(ec_x) * inv[0] + double(ec_y) * inv[4] + double(ec_z) * inv[8]  + double(inv[12]),
+                    double(ec_x) * inv[1] + double(ec_y) * inv[5] + double(ec_z) * inv[9]  + double(inv[13]),
+                    double(ec_x) * inv[2] + double(ec_y) * inv[6] + double(ec_z) * inv[10] + double(inv[14])};
+                const double d_texel = (2.0 * double(radius)) / double(sun_cascade_size);
+                const double dot_r = center[0] * sun_r[0] + center[1] * sun_r[1] + center[2] * sun_r[2];
+                const double dot_u = center[0] * sun_u[0] + center[1] * sun_u[1] + center[2] * sun_u[2];
+                const double dot_f = center[0] * sun_fwd[0] + center[1] * sun_fwd[1] + center[2] * sun_fwd[2];
+                const double d_cx = std::floor(dot_r / d_texel) * d_texel;
+                const double d_cy = std::floor(dot_u / d_texel) * d_texel;
+                const double d_cz = std::floor(dot_f);
                 const std::array<float, 3> origin{
-                    sun_r[0] * cx + sun_u[0] * cy + sun_fwd[0] * cz,
-                    sun_r[1] * cx + sun_u[1] * cy + sun_fwd[1] * cz,
-                    sun_r[2] * cx + sun_u[2] * cy + sun_fwd[2] * cz};
-                const float z_near = -(std::max)(radius * 3.0f, 350.f);
-                const float z_far = (std::max)(radius * 2.0f, 150.f);
+                    float(sun_r[0] * d_cx + sun_u[0] * d_cy + sun_fwd[0] * d_cz),
+                    float(sun_r[1] * d_cx + sun_u[1] * d_cy + sun_fwd[1] * d_cz),
+                    float(sun_r[2] * d_cx + sun_u[2] * d_cy + sun_fwd[2] * d_cz)};
+                const float z_near = -(std::max)(radius * 4.0f, 450.f);
+                const float z_far = (std::max)(radius * 3.0f, 250.f);
                 const float inv_half = 1.f / radius;
                 const float inv_z = 1.f / (z_far - z_near);
                 const auto w2c = build_world_to_light_clip(origin, inv_half, z_near, inv_z);
-                plans[c] = {origin, cx, cy, radius, mul4x4(w2c, eye_to_world_col), w2c};
+                plans[c] = {origin, float(d_cx), float(d_cy), radius, mul4x4(w2c, eye_to_world_col), w2c};
                 frame_shadows.sun_origins[c] = {origin[0], origin[1], origin[2], inv_half};
                 frame_shadows.sun_depth_ranges[c] = {z_near, inv_z, split_near[c], split_far[c]};
             }
@@ -2531,8 +2646,10 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             for (unsigned c = 0; c < sun_cascade_count; ++c)
             {
                 const auto& plan = plans[c];
-                const SDL_GPUViewport vp{float(c * sun_cascade_size), 0, float(sun_cascade_size), float(sun_cascade_size), 0, 1};
-                const SDL_Rect sc{int(c * sun_cascade_size), 0, int(sun_cascade_size), int(sun_cascade_size)};
+                const unsigned col = c & 1u;
+                const unsigned row = c >> 1u;
+                const SDL_GPUViewport vp{float(col * sun_cascade_size), float(row * sun_cascade_size), float(sun_cascade_size), float(sun_cascade_size), 0, 1};
+                const SDL_Rect sc{int(col * sun_cascade_size), int(row * sun_cascade_size), int(sun_cascade_size), int(sun_cascade_size)};
                 SDL_SetGPUViewport(pass, &vp);
                 SDL_SetGPUScissor(pass, &sc);
 
@@ -2664,8 +2781,11 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                 frame_shadows.has_csm = true;
                 frame_shadows.sun_origins[0] = {origin[0], origin[1], origin[2], inv_half};
                 frame_shadows.sun_depth_ranges[0] = {z_near, inv_z, 0.05f, 38.f};
-                frame_shadows.sun_depth_ranges[1] = {0.f, 0.f, 1e6f, 0.f};
-                frame_shadows.sun_depth_ranges[2] = {0.f, 0.f, 1e6f, 0.f};
+                for (unsigned ci = 1; ci < sun_cascade_count; ++ci)
+                {
+                    frame_shadows.sun_origins[ci] = {0.f, 0.f, 0.f, 0.f};
+                    frame_shadows.sun_depth_ranges[ci] = {0.f, 0.f, 1e6f, 0.f};
+                }
             }
         }
     }
@@ -4310,9 +4430,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_shadows.sun_origins[0],
                 frame_shadows.sun_origins[1],
                 frame_shadows.sun_origins[2],
+                frame_shadows.sun_origins[3],
                 frame_shadows.sun_depth_ranges[0],
                 frame_shadows.sun_depth_ranges[1],
                 frame_shadows.sun_depth_ranges[2],
+                frame_shadows.sun_depth_ranges[3],
                 frame_shadows.player_origin,
                 frame_shadows.player_depth_range,
                 frame_shadows.point_pos,
@@ -4409,9 +4531,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_shadows.sun_origins[0],
                 frame_shadows.sun_origins[1],
                 frame_shadows.sun_origins[2],
+                frame_shadows.sun_origins[3],
                 frame_shadows.sun_depth_ranges[0],
                 frame_shadows.sun_depth_ranges[1],
                 frame_shadows.sun_depth_ranges[2],
+                frame_shadows.sun_depth_ranges[3],
                 frame_shadows.player_origin,
                 frame_shadows.player_depth_range};
             SDL_PushGPUFragmentUniformData(cmd, 0, uniforms, sizeof(uniforms));
@@ -4743,6 +4867,14 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 << total_ms << " ms) ===\n";
             for (const auto& [k, ms] : rows)
                 log << "  GPU_PASS " << k << ": " << ms << " ms\n";
+            if (course_shadow_cache.valid)
+            {
+                log << "  COURSE_SHADOW_CACHE course=" << course_shadow_cache.course_id
+                    << " opaque_chunks=" << course_shadow_cache.opaque_chunks.size()
+                    << " alpha_chunks=" << course_shadow_cache.alpha_chunks.size()
+                    << " baked_mats=" << course_shadow_cache.baked_materials.size()
+                    << " dynamic_casters=" << shadow_casters.size() << "\n";
+            }
             log << "=== END GPU PASS PROFILE ===\n" << std::flush;
         }
     }

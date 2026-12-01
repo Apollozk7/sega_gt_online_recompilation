@@ -9,23 +9,22 @@ SamplerComparisonState playerShadowSampler : register(s2, space2);
 
 float sampleCsmVolume(float3 worldPos, float eyeZ)
 {
-    int c = 0;
-    if (eyeZ > sunDepthRanges[0].w)
+    [unroll] for (int c = 0; c < 4; ++c)
     {
-        c = (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ <= sunDepthRanges[1].w) ? 1 : 2;
+        float4 origin = sunOrigins[c];
+        float4 depthRange = sunDepthRanges[c];
+        if (origin.w <= 0.0 || depthRange.y <= 0.0 || depthRange.w <= depthRange.z) continue;
+        float3 rel = worldPos - origin.xyz;
+        float2 suv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
+        float sdepth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
+        if (all(suv > 0.005) && all(suv < 0.995) && sdepth > 0.002 && sdepth < 0.998)
+        {
+            float2 atlasUV = (suv + float2(float(c & 1), float(c >> 1))) * 0.5;
+            float bias = 0.0004;
+            return sunShadow.SampleCmpLevelZero(sunShadowSampler, atlasUV, saturate(sdepth - bias));
+        }
     }
-    float4 origin = sunOrigins[c];
-    float4 depthRange = sunDepthRanges[c];
-    if (origin.w <= 0.0 || depthRange.y <= 0.0) return 1.0;
-
-    float3 rel = worldPos - origin.xyz;
-    float2 suv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
-    float sdepth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
-    if (any(suv <= 0.002) || any(suv >= 0.998) || sdepth <= 0.0 || sdepth >= 1.0)
-        return 1.0;
-
-    float bias = 0.0006;
-    return sunShadow.SampleCmpLevelZero(sunShadowSampler, float2((suv.x + float(c)) / 3.0, suv.y), saturate(sdepth - bias));
+    return 1.0;
 }
 
 float samplePlayerVolume(float3 worldPos)

@@ -13,8 +13,8 @@ cbuffer ShaftSettings : register(b0, space3)
     float4 sunRight;          // xyz = world light right, w = 1 / cascadeSize
     float4 sunUp;             // xyz = world light up, w = maxVolumetricRange
     float4 sunForward;        // xyz = world light forward, w = maxShadowDistance
-    float4 sunOrigins[3];     // xyz = cascade origin in world space, w = 1 / cascadeHalfExtent
-    float4 sunDepthRanges[3]; // x = zNear, y = 1 / (zFar - zNear), z = splitNear, w = splitFar
+    float4 sunOrigins[4];     // xyz = cascade origin in world space, w = 1 / cascadeHalfExtent
+    float4 sunDepthRanges[4]; // x = zNear, y = 1 / (zFar - zNear), z = splitNear, w = splitFar
     float4 playerOrigin;      // xyz = player shadow origin in world space, w = 1 / playerHalfExtent
     float4 playerDepthRange;  // x = zNear, y = 1 / (zFar - zNear), z = 1 / playerSize, w = enabled
 };

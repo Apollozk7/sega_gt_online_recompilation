@@ -49,8 +49,8 @@ cbuffer Settings : register(b0, space3)
     float4 sunRight;          // xyz = world light right, w = 1 / cascadeSize
     float4 sunUp;             // xyz = world light up, w = sun angular radius
     float4 sunForward;        // xyz = world light forward, w = max shadow distance
-    float4 sunOrigins[3];     // xyz = cascade origin in world space, w = 1 / cascadeHalfExtent
-    float4 sunDepthRanges[3]; // x = zNear, y = 1 / (zFar - zNear), z = splitNear, w = splitFar
+    float4 sunOrigins[4];     // xyz = cascade origin in world space, w = 1 / cascadeHalfExtent
+    float4 sunDepthRanges[4]; // x = zNear, y = 1 / (zFar - zNear), z = splitNear, w = splitFar
     float4 playerOrigin;      // xyz = player shadow origin in world space, w = 1 / playerHalfExtent
     float4 playerDepthRange;  // x = zNear, y = 1 / (zFar - zNear), z = 1 / playerSize, w = enabled
     float4 pointLightPos;     // xyz = world position of local point light, w = range
@@ -165,20 +165,43 @@ float2 rotVogel(float2 v, float ca, float sa)
     return float2(v.x * ca - v.y * sa, v.x * sa + v.y * ca);
 }
 
+float2 sunAtlasUV(float2 q, int cascade)
+{
+    float2 tile = float2(float(cascade & 1), float(cascade >> 1));
+    return (q + tile) * 0.5;
+}
+
+bool sunCascadeCoords(float3 worldPos, int cascade, out float2 uv, out float depth)
+{
+    float4 origin = sunOrigins[cascade];
+    float4 depthRange = sunDepthRanges[cascade];
+    if (origin.w <= 0.0 || depthRange.y <= 0.0 || depthRange.w <= depthRange.z)
+    {
+        uv = 0.0;
+        depth = 0.0;
+        return false;
+    }
+    float3 rel = worldPos - origin.xyz;
+    uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
+    depth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
+    return all(uv > 0.01) && all(uv < 0.99) && depth > 0.002 && depth < 0.998;
+}
+
 float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, float ca, float sa)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
     float texel = sunRight.w;
     float worldTexel = 2.0 * texel / origin.w;
-    float3 biasedPos = worldPos + worldNormal * (worldTexel * (1.8 + 3.2 * slope));
+    float normalBias = min(worldTexel * (1.0 + 2.2 * slope), 0.35);
+    float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - origin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
     if (any(uv <= 0.001) || any(uv >= 0.999) || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = max(0.00025, worldTexel * (0.75 + 1.5 * slope) * depthRange.y);
+    float bias = max(0.00008, worldTexel * (0.35 + 0.85 * slope) * depthRange.y);
     float reference = depth - bias;
     float angularRadius = sunUp.w;
 
@@ -186,15 +209,22 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     sunShadow.GetDimensions(width, height);
     float2 atlasDim = float2(width, height);
     int2 atlasMax = int2(width - 1, height - 1);
-    float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.12, texel * 1.5, 18.0 * texel);
+    float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.08, texel * 1.5, 8.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
     float halfTexel = 0.5 * texel;
     float maxTexel = 1.0 - halfTexel;
+    int2 centerPx = min(int2(sunAtlasUV(clamp(uv, halfTexel, maxTexel), cascade) * atlasDim), atlasMax);
+    float centerTap = sunShadow.Load(int3(centerPx, 0));
+    if (centerTap < reference)
+    {
+        blockerDepth += centerTap;
+        blockers += 1.0;
+    }
     [unroll] for (int i = 0; i < 8; ++i)
     {
         float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
-        int2 px = min(int2(float2((q.x + cascade) * (1.0 / 3.0), q.y) * atlasDim), atlasMax);
+        int2 px = min(int2(sunAtlasUV(q, cascade) * atlasDim), atlasMax);
         float tap = sunShadow.Load(int3(px, 0));
         if (tap < reference)
         {
@@ -202,17 +232,23 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
             blockers += 1.0;
         }
     }
-    if (blockers <= 0.0) return 1.0;
+    if (blockers <= 0.0)
+    {
+        float centerVis = sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(clamp(uv, halfTexel, maxTexel), cascade), reference);
+        if (centerVis >= 0.999) return 1.0;
+        blockerDepth = reference;
+        blockers = 1.0;
+    }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.30, blockers * 0.125);
+    float blockerRamp = smoothstep(0.0, 0.30, blockers * (1.0 / 9.0));
     float separation = max(0.0, (depth - avgBlocker) / depthRange.y);
-    float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 18.0 * texel);
+    float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 10.0 * texel);
     float vis = 0.0;
     [unroll] for (int j = 0; j < 16; ++j)
     {
         float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * radius, halfTexel, maxTexel);
-        vis += sunShadow.SampleCmpLevelZero(sunSampler, float2((q.x + cascade) * (1.0 / 3.0), q.y), reference);
+        vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
     }
     return vis * 0.0625;
 }
@@ -222,14 +258,15 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     if (playerDepthRange.w <= 0.0) return 1.0;
     float texel = playerDepthRange.z;
     float worldTexel = 2.0 * texel / playerOrigin.w;
-    float3 biasedPos = worldPos + worldNormal * (worldTexel * (2.2 + 4.5 * slope));
+    float normalBias = min(worldTexel * (1.4 + 2.8 * slope), 0.12);
+    float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - playerOrigin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * playerOrigin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - playerDepthRange.x) * playerDepthRange.y;
     if (any(uv <= 0.001) || any(uv >= 0.999) || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = max(0.00018, worldTexel * (0.9 + 1.8 * slope) * playerDepthRange.y);
+    float bias = max(0.00010, worldTexel * (0.5 + 1.2 * slope) * playerDepthRange.y);
     float reference = depth - bias;
     float angularRadius = sunUp.w;
 
@@ -237,11 +274,18 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     playerShadow.GetDimensions(width, height);
     float2 mapDim = float2(width, height);
     int2 mapMax = int2(width - 1, height - 1);
-    float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.18, texel * 1.5, 24.0 * texel);
+    float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.12, texel * 1.5, 12.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
     float halfTexel = 0.5 * texel;
     float maxTexel = 1.0 - halfTexel;
+    int2 centerPx = min(int2(clamp(uv, halfTexel, maxTexel) * mapDim), mapMax);
+    float centerTap = playerShadow.Load(int3(centerPx, 0));
+    if (centerTap < reference)
+    {
+        blockerDepth += centerTap;
+        blockers += 1.0;
+    }
     [unroll] for (int i = 0; i < 8; ++i)
     {
         float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
@@ -253,12 +297,18 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
             blockers += 1.0;
         }
     }
-    if (blockers <= 0.0) return 1.0;
+    if (blockers <= 0.0)
+    {
+        float centerVis = playerShadow.SampleCmpLevelZero(playerShadowSampler, clamp(uv, halfTexel, maxTexel), reference);
+        if (centerVis >= 0.999) return 1.0;
+        blockerDepth = reference;
+        blockers = 1.0;
+    }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.25, blockers * 0.125);
+    float blockerRamp = smoothstep(0.0, 0.25, blockers * (1.0 / 9.0));
     float separation = max(0.0, (depth - avgBlocker) / playerDepthRange.y);
-    float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 24.0 * texel);
+    float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 14.0 * texel);
     float vis = 0.0;
     [unroll] for (int j = 0; j < 16; ++j)
     {
@@ -607,7 +657,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             {
                 if (hasSSS)
                 {
-                    float sssFade = smoothstep(100.0, 45.0, eyeZ) * saturate(sunLightView.w);
+                    float2 screenEdge = min(uv, 1.0 - uv);
+                    float edgeFade = smoothstep(0.0, 0.06, min(screenEdge.x, screenEdge.y));
+                    float sssFade = smoothstep(32.0, 14.0, eyeZ) * edgeFade * saturate(sunLightView.w);
                     sssVis = lerp(1.0, saturate(sssVis), sssFade);
                 }
                 else
@@ -631,31 +683,40 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                         float csmVis = 1.0;
                         if (hasCSM)
                         {
-                            if (eyeZ <= sunDepthRanges[0].w)
+                            int chosen = -1;
+                            float2 chosenUV = 0.0;
+                            float chosenDepth = 0.0;
+                            [unroll] for (int ci = 0; ci < 4; ++ci)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 0, ca, sa);
-                                if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ > sunDepthRanges[1].z)
+                                float2 testUV;
+                                float testDepth;
+                                if (chosen < 0 && sunCascadeCoords(worldPos, ci, testUV, testDepth))
                                 {
-                                    float blend = saturate((eyeZ - sunDepthRanges[1].z) / max(sunDepthRanges[0].w - sunDepthRanges[1].z, 0.01));
-                                    float v1 = sampleSunCascade(worldPos, worldNormal, slope, 1, ca, sa);
-                                    csmVis = lerp(csmVis, v1, blend);
+                                    chosen = ci;
+                                    chosenUV = testUV;
+                                    chosenDepth = testDepth;
                                 }
                             }
-                            else if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ <= sunDepthRanges[1].w)
+                            if (chosen >= 0)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 1, ca, sa);
-                                if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ > sunDepthRanges[2].z)
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, ca, sa);
+                                if (chosen < 3)
                                 {
-                                    float blend = saturate((eyeZ - sunDepthRanges[2].z) / max(sunDepthRanges[1].w - sunDepthRanges[2].z, 0.01));
-                                    float v2 = sampleSunCascade(worldPos, worldNormal, slope, 2, ca, sa);
-                                    csmVis = lerp(csmVis, v2, blend);
+                                    float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
+                                    float blend = smoothstep(0.82, 0.96, maxCoord);
+                                    if (blend > 0.001)
+                                    {
+                                        float2 nextUV;
+                                        float nextDepth;
+                                        if (sunCascadeCoords(worldPos, chosen + 1, nextUV, nextDepth))
+                                        {
+                                            float vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, ca, sa);
+                                            csmVis = lerp(csmVis, vNext, blend);
+                                        }
+                                    }
                                 }
                             }
-                            else if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ <= sunDepthRanges[2].w)
-                            {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 2, ca, sa);
-                            }
-                            float farFade = smoothstep(sunForward.w, sunForward.w * 0.82, eyeZ);
+                            float farFade = smoothstep(sunForward.w, sunForward.w * 0.85, eyeZ);
                             csmVis = lerp(1.0, csmVis, farFade);
                         }
                         dirVis = min(min(csmVis, playerVis), sssVis);
