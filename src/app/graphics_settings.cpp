@@ -1,3 +1,4 @@
+#include "app/crash_report.h"
 #include "app/graphics_settings.h"
 #include "settings_defaults.h"
 #include "render/render_resolution.h"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <cmath>
@@ -13,6 +15,11 @@
 #include <set>
 #include <map>
 #include <sstream>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace sgt::host
 {
@@ -1133,6 +1140,12 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
         SDL_GetFloatProperty(window_props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1),
         SDL_GetFloatProperty(window_props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1),
         SDL_GetVersion());
+#ifdef _WIN32
+    if (!driver() || std::strcmp(driver(), "direct3d12") == 0)
+    {
+        enable_d3d12_dred();
+    }
+#endif
     auto* renderer = SDL_CreateRendererWithProperties(props);
     if (hdr && renderer)
     {
@@ -1236,6 +1249,33 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
     {
         SDL_DestroyRenderer(renderer);
         throw;
+    }
+
+    if (auto* gpu_device = SDL_GetGPURendererDevice(renderer))
+    {
+        const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
+        char milestone[192]{};
+        std::snprintf(milestone, sizeof(milestone),
+                      "GPU ready: %s %dx (mirror %dx) hdr=%d upscaler=%s/%s upgrades=%d",
+                      active_driver ? active_driver : "unknown", resolution_multiplier,
+                      mirror_resolution_multiplier, renderer_hdr(renderer) ? 1 : 0,
+                      upscaler.c_str(), upscaler_mode.c_str(), graphics_upgrades ? 1 : 0);
+        crash_context(milestone);
+#ifdef _WIN32
+        if (active_driver && std::strcmp(active_driver, "direct3d12") == 0)
+        {
+            using NativeDevice = void*(SDLCALL*)(SDL_GPUDevice*);
+            if (auto* sdl_mod = GetModuleHandleW(L"SDL3.dll"))
+            {
+                auto get_device = reinterpret_cast<NativeDevice>(
+                    GetProcAddress(sdl_mod, "SDL_SGT_GetD3D12Device_v1"));
+                if (get_device)
+                {
+                    set_crash_d3d12_device(get_device(gpu_device));
+                }
+            }
+        }
+#endif
     }
 
     return renderer;

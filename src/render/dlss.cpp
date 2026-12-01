@@ -1,3 +1,4 @@
+#include "app/crash_report.h"
 #include "app/package_paths.h"
 #include "render/dlss.h"
 #include <algorithm>
@@ -259,6 +260,10 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
             std::puts("DLSS alpha reconstruction enabled for transparent preview.");
         std::printf("DLSS %s: %dx%d -> %dx%d, %u jitter phases, auto exposure, UI excluded.\n",
                     mode.c_str(), p.width, p.height, output_width, output_height, p.phases);
+        char milestone[160]{};
+        std::snprintf(milestone, sizeof(milestone), "DLSS %s ready: %dx%d -> %dx%d",
+                      mode.c_str(), p.width, p.height, output_width, output_height);
+        crash_context(milestone);
     }
     catch (const std::exception& error)
     {
@@ -266,6 +271,9 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
         p.height = output_height;
         std::printf("DLSS unavailable: %s. Using configured FXAA/native rendering.\n",
                     error.what());
+        char milestone[192]{};
+        std::snprintf(milestone, sizeof(milestone), "DLSS unavailable: %.150s", error.what());
+        crash_context(milestone);
     }
 #else
     (void)device;

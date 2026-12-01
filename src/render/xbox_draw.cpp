@@ -1,4 +1,5 @@
 // Xbox GPU geometry submission, textured vertex draws, mirror resolve, HUD & clears.
+#include "app/crash_report.h"
 #include "render/xbox_graphics.h"
 #include "render/xbox_shaders.h"
 #include "render/car_lights.h"
@@ -4034,6 +4035,17 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 : std::array<float, 4>{m10, m11, m14, m15};
             if ((race || parked_car) && clip_z_w[1] && !clip_z_w[3])
             {
+                static bool logged_first_3d_milestone = false;
+                if (!logged_first_3d_milestone)
+                {
+                    logged_first_3d_milestone = true;
+                    char milestone[128]{};
+                    std::snprintf(milestone, sizeof(milestone),
+                                  "First 3D scene draw: %dx%d (%ux, %s)",
+                                  surface_clip.w * int(scale), surface_clip.h * int(scale),
+                                  scale, race ? "race" : "car/showroom");
+                    sgt::host::crash_context(milestone);
+                }
                 if (race && !logged_scene_extent)
                 {
                     log << "Race scene raster " << surface_clip.w * scale << 'x' << surface_clip.h * scale

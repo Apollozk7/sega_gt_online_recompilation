@@ -14,6 +14,7 @@
 #include "recompilation_launcher.h"
 #include <SDL3/SDL_main.h>
 #include <chrono>
+#include <exception>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -72,6 +73,17 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         graphics.create_renderer(window.get()), SDL_DestroyRenderer);
     if (!renderer) throw std::runtime_error(SDL_GetError());
+    struct D3D12CrashGuard
+    {
+        ~D3D12CrashGuard()
+        {
+            if (std::uncaught_exceptions() > 0)
+            {
+                host::capture_d3d12_diagnostics();
+            }
+            host::set_crash_d3d12_device(nullptr);
+        }
+    } d3d12_crash_guard;
     if (verify_materials)
     {
         host::verify_inferred_material_registry();

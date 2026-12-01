@@ -19,4 +19,10 @@ std::string last_throw_stack();
 // Record only non-sensitive milestones, never credentials or whole command lines.
 void crash_context(const char* message);
 
+// Enable D3D12 DRED before device creation and track the active device for
+// device-removed / breadcrumb / page-fault diagnostics in crash reports.
+void enable_d3d12_dred();
+void set_crash_d3d12_device(void* device);
+void capture_d3d12_diagnostics();
+
 } // namespace sgt::host

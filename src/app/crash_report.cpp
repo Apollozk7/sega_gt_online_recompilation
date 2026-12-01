@@ -4,12 +4,15 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <d3d12.h>
 #include <dbghelp.h>
+#include <dxgi1_4.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -251,8 +254,217 @@ namespace
 {
 SRWLOCK symbol_lock = SRWLOCK_INIT;
 SRWLOCK context_lock = SRWLOCK_INIT;
+SRWLOCK d3d12_lock = SRWLOCK_INIT;
+ID3D12Device* registered_d3d12_device = nullptr;
+char d3d12_adapter_info[512]{};
+char d3d12_captured_dred[16384]{};
+bool d3d12_dred_enabled = false;
 char milestones[32][256]{};
 unsigned milestone_count = 0;
+
+const char* d3d12_removed_reason_name(HRESULT hr)
+{
+    switch (hr)
+    {
+    case S_OK:
+        return "S_OK (device healthy)";
+    case DXGI_ERROR_DEVICE_HUNG:
+        return "DXGI_ERROR_DEVICE_HUNG";
+    case DXGI_ERROR_DEVICE_REMOVED:
+        return "DXGI_ERROR_DEVICE_REMOVED";
+    case DXGI_ERROR_DEVICE_RESET:
+        return "DXGI_ERROR_DEVICE_RESET";
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR:
+        return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case DXGI_ERROR_INVALID_CALL:
+        return "DXGI_ERROR_INVALID_CALL";
+    case E_OUTOFMEMORY:
+        return "E_OUTOFMEMORY";
+    default:
+        return "unknown";
+    }
+}
+
+const char* dred_breadcrumb_op_name(D3D12_AUTO_BREADCRUMB_OP op)
+{
+    switch (op)
+    {
+    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "CopyTiles";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "ExecuteBundle";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "BeginSubmission";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "EndSubmission";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DispatchRays";
+    case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND: return "InitializeMetaCommand";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND: return "ExecuteMetaCommand";
+    default: return "OtherOp";
+    }
+}
+
+void append_fmt(char* out, size_t cap, size_t* pos, const char* fmt, ...)
+{
+    if (*pos + 1 >= cap)
+    {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(out + *pos, cap - *pos, fmt, args);
+    va_end(args);
+    if (n > 0)
+    {
+        *pos += static_cast<size_t>(n) < (cap - *pos) ? static_cast<size_t>(n) : (cap - *pos - 1);
+    }
+}
+
+void append_wide_or_ansi(char* out, size_t cap, size_t* pos, const wchar_t* wide, const char* ansi)
+{
+    if (ansi && ansi[0])
+    {
+        append_fmt(out, cap, pos, "%s", ansi);
+    }
+    else if (wide && wide[0])
+    {
+        char utf8[256]{};
+        if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, sizeof(utf8), nullptr, nullptr) > 0)
+        {
+            append_fmt(out, cap, pos, "%s", utf8);
+        }
+        else
+        {
+            append_fmt(out, cap, pos, "<unnamed>");
+        }
+    }
+    else
+    {
+        append_fmt(out, cap, pos, "<unnamed>");
+    }
+}
+
+void query_d3d12_dred_safe(ID3D12Device* device, char* out, size_t cap)
+{
+    if (!device || !out || cap == 0)
+    {
+        return;
+    }
+    out[0] = '\0';
+    size_t pos = 0;
+    __try
+    {
+        const HRESULT reason = device->GetDeviceRemovedReason();
+        append_fmt(out, cap, &pos, "D3D12 DeviceRemovedReason: 0x%08lX (%s)  DRED=%s\n",
+                   static_cast<unsigned long>(reason), d3d12_removed_reason_name(reason),
+                   d3d12_dred_enabled ? "enabled" : "unavailable");
+        if (SUCCEEDED(reason))
+        {
+            return;
+        }
+        ID3D12DeviceRemovedExtendedData* dred = nullptr;
+        const HRESULT qhr = device->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
+                                                   reinterpret_cast<void**>(&dred));
+        if (FAILED(qhr) || !dred)
+        {
+            append_fmt(out, cap, &pos, "D3D12 DRED interface unavailable (0x%08lX)\n",
+                       static_cast<unsigned long>(qhr));
+            return;
+        }
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+        const HRESULT bhr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
+        if (SUCCEEDED(bhr))
+        {
+            const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+            unsigned node_index = 0;
+            if (!node)
+            {
+                append_fmt(out, cap, &pos, "DRED auto-breadcrumbs: none\n");
+            }
+            while (node && node_index < 8)
+            {
+                const UINT32 total = node->BreadcrumbCount;
+                const UINT32 completed = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
+                append_fmt(out, cap, &pos, "DRED breadcrumb node[%u]: list=", node_index);
+                append_wide_or_ansi(out, cap, &pos, node->pCommandListDebugNameW,
+                                    node->pCommandListDebugNameA);
+                append_fmt(out, cap, &pos, " queue=");
+                append_wide_or_ansi(out, cap, &pos, node->pCommandQueueDebugNameW,
+                                    node->pCommandQueueDebugNameA);
+                append_fmt(out, cap, &pos, " completed=%u/%u\n", completed, total);
+                if (node->pCommandHistory && total > 0)
+                {
+                    const UINT32 start = completed > 8 ? completed - 8 : 0;
+                    const UINT32 end = (completed + 8 < total) ? completed + 8 : total;
+                    for (UINT32 i = start; i < end; ++i)
+                    {
+                        const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
+                        append_fmt(out, cap, &pos, "  [%u]%s %s (%d)\n", i,
+                                   i == completed ? " >>" : "   ",
+                                   dred_breadcrumb_op_name(op), static_cast<int>(op));
+                    }
+                }
+                node = node->pNext;
+                ++node_index;
+            }
+        }
+        else
+        {
+            append_fmt(out, cap, &pos, "DRED auto-breadcrumbs query failed (0x%08lX)\n",
+                       static_cast<unsigned long>(bhr));
+        }
+
+        D3D12_DRED_PAGE_FAULT_OUTPUT page_fault{};
+        const HRESULT phr = dred->GetPageFaultAllocationOutput(&page_fault);
+        if (SUCCEEDED(phr))
+        {
+            append_fmt(out, cap, &pos, "DRED page fault VA: 0x%016llX\n",
+                       static_cast<unsigned long long>(page_fault.PageFaultVA));
+            unsigned idx = 0;
+            for (const D3D12_DRED_ALLOCATION_NODE* a = page_fault.pHeadExistingAllocationNode;
+                 a && idx < 12; a = a->pNext, ++idx)
+            {
+                append_fmt(out, cap, &pos, "  existing[%u] type=%d name=", idx,
+                           static_cast<int>(a->AllocationType));
+                append_wide_or_ansi(out, cap, &pos, a->ObjectNameW, a->ObjectNameA);
+                append_fmt(out, cap, &pos, "\n");
+            }
+            idx = 0;
+            for (const D3D12_DRED_ALLOCATION_NODE* a = page_fault.pHeadRecentFreedAllocationNode;
+                 a && idx < 12; a = a->pNext, ++idx)
+            {
+                append_fmt(out, cap, &pos, "  freed[%u] type=%d name=", idx,
+                           static_cast<int>(a->AllocationType));
+                append_wide_or_ansi(out, cap, &pos, a->ObjectNameW, a->ObjectNameA);
+                append_fmt(out, cap, &pos, "\n");
+            }
+        }
+        else
+        {
+            append_fmt(out, cap, &pos, "DRED page fault query failed (0x%08lX)\n",
+                       static_cast<unsigned long>(phr));
+        }
+        dred->Release();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        append_fmt(out, cap, &pos, "D3D12 DRED query aborted by exception 0x%08lX\n",
+                   static_cast<unsigned long>(GetExceptionCode()));
+    }
+}
 ULONGLONG start_tick = 0;
 wchar_t dumps_dir[32768]{};
 wchar_t fallback_dumps_dir[32768]{};
@@ -398,6 +610,42 @@ void begin_report()
         FlushFileBuffers(job.file);
 }
 
+void append_d3d12_diagnostics()
+{
+    if (!TryAcquireSRWLockShared(&d3d12_lock))
+    {
+        append_report("\nD3D12 diagnostics unavailable (lock busy).\n");
+        return;
+    }
+    if (d3d12_adapter_info[0])
+    {
+        append_report("\nD3D12 diagnostics:\n");
+        append_report(d3d12_adapter_info);
+    }
+    if (d3d12_captured_dred[0])
+    {
+        if (!d3d12_adapter_info[0])
+        {
+            append_report("\nD3D12 diagnostics:\n");
+        }
+        append_report(d3d12_captured_dred);
+    }
+    else if (registered_d3d12_device)
+    {
+        if (!d3d12_adapter_info[0])
+        {
+            append_report("\nD3D12 diagnostics:\n");
+        }
+        char live_dred[16384]{};
+        query_d3d12_dred_safe(registered_d3d12_device, live_dred, sizeof(live_dred));
+        if (live_dred[0])
+        {
+            append_report(live_dred);
+        }
+    }
+    ReleaseSRWLockShared(&d3d12_lock);
+}
+
 void detailed_report()
 {
     // Never wait on a lock that the faulting (now suspended) thread might own.
@@ -449,6 +697,7 @@ void detailed_report()
     }
     if (job.record.ExceptionCode == EXCEPTION_STACK_OVERFLOW)
         append_report(largest_stack_users(frames).c_str());
+    append_d3d12_diagnostics();
     if (job.file != INVALID_HANDLE_VALUE)
         FlushFileBuffers(job.file);
     HANDLE dump = CreateFileW(job.dump_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
@@ -810,6 +1059,85 @@ void crash_context(const char* message)
     std::snprintf(milestones[milestone_count++ % 32], 256, "+%llu ms [thread %lu] %.190s",
                   GetTickCount64() - start_tick, GetCurrentThreadId(), message ? message : "");
     ReleaseSRWLockExclusive(&context_lock);
+}
+
+void enable_d3d12_dred()
+{
+    static bool attempted = false;
+    if (attempted)
+    {
+        return;
+    }
+    attempted = true;
+    ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
+    const HRESULT hr = D3D12GetDebugInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings),
+                                              reinterpret_cast<void**>(&settings));
+    if (SUCCEEDED(hr) && settings)
+    {
+        settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings->Release();
+        d3d12_dred_enabled = true;
+        crash_context("D3D12 DRED enabled (auto-breadcrumbs + page fault)");
+    }
+    else
+    {
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "D3D12 DRED unavailable (0x%08lX)",
+                      static_cast<unsigned long>(hr));
+        crash_context(msg);
+    }
+}
+
+void set_crash_d3d12_device(void* device)
+{
+    AcquireSRWLockExclusive(&d3d12_lock);
+    registered_d3d12_device = static_cast<ID3D12Device*>(device);
+    if (registered_d3d12_device)
+    {
+        d3d12_captured_dred[0] = '\0';
+        d3d12_adapter_info[0] = '\0';
+        const LUID luid = registered_d3d12_device->GetAdapterLuid();
+        IDXGIFactory4* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4),
+                                         reinterpret_cast<void**>(&factory))) &&
+            factory)
+        {
+            IDXGIAdapter1* adapter = nullptr;
+            if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1),
+                                                     reinterpret_cast<void**>(&adapter))) &&
+                adapter)
+            {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc)))
+                {
+                    char name[256]{};
+                    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name),
+                                        nullptr, nullptr);
+                    std::snprintf(d3d12_adapter_info, sizeof(d3d12_adapter_info),
+                                  "Adapter: %s (VEN_%04X DEV_%04X SUBSYS_%08X REV_%02X)  "
+                                  "Dedicated VRAM: %llu MB  Shared: %llu MB\n",
+                                  name, desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision,
+                                  static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024 * 1024)),
+                                  static_cast<unsigned long long>(desc.SharedSystemMemory / (1024 * 1024)));
+                }
+                adapter->Release();
+            }
+            factory->Release();
+        }
+    }
+    ReleaseSRWLockExclusive(&d3d12_lock);
+}
+
+void capture_d3d12_diagnostics()
+{
+    AcquireSRWLockExclusive(&d3d12_lock);
+    if (registered_d3d12_device)
+    {
+        query_d3d12_dred_safe(registered_d3d12_device, d3d12_captured_dred,
+                              sizeof(d3d12_captured_dred));
+    }
+    ReleaseSRWLockExclusive(&d3d12_lock);
 }
 
 std::string last_throw_stack()
