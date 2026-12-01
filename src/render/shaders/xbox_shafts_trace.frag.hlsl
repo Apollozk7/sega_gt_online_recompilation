@@ -7,14 +7,14 @@ SamplerState pointClamp : register(s0, space2);
 SamplerComparisonState sunShadowSampler : register(s1, space2);
 SamplerComparisonState playerShadowSampler : register(s2, space2);
 
-float sampleCsmVolumeSun(float3 posSun, float3 originSun[4])
+float sampleCsmVolumeSun(float3 camRelOrigin[4], float3 offsetSun)
 {
     [unroll] for (int c = 0; c < 4; ++c)
     {
         float4 origin = sunOrigins[c];
         float4 depthRange = sunDepthRanges[c];
         if (origin.w <= 0.0 || depthRange.y <= 0.0 || depthRange.w <= depthRange.z) continue;
-        float3 rel = posSun - originSun[c];
+        float3 rel = camRelOrigin[c] + offsetSun;
         float2 suv = float2(rel.x, -rel.y) * origin.w * 0.5 + 0.5;
         float sdepth = (rel.z - depthRange.x) * depthRange.y;
         if (all(suv > 0.005) && all(suv < 0.995) && sdepth > 0.002 && sdepth < 0.998)
@@ -27,10 +27,9 @@ float sampleCsmVolumeSun(float3 posSun, float3 originSun[4])
     return 1.0;
 }
 
-float samplePlayerVolumeSun(float3 posSun, float3 playerOriginSun)
+float samplePlayerVolumeSun(float3 rel)
 {
     if (playerDepthRange.w <= 0.0 || playerOrigin.w <= 0.0) return 1.0;
-    float3 rel = posSun - playerOriginSun;
     float2 suv = float2(rel.x, -rel.y) * playerOrigin.w * 0.5 + 0.5;
     float sdepth = (rel.z - playerDepthRange.x) * playerDepthRange.y;
     if (any(suv <= 0.002) || any(suv >= 0.998) || sdepth <= 0.0 || sdepth >= 1.0)
@@ -80,13 +79,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 camWorld = float3(invViewRow0.w, invViewRow1.w, invViewRow2.w);
     float3 rayDirWorld = rayWorldStep / rayLenPerZ;
 
-    // Non-uniform 24-step raymarch: finer spacing near bridges/cars/walls, wider in the distance.
-    // Uses Interleaved Gradient Noise (IGN) denoised by the bilateral composite pass.
-    const int steps = 24;
-    const float invSteps = 1.0 / float(steps);
+    // Fixed camera-space exponential depth grid independent of scene zEnd so background depth
+    // discontinuities and camera motion never stretch, shift, or slice volumetric shafts.
+    // 64 exponential steps with early-out at zEnd keep thin tree/pillar shadows continuous.
+    const int steps = 64;
+    const float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
+    const float zNearGrid = 1.0;
+    const float stepScale = exp(log(max(maxRange / zNearGrid, 1.01)) / float(steps));
     float jitter = frac(52.9829189 * frac(dot(position.xy, float2(0.06711056, 0.00583715))));
-    float zMin = min(1.0, zEnd * 0.08);
-    float zSpan = max(zEnd - zMin, 0.0);
     float baseHeight = camWorld.y - 4.0;
     float sunElev = saturate(sunViewDir.w);
     // Gentle tropospheric scale height (~120-220m) keeps shafts vivid past skyscrapers and hills
@@ -96,28 +96,27 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float mieAccum = 0.0;
     float skyAccum = 0.0;
     float blocked = 0.0;
+    float stepCount = 0.0;
 
-    // Pre-project camera, ray step, and cascade origins into sun basis once per pixel
-    // so the 24-step raymarch performs zero 3D dot products per step.
-    float3 camSun = float3(dot(camWorld, sunRight.xyz), dot(camWorld, sunUp.xyz), dot(camWorld, sunForward.xyz));
+    // Pre-project (camWorld - origin) and ray step into sun basis once per pixel
+    // to avoid per-step 3D dot products and far-from-origin float cancellation.
     float3 stepSun = float3(dot(rayWorldStep, sunRight.xyz), dot(rayWorldStep, sunUp.xyz), dot(rayWorldStep, sunForward.xyz));
-    float3 originSun[4];
+    float3 camRelOrigin[4];
     [unroll] for (int oc = 0; oc < 4; ++oc)
-        originSun[oc] = float3(dot(sunOrigins[oc].xyz, sunRight.xyz), dot(sunOrigins[oc].xyz, sunUp.xyz), dot(sunOrigins[oc].xyz, sunForward.xyz));
-    float3 playerOriginSun = float3(dot(playerOrigin.xyz, sunRight.xyz), dot(playerOrigin.xyz, sunUp.xyz), dot(playerOrigin.xyz, sunForward.xyz));
+    {
+        float3 d = camWorld - sunOrigins[oc].xyz;
+        camRelOrigin[oc] = float3(dot(d, sunRight.xyz), dot(d, sunUp.xyz), dot(d, sunForward.xyz));
+    }
+    float3 dPlayer = camWorld - playerOrigin.xyz;
+    float3 camRelPlayer = float3(dot(dPlayer, sunRight.xyz), dot(dPlayer, sunUp.xyz), dot(dPlayer, sunForward.xyz));
 
+    float z0 = zNearGrid;
     [loop] for (int i = 0; i < steps; ++i)
     {
-        float u0 = float(i) * invSteps;
-        float u1 = float(i + 1) * invSteps;
-        float uMid = (float(i) + jitter) * invSteps;
-
-        float t0 = u0 * (0.28 + 0.72 * u0);
-        float t1 = u1 * (0.28 + 0.72 * u1);
-        float tMid = uMid * (0.28 + 0.72 * uMid);
-
-        float z = zMin + zSpan * tMid;
-        float ds = zSpan * (t1 - t0) * rayLenPerZ;
+        if (z0 >= zEnd) break;
+        float z1 = min(z0 * stepScale, zEnd);
+        float z = lerp(z0, z1, jitter);
+        float ds = (z1 - z0) * rayLenPerZ;
         float distMeters = z * rayLenPerZ;
 
         float worldY = camWorld.y + rayWorldStep.y * z;
@@ -125,10 +124,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
         if (hasCSM)
         {
-            float3 posSun = camSun + stepSun * z;
-            visibility = sampleCsmVolumeSun(posSun, originSun);
+            float3 offsetSun = stepSun * z;
+            visibility = sampleCsmVolumeSun(camRelOrigin, offsetSun);
             if (hasPlayer && z < 42.0)
-                visibility = min(visibility, samplePlayerVolumeSun(posSun, playerOriginSun));
+                visibility = min(visibility, samplePlayerVolumeSun(camRelPlayer + offsetSun));
         }
         else
         {
@@ -139,6 +138,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float weight = exp(-(hRel * heightFalloff + 0.0026 * distMeters)) * ds;
 
         blocked += (1.0 - visibility);
+        stepCount += 1.0;
         // Keep the road immediately ahead of the car crystal clear; directional sunbeams
         // build smoothly past the foreground and only scatter in directly sunlit air.
         float mieRamp = smoothstep(5.0, 28.0, distMeters);
@@ -147,6 +147,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         // canyons stay crisp and contrasty while mid/far distances gain subtle depth.
         float skyRamp = smoothstep(14.0, 64.0, distMeters);
         skyAccum += (0.18 + 0.82 * visibility) * skyRamp * weight;
+
+        z0 = z1;
     }
 
     // Two-lobe Henyey-Greenstein phase function in true world space:
@@ -163,7 +165,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     // Soft shoulder keeps forward sunbeams rich and subtle without washing out the track.
     float mieOut = rawMie / (1.0 + rawMie * 1.25);
 
-    float occFrac = saturate(blocked / float(steps));
+    float occFrac = stepCount > 0.0 ? saturate(blocked / stepCount) : 0.0;
     float rawSky = skyAccum * 0.0018;
     float skyOut = rawSky / (1.0 + rawSky * 1.25);
 

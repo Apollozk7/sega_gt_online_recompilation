@@ -1558,10 +1558,11 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     std::unordered_set<uint32_t> seen_models;
     const auto collect_range = [&](uint32_t first, uint32_t last, uint32_t flags)
     {
-        // Match 0x2cf90 flags: bit 0 (0x1) = fog-disabled sky/backdrop,
-        // bit 2 (0x4) = depth-disabled overlay, bit 3 (0x8) = skybox/camera-attached backdrop,
+        // Match 0x2cf90 flags: bit 1 (0x2) = fog-off distant backdrop,
+        // bit 2 (0x4) = depth-ALWAYS overlay, bit 3 (0x8) = camera-follow skybox,
         // bit 5 (0x20) = hidden when night_flag != 0.
-        if (flags & 0x0du) return;
+        // Bit 0 (0x1) marks normal kind-2 course models and must stay enabled.
+        if (flags & 0x0eu) return;
         if ((flags & 0x20u) && night_flag != 0u) return;
         if (first > last || last >= 0x8000u) return;
         for (uint32_t idx = first; idx <= last; ++idx)
@@ -2455,7 +2456,7 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             const float dz_car = has_car_bounds ? (car_wmax[2] - car_wmin[2]) : (pmax[2] - pmin[2]);
             const float r_exact = (std::max)(
                 0.5f * std::sqrt(dx_car * dx_car + dy_car * dy_car + dz_car * dz_car),
-                0.5f * (std::max)(pmax[0] - pmin[0], pmax[1] - pmin[1])) + 0.45f;
+                0.5f * (std::max)(pmax[0] - pmin[0], pmax[1] - pmin[1])) + 0.75f;
             if (r_exact > 0.2f && r_exact < 25.f && std::isfinite(r_exact))
             {
                 if (stable_player_radius <= 0.f || r_exact > stable_player_radius || r_exact < stable_player_radius * 0.72f)
@@ -2469,8 +2470,8 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                     float(sun_r[0] * d_cx + sun_u[0] * d_cy + sun_fwd[0] * d_cz),
                     float(sun_r[1] * d_cx + sun_u[1] * d_cy + sun_fwd[1] * d_cz),
                     float(sun_r[2] * d_cx + sun_u[2] * d_cy + sun_fwd[2] * d_cz)};
-                const float z_near = (pmin[2] - float(d_cz)) - 0.5f;
-                const float z_far = (pmax[2] - float(d_cz)) + (parked ? 12.f : 30.f);
+                const float z_near = (pmin[2] - float(d_cz)) - 2.0f;
+                const float z_far = (pmax[2] - float(d_cz)) + (parked ? 12.f : 40.f);
                 const float inv_half = 1.f / half_extent;
                 const float inv_z = 1.f / (std::max)(z_far - z_near, 1.f);
                 const auto eye_to_clip = build_light_clip(origin, inv_half, z_near, inv_z);
@@ -3895,7 +3896,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&ssgi_apply, indirect && !fuse_contact_ssgi && !fuse_ao_ssgi, "xbox_ssgi_apply", {}, pre_w, pre_h, 6},
         {&headlights_apply, headlights_ready, "xbox_headlights_apply", {}, pre_w, pre_h, 5, 1},
         {&ssr_apply, resolve_ssr, "xbox_ssr_apply", {}, pre_w, pre_h, 6},
-        {&shafts_trace, shafts, "xbox_shafts_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
+        {&shafts_trace, shafts, "xbox_shafts_trace", {}, ao_w, ao_h, 3},
         {&shafts_apply, shafts, "xbox_shafts_apply", {}, pre_w, pre_h, 3, 1},
         {&temporal_output, reconstruct, "xbox_temporal_output", frame_mirror_rect, width, height, 2},
         {&fxaa, use_fxaa, "fxaa", {1.f / width, 1.f / height, float(extended_scene_active()), 0}, width, height},

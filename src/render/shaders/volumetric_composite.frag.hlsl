@@ -83,20 +83,20 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     scattering.GetDimensions(w, h);
 #ifdef XBOX_SHAFTS
     float2 coord = uv * float2(w, h);
-    int2 center = int2(floor(coord - 0.5));
+    int2 center = int2(floor(coord));
     int2 maxCoord = int2(w, h) - 1;
     float invDepthDenom = 1.0 / max(0.35, z * 0.045);
     float2 scatter = 0;
     float weights = 0;
-    // 3x3 depth-aware joint bilateral upsample cleanly denoises half-res IGN raymarching
+    // 5x5 depth-aware joint bilateral upsample cleanly denoises half-res IGN raymarching
     // while keeping foreground car, bridge, and building silhouettes crisp.
-    [unroll] for (int y = -1; y <= 1; ++y)
-    [unroll] for (int x = -1; x <= 1; ++x)
+    [unroll] for (int y = -2; y <= 2; ++y)
+    [unroll] for (int x = -2; x <= 2; ++x)
     {
         int2 p = clamp(center + int2(x, y), 0, maxCoord);
         float4 tap = scattering.Load(int3(p, 0));
         float2 offset = (float2(p) + 0.5) - coord;
-        float weight = exp(-(dot(offset, offset) * 0.45 + abs(tap.a - z) * invDepthDenom));
+        float weight = exp(-(dot(offset, offset) * 0.28 + abs(tap.a - z) * invDepthDenom));
         scatter += max(tap.rb, 0) * weight;
         weights += weight;
     }

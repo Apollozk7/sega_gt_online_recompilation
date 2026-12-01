@@ -19,11 +19,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 h = scene.Load(int3(c.x, min(c.y + 1, maxCoord.y), 0)).rgb;
     if (settings.z < 0.5)
     {
-        b = decodeSRGBFast(b);
-        d = decodeSRGBFast(d);
-        e = decodeSRGBFast(e);
-        f = decodeSRGBFast(f);
-        h = decodeSRGBFast(h);
+        if (settings.w > 1.001)
+        {
+            b = decodeSRGBFastHdr(b);
+            d = decodeSRGBFastHdr(d);
+            e = decodeSRGBFastHdr(e);
+            f = decodeSRGBFastHdr(f);
+            h = decodeSRGBFastHdr(h);
+        }
+        else
+        {
+            b = decodeSRGBFast(b);
+            d = decodeSRGBFast(d);
+            e = decodeSRGBFast(e);
+            f = decodeSRGBFast(f);
+            h = decodeSRGBFast(h);
+        }
     }
     b = saturate(b * invWhite);
     d = saturate(d * invWhite);
