@@ -28,7 +28,7 @@ class XboxInput
     bool wheel_ffb_available = false, wheel_ffb_active = false;
     bool prev_wheel_shift_up = false, prev_wheel_shift_down = false;
     sgt::host::WheelInput::State latest_wheel{};
-    bool unused_cars = false, unused_selected = false, shop_shortcut_down = false;
+    bool unused_cars = false, online_prize_cars = true, unused_selected = false, shop_shortcut_down = false;
     bool unused_return_pending = false, unused_grid_clamped = false;
     uint32_t car_shop_grid = 0;
     uint32_t unused_sprite_pool = 0;

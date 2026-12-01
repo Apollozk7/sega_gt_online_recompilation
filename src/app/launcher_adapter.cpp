@@ -83,6 +83,7 @@ const Presentation presentation[]{
     {"game", "developer_cheats", gameplay_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
     {"game", "ai_difficulty", gameplay_section, L"AI difficulty", "Auto per event, or 1 (easy) to 5 (hard)"},
     {"game", "enable_unused_cars", gameplay_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
+    {"game", "enable_online_prize_cars", gameplay_section, L"Online prize cars", "Unlock 9 Xbox Live prize cars in their retail shops"},
     {"game", "quick_race_retry", gameplay_section, L"Quick retry", "Retry offline races from results"},
     {"game", "driving_camera_orbit", gameplay_section, L"Camera orbit", "Look around with the right stick"},
     {"game", "hood_camera", gameplay_section, L"Hood camera", "Add hood view to camera cycle"},

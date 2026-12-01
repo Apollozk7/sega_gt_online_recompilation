@@ -63,6 +63,7 @@ struct GameplaySettings
     bool car_shop_turntable = true;
     bool hide_car_scene_ui_on_idle = true;
     bool enable_unused_cars = false;
+    bool enable_online_prize_cars = true;
     bool shop_car_comparison = true;
     bool garage_sorting_favourites = true;
     bool quick_race_retry = true;
@@ -166,6 +167,7 @@ bool renderer_car_shop_turntable(SDL_Renderer*);
 bool renderer_qol(SDL_Renderer*, const char* key);
 bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer*);
 bool renderer_enable_unused_cars(SDL_Renderer*);
+bool renderer_enable_online_prize_cars(SDL_Renderer*);
 bool renderer_pbr(SDL_Renderer*);
 bool renderer_gtao(SDL_Renderer*);
 bool renderer_screen_space_shadows(SDL_Renderer*);

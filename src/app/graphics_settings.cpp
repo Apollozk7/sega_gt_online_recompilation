@@ -523,7 +523,8 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             next.gameplay.car_shop_turntable != previous.gameplay.car_shop_turntable ||
             next.gameplay.hide_car_scene_ui_on_idle !=
                 previous.gameplay.hide_car_scene_ui_on_idle ||
-            next.gameplay.enable_unused_cars != previous.gameplay.enable_unused_cars)
+            next.gameplay.enable_unused_cars != previous.gameplay.enable_unused_cars ||
+            next.gameplay.enable_online_prize_cars != previous.gameplay.enable_online_prize_cars)
         {
             if (!SDL_SetBooleanProperty(props, "sgt.goods_preview_360_rotation",
                                         next.gameplay.goods_preview_360_rotation) ||
@@ -535,7 +536,9 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 !SDL_SetBooleanProperty(props, "sgt.hide_car_scene_ui_on_idle",
                                         next.gameplay.hide_car_scene_ui_on_idle) ||
                 !SDL_SetBooleanProperty(props, "sgt.enable_unused_cars",
-                                        next.gameplay.enable_unused_cars))
+                                        next.gameplay.enable_unused_cars) ||
+                !SDL_SetBooleanProperty(props, "sgt.enable_online_prize_cars",
+                                        next.gameplay.enable_online_prize_cars))
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: quality of life improvements updated.");
         }
@@ -822,6 +825,14 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                 if (!seen_flags.insert("game.enable_unused_cars").second)
                     fail("Duplicate enable_unused_cars");
                 result.graphics.gameplay.enable_unused_cars = parse_boolean(key, value, fail);
+                continue;
+            }
+            if (section == "game" && key == "enable_online_prize_cars")
+            {
+                if (!seen_flags.insert("game.enable_online_prize_cars").second)
+                    fail("Duplicate enable_online_prize_cars");
+                result.graphics.gameplay.enable_online_prize_cars =
+                    parse_boolean(key, value, fail);
                 continue;
             }
             if (section == "game" && key == "hide_car_scene_ui_on_idle")
@@ -1167,7 +1178,10 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
                                 "sgt.hide_car_scene_ui_on_idle",
                                 gameplay.hide_car_scene_ui_on_idle) ||
         !SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.enable_unused_cars",
-                                gameplay.enable_unused_cars))
+                                gameplay.enable_unused_cars) ||
+        !SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer),
+                                "sgt.enable_online_prize_cars",
+                                gameplay.enable_online_prize_cars))
     {
         const std::string message = SDL_GetError();
         SDL_DestroyRenderer(renderer);
@@ -1429,6 +1443,12 @@ bool renderer_enable_unused_cars(SDL_Renderer* renderer)
 {
     return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.enable_unused_cars",
                                   false);
+}
+
+bool renderer_enable_online_prize_cars(SDL_Renderer* renderer)
+{
+    return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
+                                  "sgt.enable_online_prize_cars", true);
 }
 
 bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer* renderer)

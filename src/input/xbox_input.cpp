@@ -286,6 +286,7 @@ void XboxInput::sample()
         retry_enabled = sgt::host::renderer_qol(renderer, "quick_race_retry");
         backups_enabled = sgt::host::renderer_qol(renderer, "save_backup_rotation");
         unused_cars = sgt::host::renderer_enable_unused_cars(renderer);
+        online_prize_cars = sgt::host::renderer_enable_online_prize_cars(renderer);
         hood_enabled = sgt::host::renderer_qol(renderer, "hood_camera");
         orbit_enabled = sgt::host::renderer_driving_camera_orbit(renderer);
         modern_controls_enabled = sgt::host::renderer_qol(renderer, "modern_controls");
@@ -964,7 +965,39 @@ void XboxInput::car_shop(Cpu& c, std::ostream& log)
     else if (c.rd32(c.r[4]) == 0x5038c)
     {
         unused_showroom = unused_selected ? c.r[1] : 0;
-        if (!unused_selected) return;
+        if (!unused_selected)
+        {
+            bool unlock_online = true;
+            {
+                std::lock_guard guard(lock);
+                unlock_online = online_prize_cars;
+            }
+            if (unlock_online)
+            {
+                // Clear flag 0x0100 (Xbox Live competition download lock, 0x4c217/0x56d70) on the
+                // private showroom catalog copy so the 9 Live prize cars are buyable inside their
+                // original retail manufacturers without mutating retail tables or save data.
+                const auto shop = c.r[1], list = c.rd32(shop + 0x324);
+                unsigned unlocked = 0;
+                if (list)
+                {
+                    for (unsigned i = 0; i < 351; ++i)
+                    {
+                        if (c.rd16(list + 6 + 2 * i) == 0xffffu)
+                            break;
+                        const uint16_t flags = c.rd16(list + 0x2c4 + 2 * i);
+                        if (flags & 0x0100u)
+                        {
+                            c.wr16(list + 0x2c4 + 2 * i, uint16_t((flags & ~0x0100u) | 0x0001u));
+                            ++unlocked;
+                        }
+                    }
+                }
+                if (unlocked)
+                    log << "Unlocked " << unlocked << " Xbox Live prize car(s) in retail showroom.\n" << std::flush;
+            }
+            return;
+        }
         // 0x4ffe0 built a private showroom catalog. Replace it before 0x4bf80
         // loads the first car, leaving every retail manufacturer table intact.
         constexpr uint16_t models[]{91,92,100,110,131,137,138,139,140,172,173};
