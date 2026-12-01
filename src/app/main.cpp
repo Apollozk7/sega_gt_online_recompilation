@@ -70,6 +70,11 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         SDL_CreateWindow("Sega GT Online", 960, graphics.widescreen ? 540 : 720,
                          verify_materials ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
     if (!window) throw std::runtime_error(SDL_GetError());
+    if (!verify_materials && graphics.window_mode != "windowed")
+    {
+        if (!host::apply_window_mode(window.get(), graphics.window_mode))
+            std::fprintf(stderr, "Cannot apply display mode '%s': %s\n", graphics.window_mode.c_str(), SDL_GetError());
+    }
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         graphics.create_renderer(window.get()), SDL_DestroyRenderer);
     if (!renderer) throw std::runtime_error(SDL_GetError());
@@ -201,6 +206,15 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
                 auto* pad = SDL_GetJoystickFromID(test_pads[0]);
                 const auto previous = SDL_GetJoystickAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
                 SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX, previous == 23000 ? 23001 : 23000);
+            }
+            if (event.type == SDL_EVENT_KEY_DOWN &&
+                (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
+                (event.key.mod & SDL_KMOD_ALT) &&
+                !(event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_GUI)))
+            {
+                if (!event.key.repeat)
+                    host::toggle_window_fullscreen(window.get(), renderer.get());
+                continue;
             }
             input.event(event, edges);
             xbox_input.sample();

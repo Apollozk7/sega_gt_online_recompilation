@@ -69,6 +69,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | Feature | Details |
 | :--- | :--- |
 | **Graphics API** | Native Direct3D 12 (default) or Vulkan |
+| **Display mode** | Windowed, Borderless Windowed, or Fullscreen (live switch + `Alt+Enter` toggle) |
 | **Resolution & mirror scale** | Up to 12× internal render scale (`7680×5760`) plus independent 1×–8× rear-view mirror scale |
 | **Upscalers & AA** | NVIDIA DLSS / DLAA, AMD FSR, and Intel XeSS on Direct3D 12 (Quality–Ultra Performance / Native), plus FXAA |
 | **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |

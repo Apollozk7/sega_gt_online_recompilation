@@ -32,7 +32,7 @@ enum Section
 
 const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Gameplay",   L"Interface",
                                             L"Online",  L"Wheel",    L"Maintenance"};
-const wchar_t* section_notes[section_count]{L"Resolution, frame rate and upscaling",
+const wchar_t* section_notes[section_count]{L"Display mode, resolution, frame rate and upscaling",
                                             L"Visual enhancements",
                                             L"Driving, rivals and quality of life",
                                             L"Language, fonts and menus",
@@ -60,6 +60,7 @@ struct Presentation
 
 const Presentation presentation[]{
     {"graphics", "backend", display_section, L"Graphics API", "Direct3D 12 or Vulkan"},
+    {"graphics", "window_mode", display_section, L"Display mode", "Windowed, borderless windowed, or fullscreen (Alt+Enter)"},
     {"graphics", "race_frame_limit", display_section, L"Frame limit", "0 = uncapped, or 30-1000 FPS"},
     {"graphics", "vsync", display_section, L"VSync", "Sync to display refresh rate"},
     {"game", "aspect_ratio", display_section, L"Aspect ratio", "4:3 original, 16:9 wide, or 21:9 ultrawide"},
@@ -134,6 +135,8 @@ void present(Field& f, int index)
     }
     if (f.key == "backend")
         f.choices = {"direct3d12", "vulkan", "auto"};
+    if (f.key == "window_mode")
+        f.choices = {"windowed", "borderless", "fullscreen"};
     if (f.key == "aspect_ratio")
         f.choices = {"0", "1", "2"};
     if (f.key == "upscaler")
@@ -350,6 +353,8 @@ std::wstring segment_label(const Field& f, const std::string& value)
 {
     if (f.key == "backend")
         return value == "direct3d12" ? L"Direct3D 12" : value == "vulkan" ? L"Vulkan" : L"Auto";
+    if (f.key == "window_mode")
+        return value == "borderless" ? L"Borderless Windowed" : value == "fullscreen" ? L"Fullscreen" : L"Windowed";
     if (f.key == "aspect_ratio")
         return value == "0" ? L"4:3" : value == "1" ? L"16:9" : L"21:9";
     if (f.key == "resolution_multiplier" || f.key == "mirror_resolution_multiplier")
@@ -576,6 +581,8 @@ int verify_launcher()
             field.value = "143";
         else if (field.key == "vsync")
             field.value = "true";
+        else if (field.key == "window_mode")
+            field.value = "borderless";
         else if (field.key == "upscaler_mode")
             field.value = "ultra_performance";
     // Exercise the same command line the launcher passes to CreateProcessW.
@@ -618,7 +625,7 @@ int verify_launcher()
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
     for (const auto& field : profile)
     {
-        if (field.section == "graphics" && (field.key == "vsync" || field.key == "race_frame_limit") &&
+        if (field.section == "graphics" && (field.key == "vsync" || field.key == "race_frame_limit" || field.key == "window_mode") &&
             (field.restart || !field.live))
             throw std::runtime_error("Launcher prevents live edits to " + field.key);
     }
@@ -643,7 +650,8 @@ int verify_launcher()
     auto saved = load_pc_settings(saved_path, true, false);
     if (saved.online_name != "Panos" || !saved.graphics.ultrawide ||
         saved.graphics.mirror_resolution_multiplier != 8 || saved.graphics.race_frame_limit != 143 ||
-        !saved.graphics.vsync || saved.graphics.upscaler_mode != "ultra_performance" || saved.graphics.fxaa)
+        !saved.graphics.vsync || saved.graphics.window_mode != "borderless" ||
+        saved.graphics.upscaler_mode != "ultra_performance" || saved.graphics.fxaa)
         throw std::runtime_error("Launcher persistence failed");
     for (const auto& field : profile)
     {
@@ -678,16 +686,19 @@ int verify_launcher()
     saved_file.close();
     if (!failed_save || retained != valid_text)
         throw std::runtime_error("Failed edits changed saved launcher choices");
-    auto settings = launch_settings({"files.iso=disc with spaces.iso", "graphics.backend=vulkan",
+    auto settings = launch_settings({"files.iso=disc with spaces.iso", "graphics.backend=vulkan", "graphics.window_mode=fullscreen",
                                      "graphics.resolution_multiplier=5", "graphics.mirror_resolution_multiplier=4", "game.aspect_ratio=2",
                                      "game.skip_intro=false"});
-    if (settings.graphics.backend != "vulkan" || settings.graphics.resolution_multiplier != 5 ||
+    if (settings.graphics.backend != "vulkan" || settings.graphics.window_mode != "fullscreen" ||
+        settings.graphics.resolution_multiplier != 5 ||
         settings.graphics.mirror_resolution_multiplier != 4 ||
         !settings.graphics.ultrawide || settings.skip_intro ||
         settings.iso != (package() / "disc with spaces.iso").lexically_normal())
         throw std::runtime_error("Launch settings round-trip failed");
     for (const auto& options :
          std::vector<std::vector<std::string>>{{"graphics.backend=wrong"},
+                                               {"graphics.window_mode=exclusive"},
+                                               {"graphics.window_mode=borderless", "graphics.window_mode=fullscreen"},
                                                {"game.skip_intro=yes"},
                                                {"graphics.race_frame_limit=29"},
                                                {"graphics.race_frame_limit=1001"},

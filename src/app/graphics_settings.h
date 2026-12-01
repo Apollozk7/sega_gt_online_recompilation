@@ -82,6 +82,7 @@ struct GraphicsSettings
     WheelSettings wheel;
     OcclusionSettings occlusion;
     std::string backend = "direct3d12";
+    std::string window_mode = "windowed";
     std::filesystem::path settings_file;
     unsigned resolution_multiplier = 4;
     unsigned mirror_resolution_multiplier = 1;
@@ -192,4 +193,6 @@ PcSettings parse_pc_settings(std::istream&, const std::filesystem::path&, bool l
 // Poll/debounce the per-renderer settings watcher at safe frame boundaries.
 void poll_graphics_settings(SDL_Renderer*);
 std::filesystem::path renderer_settings_file(SDL_Renderer*);
+bool apply_window_mode(SDL_Window* window, const std::string& mode);
+void toggle_window_fullscreen(SDL_Window* window, SDL_Renderer* renderer);
 } // namespace sgt::host

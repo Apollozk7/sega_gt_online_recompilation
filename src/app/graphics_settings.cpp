@@ -395,6 +395,93 @@ void request_graphics_toggle()
     ++graphics_toggle_serial;
 }
 
+bool apply_window_mode(SDL_Window* window, const std::string& mode)
+{
+    if (!window)
+        return false;
+    if (mode == "windowed")
+    {
+        if (!SDL_SetWindowFullscreen(window, false))
+            return false;
+        if (!SDL_SetWindowFullscreenMode(window, nullptr))
+            return false;
+        SDL_SyncWindow(window);
+        SDL_ShowCursor();
+        return true;
+    }
+    if (mode == "borderless")
+    {
+        if (!SDL_SetWindowFullscreenMode(window, nullptr))
+            return false;
+        if (!SDL_SetWindowFullscreen(window, true))
+            return false;
+        SDL_SyncWindow(window);
+        SDL_HideCursor();
+        return true;
+    }
+    if (mode == "fullscreen")
+    {
+        SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+        if (!display)
+            display = SDL_GetPrimaryDisplay();
+        SDL_DisplayMode exclusive{};
+        const SDL_DisplayMode* target_mode = nullptr;
+        if (const SDL_DisplayMode* desktop = display ? SDL_GetDesktopDisplayMode(display) : nullptr)
+        {
+            if (SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, desktop->refresh_rate, true, &exclusive))
+                target_mode = &exclusive;
+        }
+        if (!target_mode && display)
+        {
+            int count = 0;
+            if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count))
+            {
+                if (count > 0 && modes[0])
+                {
+                    exclusive = *modes[0];
+                    target_mode = &exclusive;
+                }
+                SDL_free(modes);
+            }
+        }
+        if (!SDL_SetWindowFullscreenMode(window, target_mode))
+            return false;
+        if (!SDL_SetWindowFullscreen(window, true))
+            return false;
+        SDL_SyncWindow(window);
+        SDL_HideCursor();
+        return true;
+    }
+    SDL_SetError("Unknown window mode: %s", mode.c_str());
+    return false;
+}
+
+void toggle_window_fullscreen(SDL_Window* window, SDL_Renderer* renderer)
+{
+    if (!window)
+        return;
+    const bool is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (is_fullscreen)
+    {
+        if (!apply_window_mode(window, "windowed"))
+            std::fprintf(stderr, "Cannot switch to windowed mode: %s\n", SDL_GetError());
+        else if (renderer)
+        {
+            const auto props = SDL_GetRendererProperties(renderer);
+            const bool ultrawide = SDL_GetBooleanProperty(props, "sgt.ultrawide", false);
+            const bool widescreen = !ultrawide && SDL_GetBooleanProperty(props, "sgt.widescreen", false);
+            apply_aspect_ratio(renderer, window, widescreen, ultrawide, true);
+        }
+        return;
+    }
+    const char* configured = renderer
+        ? SDL_GetStringProperty(SDL_GetRendererProperties(renderer), "sgt.window_mode", "borderless")
+        : "borderless";
+    const std::string target = (configured && std::strcmp(configured, "fullscreen") == 0) ? "fullscreen" : "borderless";
+    if (!apply_window_mode(window, target))
+        std::fprintf(stderr, "Cannot switch to %s mode: %s\n", target.c_str(), SDL_GetError());
+}
+
 namespace
 {
 void apply_graphics_shortcut(SDL_Renderer* renderer)
@@ -483,6 +570,16 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             if (!apply_aspect_ratio(renderer, SDL_GetRenderWindow(renderer), next.widescreen, next.ultrawide, true))
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: aspect ratio updated.");
+        }
+        if (next.window_mode != previous.window_mode)
+        {
+            SDL_Window* window = SDL_GetRenderWindow(renderer);
+            if (!apply_window_mode(window, next.window_mode))
+                throw std::runtime_error(SDL_GetError());
+            SDL_SetStringProperty(props, "sgt.window_mode", next.window_mode.c_str());
+            if (next.window_mode == "windowed")
+                apply_aspect_ratio(renderer, window, next.widescreen, next.ultrawide, true);
+            std::printf("Settings: display mode updated (%s).\n", next.window_mode.c_str());
         }
         const bool restart =
             next.backend != previous.backend || next.hdr != previous.hdr ||
@@ -980,6 +1077,15 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
         if (matched_flag)
             continue;
 
+        if (key == "window_mode")
+        {
+            if (!seen_flags.insert(key).second)
+                fail("Duplicate " + key);
+            if (value != "windowed" && value != "borderless" && value != "fullscreen")
+                fail("window_mode must be windowed, borderless or fullscreen");
+            result.graphics.window_mode = value;
+            continue;
+        }
         if (key == "race_frame_limit")
         {
             if (!seen_flags.insert(key).second)
@@ -1072,9 +1178,10 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
         result.graphics.upscaler = "off";
     if (file.bad())
         throw std::runtime_error("Failed reading settings: " + path.u8string());
-    std::printf("Graphics settings: %s; requested backend=%s, resolution multiplier=%u, "
+    std::printf("Graphics settings: %s; requested backend=%s, window_mode=%s, resolution multiplier=%u, "
                 "anisotropic filtering=%s.\n",
                 path.u8string().c_str(), result.graphics.backend.c_str(),
+                result.graphics.window_mode.c_str(),
                 result.graphics.resolution_multiplier,
                 result.graphics.anisotropic_filtering ? "16x" : "off");
 
@@ -1211,6 +1318,7 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
     }
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.fxaa", fxaa);
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.motion_blur", motion_blur);
+    SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.window_mode", window_mode.c_str());
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.dlss.enabled", dlss_enabled);
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.upscaler", upscaler.c_str());
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.fsr.mode",
