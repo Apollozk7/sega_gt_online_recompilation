@@ -1,6 +1,7 @@
 #define SDL_MAIN_HANDLED
 #include "app/auto_updater.h"
 #include "app/crash_report.h"
+#include "xbox/disc.h"
 #include "xbox/runtime.h"
 #include "render/xbox_graphics.h"
 #include "input/xbox_input.h"
@@ -274,6 +275,12 @@ int wmain(int argc, wchar_t** argv)
         std::filesystem::create_directories(host::cache_directory());
         log.open(host::cache_directory() / "sega_gt_online.log");
         if (!log) throw std::runtime_error("Cannot open the Sega GT Online log");
+        if (!verify_materials && !verify_input && !calibrate && !verify_final)
+        {
+            // Validate the selected disc before opening the game window or marking a crash session.
+            XboxDisc disc(settings.iso);
+            (void)disc.executable();
+        }
         running_game = true;
         if (verify_final)
         {
@@ -282,6 +289,17 @@ int wmain(int argc, wchar_t** argv)
         }
         else run(settings, log, verify_materials, verify_input, calibrate, focus_control);
         return 0;
+    }
+    catch (const XboxDiscError& error)
+    {
+        std::cerr << error.what() << '\n';
+        if (log) log << error.what() << '\n' << std::flush;
+        if (host::is_crash_dialog_enabled())
+        {
+            MessageBoxW(nullptr, rl::wide(error.what()).c_str(), L"Sega GT Online \u2014 Unsupported Disc Image",
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        }
+        return 1;
     }
     catch (const std::exception& error)
     {

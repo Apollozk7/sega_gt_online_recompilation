@@ -12,6 +12,7 @@ inline constexpr const wchar_t* k_new_issue_url =
 
 void install_crash_report();
 void set_crash_dialog_enabled(bool enabled);
+bool is_crash_dialog_enabled();
 void write_crash_report(const std::string& text);
 std::string last_throw_stack();
 

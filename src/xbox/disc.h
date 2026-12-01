@@ -4,9 +4,15 @@
 #include <filesystem>
 #include <string_view>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+struct XboxDiscError : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
 
 struct DiscEntry
 {

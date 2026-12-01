@@ -832,6 +832,11 @@ void set_crash_dialog_enabled(bool enabled)
     crash_dialog_enabled.store(enabled, std::memory_order_relaxed);
 }
 
+bool is_crash_dialog_enabled()
+{
+    return should_show_crash_dialog();
+}
+
 void write_crash_report(const std::string& text)
 {
     std::fprintf(stderr, "%s", text.c_str());

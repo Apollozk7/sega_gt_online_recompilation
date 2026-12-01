@@ -21,7 +21,26 @@ uint32_t word(const uint8_t* data)
 void read_at(std::ifstream& disc, uint64_t offset, void* out, size_t size)
 {
     if (!disc.seekg(offset).read(static_cast<char*>(out), size))
-        throw std::runtime_error("Truncated or unreadable Xbox disc image");
+        throw XboxDiscError("Truncated or unreadable Xbox disc image");
+}
+
+std::string canonical_xbe_sha256(std::vector<uint8_t> normalized)
+{
+    // Normalize metadata and media-check fields commonly altered by Xbox ISO/HDD tools
+    // (extract-xiso, Qwix, Craxtion, DVD2Xbox) while SHA-256-verifying the rest of the image:
+    // - 0x0004..0x0103: 256-byte XBE RSA signature
+    // - 0x0220..0x0227: Certificate AllowedMediaTypes & GameRegion flags
+    // - 0x0394..0x03a7: .text section SHA-1 header digest
+    // - 0x17be46:       1-byte XDK media-check-2 jump opcode (0x7d retail Redump vs 0xeb extract-xiso)
+    constexpr size_t media_check_offset = 0x17be46;
+    constexpr uint8_t media_check_retail = 0x7d;
+    constexpr uint8_t media_check_patched = 0xeb;
+    std::memset(normalized.data() + 0x0004, 0, 0x100);
+    std::memset(normalized.data() + 0x0220, 0, 8);
+    std::memset(normalized.data() + 0x0394, 0, 20);
+    if (normalized[media_check_offset] == media_check_patched)
+        normalized[media_check_offset] = media_check_retail;
+    return sha256(normalized);
 }
 }
 
@@ -43,7 +62,7 @@ std::string sha256(const std::vector<uint8_t>& data)
 
 XboxDisc::XboxDisc(const std::filesystem::path& path) : input(path, std::ios::binary | std::ios::ate)
 {
-    if (!input || input.tellg() < 0) throw std::runtime_error("Cannot open the selected disc image");
+    if (!input || input.tellg() < 0) throw XboxDiscError("Cannot open the selected disc image");
     length = uint64_t(input.tellg());
     constexpr uint64_t descriptor_offset = 32ull * 2048;
     // Sector-zero XISO, full Redump Original Xbox (XGD1), and XGD2/XGD3 partition offsets.
@@ -69,14 +88,14 @@ XboxDisc::XboxDisc(const std::filesystem::path& path) : input(path, std::ios::bi
             std::array<uint8_t, 4> magic{};
             read_at(input, 0, magic.data(), magic.size());
             if (!std::memcmp(magic.data(), "CISO", 4))
-                throw std::runtime_error("Compressed Xbox images (.cci/.cso) are not supported. Decompress to an .iso or .xiso.iso first.");
+                throw XboxDiscError("Compressed Xbox images (.cci/.cso) are not supported. Decompress to an .iso or .xiso.iso first.");
             if (!std::memcmp(magic.data(), "XBEH", 4))
-                throw std::runtime_error("Select the Xbox disc image (.iso), not an extracted default.xbe file.");
+                throw XboxDiscError("Select the Xbox disc image (.iso), not an extracted default.xbe file.");
             if (!std::memcmp(magic.data(), "PK\x03\x04", 4) || !std::memcmp(magic.data(), "7z\xBC\xAF", 4) ||
                 !std::memcmp(magic.data(), "Rar!", 4))
-                throw std::runtime_error("The selected file is a compressed archive. Extract the Xbox .iso first.");
+                throw XboxDiscError("The selected file is a compressed archive. Extract the Xbox .iso first.");
         }
-        throw std::runtime_error("Unrecognized Xbox disc image (no Xbox game partition found). Select a standard Xbox .iso or .xiso.iso image.");
+        throw XboxDiscError("Unrecognized Xbox disc image (no Xbox game partition found). Select a standard Xbox .iso or .xiso.iso image.");
     }
     std::memcpy(&timestamp, descriptor.data() + 28, sizeof(timestamp));
     root = {"", word(descriptor.data() + 20), word(descriptor.data() + 24), 16};
@@ -153,12 +172,29 @@ std::optional<DiscEntry> XboxDisc::find(std::string_view path, DiscEntry directo
 
 std::vector<uint8_t> XboxDisc::executable()
 {
+    constexpr uint32_t expected_xbe_size = 8065024;
+    constexpr size_t media_check_offset = 0x17be46;
+    constexpr uint8_t media_check_retail = 0x7d;
+    constexpr uint8_t media_check_patched = 0xeb;
+    constexpr uint32_t retail_allowed_media = 0x00000002u;
+    constexpr uint32_t retail_game_region = 0x00000004u;
+    constexpr const char* canonical_eu_sha256 = "51ce274cdbf8c7b2d98df07f40daccfd140c867bebb436c1d68231b5380b31bd";
+
     auto entry = find("default.xbe", root);
-    if (!entry || entry->directory() || entry->size != 8065024)
-        throw std::runtime_error("Missing or unsupported default.xbe in Xbox disc root");
+    if (!entry || entry->directory())
+        throw XboxDiscError("Missing default.xbe in Xbox disc root. Select the European Sega GT Online disc.");
+    if (entry->size != expected_xbe_size)
+        throw XboxDiscError("Unsupported default.xbe (size " + std::to_string(entry->size) + " bytes). Select the European Sega GT Online disc.");
     std::vector<uint8_t> xbe(entry->size);
     read(*entry, 0, xbe.data(), entry->size);
-    if (sha256(xbe) != XBE_SHA256)
-        throw std::runtime_error("Unsupported default.xbe SHA-256. Select the European Sega GT Online disc.");
+    const std::string raw_hash = sha256(xbe);
+    bool verified = (raw_hash == XBE_SHA256);
+    if (!verified && (xbe[media_check_offset] == media_check_retail || xbe[media_check_offset] == media_check_patched))
+        verified = (canonical_xbe_sha256(xbe) == canonical_eu_sha256);
+    if (!verified)
+        throw XboxDiscError("Unsupported default.xbe (SHA-256: " + raw_hash + "). Select the European Sega GT Online disc.");
+    // Keep guest certificate flags identical across unmodified Redump and patched XISOs.
+    std::memcpy(xbe.data() + 0x0220, &retail_allowed_media, sizeof(retail_allowed_media));
+    std::memcpy(xbe.data() + 0x0224, &retail_game_region, sizeof(retail_game_region));
     return xbe;
 }
