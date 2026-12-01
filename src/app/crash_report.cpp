@@ -860,10 +860,37 @@ void show_crash_dialog()
     CrashDialogState state;
     state.primary_file = job.dump_saved ? std::wstring(job.dump_path) : std::wstring(job.path);
 
-    const wchar_t* content =
-        L"A crash dump was saved so we can fix this.\n\n"
+    std::wstring summary = utf8_to_wide(exception_name(job.record.ExceptionCode));
+    if (job.message[0])
+    {
+        std::string first_line(job.message);
+        const auto nl = first_line.find_first_of("\r\n");
+        if (nl != std::string::npos)
+        {
+            first_line.resize(nl);
+        }
+        while (!first_line.empty() && (first_line.back() == ' ' || first_line.back() == '\t'))
+        {
+            first_line.pop_back();
+        }
+        if (!first_line.empty())
+        {
+            if (first_line.size() > 180)
+            {
+                first_line.resize(177);
+                first_line += "...";
+            }
+            summary = utf8_to_wide(first_line.c_str());
+        }
+    }
+
+    const std::wstring window_title =
+        L"Sega GT Online v" + utf8_to_wide(SGT_VERSION_STRING) + L" - Crash Report";
+    const std::wstring content =
+        L"Error: " + summary +
+        L"\n\nPlease attach the saved .txt and .dmp files — do NOT just screenshot this window.\n\n"
         L"1. Click \"Open Crash Folder\" below.\n"
-        L"2. Click \"Report Crash on GitHub\" and drag the files in.";
+        L"2. Click \"Report Crash on GitHub\" and drag BOTH the .txt and .dmp files into the issue.";
 
     std::wstring details;
     if (job.dump_saved)
@@ -891,8 +918,8 @@ void show_crash_dialog()
     }
 
     const TASKDIALOG_BUTTON buttons[] = {
-        {k_btn_open_folder, L"1. Open Crash Folder\nHighlights the saved crash dump in Explorer"},
-        {k_btn_open_issues, L"2. Report Crash on GitHub\nOpens github.com/PanosK92/sega_gt_online_recompilation/issues"},
+        {k_btn_open_folder, L"1. Open Crash Folder\nHighlights the saved .dmp / .txt files in Explorer"},
+        {k_btn_open_issues, L"2. Report Crash on GitHub\nDrag both the .txt and .dmp files into the new issue"},
     };
 
     const std::wstring footer =
@@ -903,10 +930,10 @@ void show_crash_dialog()
     config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION |
                      TDF_SIZE_TO_CONTENT;
     config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-    config.pszWindowTitle = L"Sega GT Online - Crash Report";
+    config.pszWindowTitle = window_title.c_str();
     config.pszMainIcon = TD_ERROR_ICON;
     config.pszMainInstruction = L"Sega GT Online crashed";
-    config.pszContent = content;
+    config.pszContent = content.c_str();
     config.cButtons = static_cast<UINT>(std::size(buttons));
     config.pButtons = buttons;
     config.nDefaultButton = k_btn_open_folder;
