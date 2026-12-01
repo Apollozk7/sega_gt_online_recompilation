@@ -48,6 +48,7 @@ if not sdl_license.is_file():
 
 dlss = root / ".local/dlss-sdk"
 fsr = root / ".local/fsr-sdk"
+fsr_fg = root / ".local/fsr-fg-sdk"
 xess = root / ".local/xess-sdk"
 
 files += [
@@ -57,6 +58,8 @@ files += [
     ("licenses/nvidia-dlss/LICENSE.txt", dlss / "LICENSE.txt"),
     ("amd_fidelityfx_upscaler_dx12.dll", fsr / "amd_fidelityfx_upscaler_dx12.dll"),
     ("licenses/amd-fsr/LICENSE.md", fsr / "docs/license.md"),
+    ("amd_fidelityfx_dx12.dll", fsr_fg / "amd_fidelityfx_dx12.dll"),
+    ("licenses/amd-fsr-fg/LICENSE.txt", fsr_fg / "LICENSE.txt"),
     ("libxess.dll", xess / "bin/libxess.dll"),
     ("licenses/intel-xess/LICENSE.txt", xess / "LICENSE.txt"),
     ("assets/sssr-blue-noise.bin", root / "third_party/fidelityfx/blue_noise.bin"),

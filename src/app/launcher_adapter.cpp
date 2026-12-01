@@ -67,6 +67,7 @@ const Presentation presentation[]{
     {"graphics", "resolution_multiplier", display_section, L"Render resolution", nullptr},
     {"graphics", "upscaler", display_section, L"Upscaler", "DLSS, FSR, or XeSS (Direct3D 12)"},
     {"graphics", "upscaler_mode", display_section, L"Upscaler quality", "Render scale before upscaling"},
+    {"graphics", "frame_generation", display_section, L"Frame generation", "2x FPS on any GPU (D3D12)"},
     {"graphics", "hdr", display_section, L"HDR", "High dynamic range output"},
     {"graphics", "graphics_upgrades", graphics_section, L"Enhanced graphics", "Master switch for visual upgrades (Ctrl+G in game)"},
     {"graphics", "mirror_resolution_multiplier", graphics_section, L"Mirror resolution", nullptr},
@@ -255,14 +256,6 @@ void save(const std::vector<Field>& fields,
           const std::filesystem::path& destination = preferences())
 {
     auto text = serialize(fields);
-    // Preserve a newer renderer's preference when opening its save with this build.
-    std::ifstream existing(destination);
-    const auto saved = read_values(existing);
-    existing.close();
-    const auto frame_generation = saved.find("graphics.frame_generation");
-    if (frame_generation != saved.end() &&
-        (frame_generation->second == "true" || frame_generation->second == "false"))
-        text += "\n[graphics]\nframe_generation = " + frame_generation->second + "\n";
     std::istringstream input(text);
     parse_pc_settings(input, destination);
     std::filesystem::create_directories(destination.parent_path());
@@ -585,6 +578,8 @@ int verify_launcher()
             field.value = "borderless";
         else if (field.key == "upscaler_mode")
             field.value = "ultra_performance";
+        else if (field.key == "frame_generation")
+            field.value = "true";
     // Exercise the same command line the launcher passes to CreateProcessW.
     // The adapter only checks that the chosen disc exists before launch.
     const auto test_disc = test_directory / "disc with spaces.iso";
@@ -651,7 +646,7 @@ int verify_launcher()
     if (saved.online_name != "Panos" || !saved.graphics.ultrawide ||
         saved.graphics.mirror_resolution_multiplier != 8 || saved.graphics.race_frame_limit != 143 ||
         !saved.graphics.vsync || saved.graphics.window_mode != "borderless" ||
-        saved.graphics.upscaler_mode != "ultra_performance" || saved.graphics.fxaa)
+        saved.graphics.upscaler_mode != "ultra_performance" || !saved.graphics.frame_generation || saved.graphics.fxaa)
         throw std::runtime_error("Launcher persistence failed");
     for (const auto& field : profile)
     {

@@ -3,6 +3,7 @@
 #include "app/frame_stats.h"
 #include "render/inferred_materials.h"
 #include "render/temporal_upscaler.h"
+#include "render/frame_generation.h"
 #include "render/contact_shadows.h"
 #include "render/screen_space_reflections.h"
 #include "render/xbox_interpolation.h"
@@ -774,6 +775,25 @@ class XboxGraphics
     SDL_GPUTexture* reconstruct_scene(SDL_GPUTexture* color, SDL_GPUTexture* depth,
         unsigned width, unsigned height, const std::array<float, 4>& mirror_rect, std::ostream& log,
         const sgt::host::ScreenSpaceReflections::PassCheckpoint& checkpoint = {});
+    // FSR 3.1 frame generation (HUD-less snapshot + depth/motion preparation)
+    SDL_GPUGraphicsPipeline* fg_prepare_pipeline = nullptr;
+    SDL_GPUTexture* fg_depth = nullptr;
+    SDL_GPUTexture* fg_motion = nullptr;
+    unsigned fg_prepare_w = 0, fg_prepare_h = 0;
+    SDL_GPUTexture* fg_hudless_scene = nullptr;
+    SDL_GPUTexture* fg_hudless_display_src = nullptr;
+    SDL_Texture* fg_hudless_display = nullptr;
+    std::vector<SDL_GPUTexture*> fg_retired_scenes;
+    unsigned fg_hudless_w = 0, fg_hudless_h = 0;
+    SDL_Texture* fg_hudless_target = nullptr;
+    int fg_target_w = 0, fg_target_h = 0;
+    bool fg_target_hdr = false;
+    bool fg_prepared_frame = false;
+    Uint64 fg_last_prepare_ns = 0;
+    void prepare_frame_generation(SDL_GPUTexture* hudless_input, SDL_GPUTexture* depth_tex,
+        unsigned width, unsigned height, bool has_scene_velocity,
+        const std::array<float, 4>& mirror_rect, bool reused_temporal, bool camera_cut);
+    void configure_frame_generation_for_present(bool scene_valid);
     struct SceneDepth
     {
         SDL_GPUTexture* texture;

@@ -4,6 +4,7 @@
 #include "xbox/disc.h"
 #include "xbox/runtime.h"
 #include "render/xbox_graphics.h"
+#include "render/frame_generation.h"
 #include "input/xbox_input.h"
 #include "qol/xbox_qol.h"
 #include "input/game_input.h"
@@ -75,6 +76,13 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         if (!host::apply_window_mode(window.get(), graphics.window_mode))
             std::fprintf(stderr, "Cannot apply display mode '%s': %s\n", graphics.window_mode.c_str(), SDL_GetError());
     }
+    struct FrameGenGuard
+    {
+        ~FrameGenGuard()
+        {
+            host::frame_generation::uninstall_hooks();
+        }
+    } frame_gen_guard;
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         graphics.create_renderer(window.get()), SDL_DestroyRenderer);
     if (!renderer) throw std::runtime_error(SDL_GetError());

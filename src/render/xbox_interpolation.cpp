@@ -1139,6 +1139,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             }
         }
         sgt::host::capture_requested_photo(g.renderer);
+        g.configure_frame_generation_for_present(f.texture != nullptr);
         if (!SDL_RenderPresent(g.renderer))
         {
             f.error = SDL_GetError();

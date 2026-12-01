@@ -101,6 +101,7 @@ struct GraphicsSettings
     std::string upscaler_mode = "quality";
     std::string fsr_mode = "quality";
     std::string xess_mode = "quality";
+    bool frame_generation = false;
     bool pbr = true;
     bool screen_space_lighting = true;
     bool gtao = true;

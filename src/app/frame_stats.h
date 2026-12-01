@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 #include "app/graphics_settings.h"
+#include "render/frame_generation.h"
 #include <algorithm>
 #include <cstdio>
 #include <ostream>
@@ -19,7 +20,7 @@ class FrameStats
     SDL_Window* window_;
     SDL_PropertiesID gpu_;
     Uint64 last_present_ = 0, window_start_ = 0, cpu_start_ = 0, cpu_ns_ = 0;
-    Uint64 gpu_start_ = 0, gpu_frames_ = 0, frames_ = 0;
+    Uint64 gpu_start_ = 0, gpu_frames_ = 0, frames_ = 0, fg_start_ = 0;
     std::ostream* race_log_ = nullptr;
     Uint64 race_start_ = 0, race_worker_ = 0, race_display_ = 0, race_frames_ = 0;
     struct RaceInterval { Uint64 ns, draws, car_draws; };
@@ -106,12 +107,14 @@ public:
         }
         const auto elapsed = Uint64(SDL_GetNumberProperty(gpu_, "sgt.gpu.elapsed_ns", 0));
         const auto presents = Uint64(SDL_GetNumberProperty(gpu_, "sgt.gpu.presents", 0));
+        const auto fg_now = frame_generation::generated_frames();
         if (!last_present_)
         {
             last_present_ = window_start_ = now;
             cpu_start_ = cpu;
             gpu_start_ = elapsed;
             gpu_frames_ = presents;
+            fg_start_ = fg_now;
             return;
         }
         last_present_ = now;
@@ -119,8 +122,13 @@ public:
         ++frames_;
         if (now - window_start_ < 500000000)
             return;
-        const double frame_ms = double(now - window_start_) / double(frames_) / 1e6;
+        const Uint64 fg_generated = fg_now - fg_start_;
+        const Uint64 displayed_frames = frames_ + fg_generated;
+        const double window_s = double(now - window_start_) / 1e9;
+        const double displayed_fps = double(displayed_frames) / window_s;
+        const double frame_ms = double(now - window_start_) / double(displayed_frames) / 1e6;
         const double cpu_ms = double(cpu_ns_) / double(frames_) / 1e6;
+        const char* fg_tag = fg_generated > 0 ? " (FG)" : "";
         char title[192];
         if (SDL_GetBooleanProperty(gpu_, "sgt.gpu.timing", false) && presents > gpu_frames_)
         {
@@ -128,14 +136,14 @@ public:
                 double(elapsed - gpu_start_) / double(presents - gpu_frames_) / 1e6;
             std::snprintf(
                 title, sizeof(title),
-                "Sega GT Online \xE2\x80\x94 %.0f FPS - %.2f ms (CPU %.2f ms, GPU %.2f ms)",
-                1000 / frame_ms, frame_ms, cpu_ms, gpu_ms);
+                "Sega GT Online \xE2\x80\x94 %.0f FPS%s - %.2f ms (CPU %.2f ms, GPU %.2f ms)",
+                displayed_fps, fg_tag, frame_ms, cpu_ms, gpu_ms);
         }
         else
             std::snprintf(
                 title, sizeof(title),
-                "Sega GT Online \xE2\x80\x94 %.0f FPS - %.2f ms (CPU %.2f ms, GPU n/a)",
-                1000 / frame_ms, frame_ms, cpu_ms);
+                "Sega GT Online \xE2\x80\x94 %.0f FPS%s - %.2f ms (CPU %.2f ms, GPU n/a)",
+                displayed_fps, fg_tag, frame_ms, cpu_ms);
         if (window_)
             SDL_SetWindowTitle(window_, title);
         window_start_ = now;
@@ -143,6 +151,7 @@ public:
         cpu_start_ = cpu;
         gpu_start_ = elapsed;
         gpu_frames_ = presents;
+        fg_start_ = fg_now;
     }
 
     void report() const
@@ -153,6 +162,9 @@ public:
                     int(SDL_GetBooleanProperty(gpu_, "sgt.gpu.timing", false)),
                     static_cast<long long>(SDL_GetNumberProperty(gpu_, "sgt.gpu.presents", 0)),
                     static_cast<long long>(SDL_GetNumberProperty(gpu_, "sgt.gpu.elapsed_ns", 0)));
+        if (frame_generation::active())
+            std::printf("FSR 3.1 FRAME GENERATION: active=1, generated frames=%llu.\n",
+                        static_cast<unsigned long long>(frame_generation::generated_frames()));
     }
 };
 } // namespace sgt::host

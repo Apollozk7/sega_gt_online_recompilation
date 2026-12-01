@@ -739,7 +739,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         if (race) exposure_cut_pending = true;
         return;
     }
-    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off" && !interp_recording_active()) return;
+    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off" && !sgt::host::frame_generation::active() && !interp_recording_active()) return;
     const auto transform = XMMatrixInverse(nullptr, projection) * view_to_old * proj_for_depth(old.projection);
     if (XMMatrixIsNaN(transform) || XMMatrixIsInfinite(transform)) return;
     XMFLOAT4X4 values;
@@ -3718,7 +3718,10 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         if (do_gpu_prof) prof_mark("01_sky_ibl");
     }
     const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
-    if (!reconstruct && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
+    const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
+        depth_image != scene_depths.end() && current_camera.valid &&
+        current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
+    if (!reconstruct && !do_fg && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
     const bool render_csm_for_shafts = !shadows_ready && shafts && depth_image != scene_depths.end();
     frame_shadows = {};
     if (shadows_ready || render_csm_for_shafts)
@@ -4951,6 +4954,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             log << "=== END GPU PASS PROFILE ===\n" << std::flush;
         }
     }
+    if (do_fg)
+    {
+        prepare_frame_generation(input, depth_image->second.texture, width, height,
+                                 has_scene_velocity, frame_mirror_rect, reconstructed, camera_cut);
+    }
     filtered_scene_source = source;
     filtered_scene_output = input;
     filtered_scene_revision = source_rev;
@@ -4958,5 +4966,189 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     filtered_scene_width = orig_w;
     filtered_scene_height = orig_h;
     return input;
+}
+
+void XboxGraphics::prepare_frame_generation(SDL_GPUTexture* hudless_input, SDL_GPUTexture* depth_tex,
+    unsigned width, unsigned height, bool has_scene_velocity,
+    const std::array<float, 4>& mirror_rect, bool reused_temporal, bool camera_cut)
+{
+    if (!sgt::host::frame_generation::active() || !hudless_input || !depth_tex || !width || !height)
+    {
+        return;
+    }
+
+    // 1. Snapshot HUD-less 3D scene before any HUD or 2D passes overwrite/compose onto it.
+    if (!fg_hudless_scene || fg_hudless_w != width || fg_hudless_h != height)
+    {
+        if (fg_hudless_scene)
+        {
+            fg_retired_scenes.push_back(fg_hudless_scene);
+            fg_hudless_scene = nullptr;
+        }
+        SDL_GPUTextureCreateInfo desc{};
+        desc.type = SDL_GPU_TEXTURETYPE_2D;
+        desc.format = rgba_target_format;
+        desc.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        desc.width = fg_hudless_w = width;
+        desc.height = fg_hudless_h = height;
+        desc.layer_count_or_depth = desc.num_levels = 1;
+        fg_hudless_scene = SDL_CreateGPUTexture(device, &desc);
+        if (!fg_hudless_scene) throw std::runtime_error(SDL_GetError());
+    }
+    auto* cmd = draw_commands();
+    auto* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (!copy_pass) throw std::runtime_error(SDL_GetError());
+    SDL_GPUTextureLocation src_loc{};
+    src_loc.texture = hudless_input;
+    SDL_GPUTextureLocation dst_loc{};
+    dst_loc.texture = fg_hudless_scene;
+    SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc, width, height, 1, false);
+    SDL_EndGPUCopyPass(copy_pass);
+
+    // 2. Obtain R32_FLOAT depth and R16G16_FLOAT motion (FFX pixel units: prev - curr, +Y down).
+    SDL_GPUTexture* fg_depth_tex = nullptr;
+    SDL_GPUTexture* fg_motion_tex = nullptr;
+    int prep_w = int(width);
+    int prep_h = int(height);
+    float jit_x = 0.f;
+    float jit_y = 0.f;
+
+    if (reused_temporal && temporal && temporal->active() && temporal_textures[1] && temporal_textures[2])
+    {
+        fg_depth_tex = temporal_textures[1];
+        fg_motion_tex = temporal_textures[2];
+        prep_w = temporal->render_width();
+        prep_h = temporal->render_height();
+        if (jitter_frame == guest_frame)
+        {
+            jit_x = current_jitter[0];
+            jit_y = current_jitter[1];
+        }
+    }
+    else
+    {
+        if (!fg_prepare_pipeline)
+        {
+            const auto vertex = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+            const auto fragment = load_shader(device, "xbox_fg_prepare", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1);
+            SDL_GPUColorTargetDescription targets[2]{};
+            targets[0].format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            targets[1].format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+            SDL_GPUGraphicsPipelineCreateInfo info{};
+            info.vertex_shader = vertex.get();
+            info.fragment_shader = fragment.get();
+            info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+            info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            info.target_info.color_target_descriptions = targets;
+            info.target_info.num_color_targets = 2;
+            fg_prepare_pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+            if (!fg_prepare_pipeline) throw std::runtime_error(SDL_GetError());
+        }
+        if (!fg_depth || !fg_motion || fg_prepare_w != width || fg_prepare_h != height)
+        {
+            if (fg_depth) SDL_ReleaseGPUTexture(device, fg_depth);
+            if (fg_motion) SDL_ReleaseGPUTexture(device, fg_motion);
+            fg_depth = nullptr;
+            fg_motion = nullptr;
+            SDL_GPUTextureCreateInfo ddesc{};
+            ddesc.type = SDL_GPU_TEXTURETYPE_2D;
+            ddesc.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            ddesc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            ddesc.width = width;
+            ddesc.height = height;
+            ddesc.layer_count_or_depth = ddesc.num_levels = 1;
+            fg_depth = SDL_CreateGPUTexture(device, &ddesc);
+            if (!fg_depth) throw std::runtime_error(SDL_GetError());
+
+            SDL_GPUTextureCreateInfo mdesc = ddesc;
+            mdesc.format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+            fg_motion = SDL_CreateGPUTexture(device, &mdesc);
+            if (!fg_motion) throw std::runtime_error(SDL_GetError());
+            fg_prepare_w = width;
+            fg_prepare_h = height;
+        }
+        static constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        struct FgPrepareUniforms
+        {
+            std::array<float, 16> previous_clip;
+            std::array<float, 4> dimensions;
+            std::array<float, 4> mirror_rect;
+        } constants{
+            camera_continuous ? previous_clip : identity,
+            {float(width), float(height), 0.f, has_scene_velocity ? 1.f : 0.f},
+            mirror_rect};
+        SDL_GPUColorTargetInfo targets[2]{};
+        targets[0].texture = fg_depth;
+        targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
+        targets[0].store_op = SDL_GPU_STOREOP_STORE;
+        targets[1].texture = fg_motion;
+        targets[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
+        targets[1].store_op = SDL_GPU_STOREOP_STORE;
+        auto* pass = SDL_BeginGPURenderPass(cmd, targets, 2, nullptr);
+        if (!pass) throw std::runtime_error(SDL_GetError());
+        const SDL_GPUTextureSamplerBinding bindings[]{
+            {depth_tex, point_sampler()},
+            {has_scene_velocity ? scene_velocity : depth_tex, point_sampler()}};
+        SDL_BindGPUGraphicsPipeline(pass, fg_prepare_pipeline);
+        SDL_BindGPUFragmentSamplers(pass, 0, bindings, 2);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &constants, sizeof(constants));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+        fg_depth_tex = fg_depth;
+        fg_motion_tex = fg_motion;
+    }
+
+    // 3. Populate camera basis, near/far, FOV and timing, then dispatch FFX Prepare.
+    const auto& m = current_camera.projection;
+    const float fov = 2.f * std::atan(std::abs(m[11] / m[5]));
+    float near_z = std::abs(m[10]) > 1e-6f ? std::abs(m[14] / m[10]) : 0.1f;
+    float far_z = std::abs(m[10] - m[11]) > 1e-6f ? std::abs(m[14] / (m[10] - m[11])) : 1000.f;
+    if (!(near_z > 0.f) || !(far_z > near_z) || !std::isfinite(near_z) || !std::isfinite(far_z))
+    {
+        near_z = 0.1f;
+        far_z = 1000.f;
+    }
+
+    const auto axis = [](const RaceCamera& cam, unsigned col) -> std::array<float, 3>
+    {
+        const float diag = cam.projection[col == 0 ? 0 : col == 1 ? 5 : 11];
+        const float sign = std::copysign(1.f, diag);
+        return {cam.view[col] * sign, cam.view[col + 4] * sign, cam.view[col + 8] * sign};
+    };
+    const auto right = axis(current_camera, 0);
+    const auto up = axis(current_camera, 1);
+    const auto forward = axis(current_camera, 2);
+
+    const Uint64 now_ns = SDL_GetTicksNS();
+    const float delta_ms = fg_last_prepare_ns ? float(double(now_ns - fg_last_prepare_ns) / 1e6) : 16.6667f;
+    const bool reset = camera_cut || !camera_continuous || !fg_last_prepare_ns || delta_ms > 250.f;
+    fg_last_prepare_ns = now_ns;
+
+    sgt::host::FrameGenPrepareParams fg_params{};
+    fg_params.render_width = prep_w;
+    fg_params.render_height = prep_h;
+    fg_params.jitter_x = jit_x;
+    fg_params.jitter_y = jit_y;
+    fg_params.delta_ms = delta_ms;
+    fg_params.near_plane = near_z;
+    fg_params.far_plane = far_z;
+    fg_params.fov_vertical = fov;
+    fg_params.camera_position[0] = current_inv_view[12];
+    fg_params.camera_position[1] = current_inv_view[13];
+    fg_params.camera_position[2] = current_inv_view[14];
+    fg_params.camera_right[0] = right[0];
+    fg_params.camera_right[1] = right[1];
+    fg_params.camera_right[2] = right[2];
+    fg_params.camera_up[0] = up[0];
+    fg_params.camera_up[1] = up[1];
+    fg_params.camera_up[2] = up[2];
+    fg_params.camera_forward[0] = forward[0];
+    fg_params.camera_forward[1] = forward[1];
+    fg_params.camera_forward[2] = forward[2];
+    fg_params.reversed_depth = display_reversed_depth();
+    fg_params.reset = reset;
+
+    fg_prepared_frame = sgt::host::frame_generation::prepare(cmd, fg_depth_tex, fg_motion_tex, fg_params);
 }
 

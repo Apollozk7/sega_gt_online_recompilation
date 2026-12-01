@@ -1,6 +1,7 @@
 #include "app/crash_report.h"
 #include "app/graphics_settings.h"
 #include "settings_defaults.h"
+#include "render/frame_generation.h"
 #include "render/render_resolution.h"
 #include "input/game_input.h"
 #include <vector>
@@ -128,6 +129,7 @@ struct GraphicsFlag
 
 constexpr GraphicsFlag graphics_flags[]{
     {"graphics_upgrades", &GraphicsSettings::graphics_upgrades},
+    {"frame_generation", &GraphicsSettings::frame_generation},
     {"pbr", &GraphicsSettings::pbr},
     {"screen_space_lighting", &GraphicsSettings::screen_space_lighting},
     {"gtao", &GraphicsSettings::gtao},
@@ -587,12 +589,10 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             next.mirror_resolution_multiplier != previous.mirror_resolution_multiplier ||
             next.dlss_enabled != previous.dlss_enabled || next.dlss_mode != previous.dlss_mode ||
             next.upscaler != previous.upscaler || next.fsr_mode != previous.fsr_mode ||
-            next.xess_mode != previous.xess_mode || next.upscaler_mode != previous.upscaler_mode;
+            next.xess_mode != previous.xess_mode || next.upscaler_mode != previous.upscaler_mode ||
+            next.frame_generation != previous.frame_generation;
         if (restart)
-            std::puts("Settings: backend, HDR, resolution and "
-                      "temporal upscalers apply "
-                      "after restarting the "
-                      "game.");
+            std::puts("Settings: backend, HDR, resolution, temporal upscalers and frame generation apply after restarting the game.");
         if (next.fxaa != previous.fxaa || next.anisotropic_filtering != previous.anisotropic_filtering ||
             next.gran_turismo_7_tonemapping != previous.gran_turismo_7_tonemapping ||
             next.motion_blur != previous.motion_blur || next.pbr != previous.pbr ||
@@ -800,10 +800,10 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
             }
             continue;
         }
-        if (section == "graphics" && (key == "frame_generation" || key == "inferred_pbr_materials"))
+        if (section == "graphics" && key == "inferred_pbr_materials")
         {
             parse_boolean(key, value, fail);
-            continue; // Accept legacy fields; pbr owns inferred materials.
+            continue; // Accept legacy field; pbr owns inferred materials.
         }
         if (section == "game" && key == "garage_idle_hide_ui")
             key = "hide_car_scene_ui_on_idle"; // Accept settings written before the rename.
@@ -1198,8 +1198,8 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                 result.graphics.pbr ? "on" : "off", result.graphics.fidelityfx_cas ? "on" : "off");
     std::printf("Bloom: %s.\n", result.graphics.bloom ? "on" : "off");
     std::printf("HDR requested: %s.\n", result.graphics.hdr ? "true" : "false");
-    std::printf("Temporal upscaler: %s; mode=%s.\n", result.graphics.upscaler.c_str(),
-                result.graphics.upscaler_mode.c_str());
+    std::printf("Temporal upscaler: %s; mode=%s; frame generation=%s.\n", result.graphics.upscaler.c_str(),
+                result.graphics.upscaler_mode.c_str(), result.graphics.frame_generation ? "on" : "off");
     return result;
 }
 
@@ -1248,9 +1248,21 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
         SDL_GetFloatProperty(window_props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1),
         SDL_GetVersion());
 #ifdef _WIN32
-    if (!driver() || std::strcmp(driver(), "direct3d12") == 0)
+    const bool want_d3d12 = !driver() || std::strcmp(driver(), "direct3d12") == 0;
+    if (want_d3d12)
     {
         enable_d3d12_dred();
+    }
+    if (frame_generation)
+    {
+        if (want_d3d12)
+        {
+            frame_generation::install_hooks();
+        }
+        else
+        {
+            std::printf("FSR 3.1 frame generation requires Direct3D 12; skipped on backend '%s'.\n", backend.c_str());
+        }
     }
 #endif
     auto* renderer = SDL_CreateRendererWithProperties(props);
@@ -1327,6 +1339,8 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
                           upscaler_mode.c_str());
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.dlss.mode",
                           (upscaler_mode == "native" ? "dlaa" : upscaler_mode.c_str()));
+    SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.frame_generation",
+                           frame_generation && frame_generation::active());
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.gran_turismo_7_tonemapping",
                            gran_turismo_7_tonemapping);
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.graphics_upgrades",
@@ -1364,10 +1378,11 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
         const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
         char milestone[192]{};
         std::snprintf(milestone, sizeof(milestone),
-                      "GPU ready: %s %dx (mirror %dx) hdr=%d upscaler=%s/%s upgrades=%d",
+                      "GPU ready: %s %dx (mirror %dx) hdr=%d upscaler=%s/%s fg=%d upgrades=%d",
                       active_driver ? active_driver : "unknown", resolution_multiplier,
                       mirror_resolution_multiplier, renderer_hdr(renderer) ? 1 : 0,
-                      upscaler.c_str(), upscaler_mode.c_str(), graphics_upgrades ? 1 : 0);
+                      upscaler.c_str(), upscaler_mode.c_str(), frame_generation::active() ? 1 : 0,
+                      graphics_upgrades ? 1 : 0);
         crash_context(milestone);
 #ifdef _WIN32
         if (active_driver && std::strcmp(active_driver, "direct3d12") == 0)

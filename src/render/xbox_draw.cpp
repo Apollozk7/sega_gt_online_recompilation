@@ -2217,7 +2217,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
         (!draw_raster.enable_depth_bias || showroom_floor_tile_pass) && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
         color_format == rgba_target_format;
-    const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_ssr) &&
+    const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || sgt::host::frame_generation::active() || use_gtao || use_ssgi || use_ssr) &&
         !aux_owned_by_scene && !mirror_active && !count_visibility && !feedback && depth_target &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         color_format == rgba_target_format;

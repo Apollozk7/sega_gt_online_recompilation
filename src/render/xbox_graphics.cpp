@@ -860,6 +860,119 @@ void XboxGraphics::update_hdr_display()
     display_headroom = (std::max)(1.f, SDL_GetFloatProperty(properties, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 1.f));
 }
 
+void XboxGraphics::configure_frame_generation_for_present(bool scene_valid)
+{
+    if (!sgt::host::frame_generation::active())
+    {
+        fg_prepared_frame = false;
+        return;
+    }
+
+    int sw = 0, sh = 0;
+    bool hdr = false;
+    int out_w = 0, out_h = 0;
+    if (!scene_valid || !fg_prepared_frame || !fg_hudless_scene ||
+        !sgt::host::frame_generation::swapchain_info(sw, sh, hdr) ||
+        !SDL_GetRenderOutputSize(renderer, &out_w, &out_h) ||
+        sw <= 0 || sh <= 0 || out_w != sw || out_h != sh)
+    {
+        sgt::host::frame_generation::end_frame(nullptr, SDL_Rect{0, 0, 0, 0}, false, 0.f);
+        fg_prepared_frame = false;
+        return;
+    }
+
+    // Lazily wrap the HUD-less 3D GPU texture into an SDL_Texture on the main thread.
+    if (fg_hudless_display_src != fg_hudless_scene)
+    {
+        if (fg_hudless_display)
+        {
+            SDL_DestroyTexture(fg_hudless_display);
+            fg_hudless_display = nullptr;
+        }
+        const auto props = SDL_CreateProperties();
+        if (props &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB) &&
+            SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, fg_hudless_scene) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, float_scene ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, fg_hudless_w) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, fg_hudless_h))
+        {
+            fg_hudless_display = SDL_CreateTextureWithProperties(renderer, props);
+        }
+        if (props) SDL_DestroyProperties(props);
+        if (fg_hudless_display)
+        {
+            SDL_SetTextureBlendMode(fg_hudless_display, SDL_BLENDMODE_NONE);
+            fg_hudless_display_src = fg_hudless_scene;
+        }
+    }
+
+    // Ensure swapchain-matched HUD-less render target (exact format & colorspace of swapchain).
+    if (!fg_hudless_target || fg_target_w != sw || fg_target_h != sh || fg_target_hdr != hdr)
+    {
+        if (fg_hudless_target)
+        {
+            SDL_DestroyTexture(fg_hudless_target);
+            fg_hudless_target = nullptr;
+        }
+        const auto props = SDL_CreateProperties();
+        if (props &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_TARGET) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, hdr ? SDL_PIXELFORMAT_RGBA64_FLOAT : SDL_PIXELFORMAT_BGRA32) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, hdr ? SDL_COLORSPACE_SRGB_LINEAR : SDL_COLORSPACE_SRGB) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, sw) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, sh))
+        {
+            fg_hudless_target = SDL_CreateTextureWithProperties(renderer, props);
+        }
+        if (props) SDL_DestroyProperties(props);
+        if (fg_hudless_target)
+        {
+            SDL_SetTextureBlendMode(fg_hudless_target, SDL_BLENDMODE_NONE);
+            fg_target_w = sw;
+            fg_target_h = sh;
+            fg_target_hdr = hdr;
+        }
+    }
+
+    if (!fg_hudless_display || !fg_hudless_target)
+    {
+        sgt::host::frame_generation::end_frame(nullptr, SDL_Rect{0, 0, 0, 0}, false, 0.f);
+        fg_prepared_frame = false;
+        return;
+    }
+
+    SDL_FRect frect{0.f, 0.f, float(sw), float(sh)};
+    SDL_GetRenderLogicalPresentationRect(renderer, &frect);
+    if (frect.w <= 0.f || frect.h <= 0.f)
+    {
+        frect = {0.f, 0.f, float(sw), float(sh)};
+    }
+
+    SDL_SetRenderTarget(renderer, fg_hudless_target);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    SDL_RenderTexture(renderer, fg_hudless_display, nullptr, &frect);
+    SDL_SetRenderTarget(renderer, nullptr);
+
+    SDL_Rect gen_rect{};
+    gen_rect.x = std::clamp(int(std::lround(frect.x)), 0, sw);
+    gen_rect.y = std::clamp(int(std::lround(frect.y)), 0, sh);
+    gen_rect.w = std::clamp(int(std::lround(frect.w)), 0, sw - gen_rect.x);
+    gen_rect.h = std::clamp(int(std::lround(frect.h)), 0, sh - gen_rect.y);
+
+    const auto props = SDL_GetRendererProperties(renderer);
+    const float sdr_white = SDL_GetFloatProperty(props, SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT, 1.f);
+    const float headroom = SDL_GetFloatProperty(props, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 1.f);
+    const float max_nits = hdr ? (sdr_white * 80.f * headroom) : 250.f;
+
+    auto* hudless_gpu = static_cast<SDL_GPUTexture*>(
+        SDL_GetPointerProperty(SDL_GetTextureProperties(fg_hudless_target), SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, nullptr));
+    sgt::host::frame_generation::end_frame(hudless_gpu, gen_rect, true, max_nits);
+    fg_prepared_frame = false;
+}
+
 void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
 {
     finish_mirror();
@@ -1182,6 +1295,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
 
         }
         sgt::host::capture_requested_photo(f.renderer);
+        f.graphics.configure_frame_generation_for_present(f.texture != nullptr);
         if (!SDL_RenderPresent(f.renderer))
             f.error = SDL_GetError();
         else
@@ -1549,6 +1663,13 @@ XboxGraphics::~XboxGraphics()
         if (filter->pipeline) SDL_ReleaseGPUGraphicsPipeline(device, filter->pipeline);
     }
     for (auto* texture : display_textures) if (texture) SDL_DestroyTexture(texture);
+    if (fg_hudless_target) SDL_DestroyTexture(fg_hudless_target);
+    if (fg_hudless_display) SDL_DestroyTexture(fg_hudless_display);
+    if (fg_hudless_scene) SDL_ReleaseGPUTexture(device, fg_hudless_scene);
+    for (auto* texture : fg_retired_scenes) if (texture) SDL_ReleaseGPUTexture(device, texture);
+    if (fg_depth) SDL_ReleaseGPUTexture(device, fg_depth);
+    if (fg_motion) SDL_ReleaseGPUTexture(device, fg_motion);
+    if (fg_prepare_pipeline) SDL_ReleaseGPUGraphicsPipeline(device, fg_prepare_pipeline);
     for (const auto& entry : clear_pipelines) if (entry.second) SDL_ReleaseGPUGraphicsPipeline(device, entry.second);
     if (screen_pipeline) SDL_ReleaseGPUGraphicsPipeline(device, screen_pipeline);
     if (replay_depth_pipeline) SDL_ReleaseGPUGraphicsPipeline(device, replay_depth_pipeline);

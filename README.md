@@ -12,7 +12,7 @@ A complete, standalone native Windows recompilation of **Sega GT Online** (Origi
 
 - **Original Xbox game logic** is statically translated ahead of time into C++ and compiled into a native Windows executable — preserving exact physics, AI, rules, menus, and career progression at negligible CPU cost.
 - **Native PC subsystems** replace Xbox hardware on **SDL3**: Direct3D 12 & Vulkan rendering, modern PBR lighting & post-processing, HRTF 3D audio, DualSense & steering wheel input, local saves, and System Link multiplayer.
-- **Single standalone executable (~145 MB)**: the launcher, compiled shaders, patched SDL3, DLSS, FSR, and XeSS are all bundled inside `sega_gt_online.exe`.
+- **Single standalone executable (~150 MB)**: the launcher, compiled shaders, patched SDL3, DLSS, FSR, XeSS, and frame generation are all bundled inside `sega_gt_online.exe`.
 
 ---
 
@@ -71,7 +71,8 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Graphics API** | Native Direct3D 12 (default) or Vulkan |
 | **Display mode** | Windowed, Borderless Windowed, or Fullscreen (live switch + `Alt+Enter` toggle) |
 | **Resolution & mirror scale** | Up to 12× internal render scale (`7680×5760`) plus independent 1×–8× rear-view mirror scale |
-| **Upscalers & AA** | NVIDIA DLSS / DLAA, AMD FSR, and Intel XeSS on Direct3D 12 (Quality–Ultra Performance / Native), plus FXAA |
+| **Upscalers** | NVIDIA DLSS / DLAA, AMD FSR, and Intel XeSS on Direct3D 12 (Quality–Ultra Performance / Native) |
+| **Frame generation** | Vendor-agnostic 2× FPS doubling on Direct3D 12 (NVIDIA, AMD, and Intel GPUs) with HUD-less separation |
 | **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |
 | **Frame rate & V-Sync** | 30–1000 FPS cap (or `0` = uncapped) with live V-Sync; game physics stay locked at 60 Hz |
 | **HD fonts** | 4× traced and re-rasterized bitmap UI fonts for crisp high-DPI text |

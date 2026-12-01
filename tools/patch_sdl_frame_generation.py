@@ -1,10 +1,13 @@
-"""Expose Vulkan compute commands with SDL-owned resources and fence tracking."""
+"""Expose Vulkan compute commands and D3D12 frame-generation swapchain/prepare hooks."""
 
 import sys
 from pathlib import Path
 
-path = Path(sys.argv[1]) / "src/gpu/vulkan/SDL_gpu_vulkan.c"
-source = path.read_text()
+root = Path(sys.argv[1])
+
+# --- Vulkan native compute bridge (kept for Vulkan backend parity) ---
+vk_path = root / "src/gpu/vulkan/SDL_gpu_vulkan.c"
+source = vk_path.read_text()
 marker = "// SGT Vulkan native compute bridge v1"
 if marker not in source:
     source = source.replace(
@@ -64,9 +67,10 @@ __declspec(dllexport) bool SDLCALL SDL_SGT_RunVulkanCompute_v1(SDL_GPUCommandBuf
 """
     assert source.count(anchor) == 1
     source = source.replace(anchor, bridge + anchor, 1)
-    path.write_text(source)
+    vk_path.write_text(source)
+
 # SDL 3.4.16 validates custom extensions but omits them from vkCreateDevice.
-source = path.read_text()
+source = vk_path.read_text()
 marker = "// SGT include validated opt-in device extensions"
 if marker not in source:
     anchor = "    deviceExtensions = SDL_stack_alloc("
@@ -86,5 +90,221 @@ if marker not in source:
         + anchor,
         1,
     )
-    path.write_text(source)
-print("SDL Vulkan frame generation compute bridge ready")
+    vk_path.write_text(source)
+
+# --- D3D12 FSR 3.1 frame-generation swapchain hooks + read-only prepare bridge ---
+d3d_path = root / "src/gpu/d3d12/SDL_gpu_d3d12.c"
+d3d = d3d_path.read_text()
+d3d_marker = "// SGT D3D12 frame generation bridge v1"
+if d3d_marker not in d3d:
+    anchor = "static void D3D12_INTERNAL_WriteGPUDescriptors("
+    assert d3d.count(anchor) == 1, "Unexpected D3D12 frame generation bridge anchor"
+    d3d_bridge = r"""// SGT D3D12 frame generation bridge v1.
+typedef void * (SDLCALL *SGTSwapchainCreateHook)(void *device, void *commandQueue, void *factory, void *hwnd, void *desc1, void *fullscreenDesc);
+typedef void (SDLCALL *SGTSwapchainResizeHook)(void *swapchain);
+typedef bool (SDLCALL *SGTSwapchainDestroyHook)(void *swapchain);
+
+static SGTSwapchainCreateHook g_sgt_swapchain_create = NULL;
+static SGTSwapchainResizeHook g_sgt_swapchain_before_resize = NULL;
+static SGTSwapchainResizeHook g_sgt_swapchain_after_resize = NULL;
+static SGTSwapchainDestroyHook g_sgt_swapchain_destroy = NULL;
+
+__declspec(dllexport) void SDLCALL SDL_SGT_SetD3D12SwapchainHooks_v1(
+    SGTSwapchainCreateHook onCreate,
+    SGTSwapchainResizeHook onBeforeResize,
+    SGTSwapchainResizeHook onAfterResize,
+    SGTSwapchainDestroyHook onDestroy)
+{
+    g_sgt_swapchain_create = onCreate;
+    g_sgt_swapchain_before_resize = onBeforeResize;
+    g_sgt_swapchain_after_resize = onAfterResize;
+    g_sgt_swapchain_destroy = onDestroy;
+}
+
+__declspec(dllexport) void * SDLCALL SDL_SGT_GetD3D12TextureResource_v1(SDL_GPUTexture *texture)
+{
+    if (!texture) {
+        return NULL;
+    }
+    return ((D3D12TextureContainer *)texture)->activeTexture->resource;
+}
+
+__declspec(dllexport) bool SDLCALL SDL_SGT_RunD3D12FrameGenPrepare_v1(
+    SDL_GPUCommandBuffer *command,
+    SDL_GPUTexture **textures,
+    Uint32 count,
+    SGTNativeComputeCallback callback,
+    void *userdata)
+{
+    D3D12CommandBuffer *cmd = (D3D12CommandBuffer *)command;
+    void *resources[8];
+    D3D12Texture *tracked[8];
+    if (!command || !callback || count > 8) {
+        return SDL_SetError("Invalid D3D12 frame-gen prepare call");
+    }
+    for (Uint32 i = 0; i < count; ++i) {
+        tracked[i] = ((D3D12TextureContainer *)textures[i])->activeTexture;
+        resources[i] = tracked[i]->resource;
+        D3D12_INTERNAL_TrackTexture(cmd, tracked[i]);
+        D3D12_INTERNAL_TextureTransitionFromDefaultUsage(
+            cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, tracked[i]);
+    }
+    bool ok = callback(cmd->renderer->device, cmd->graphicsCommandList, resources, count, userdata);
+    for (Uint32 i = 0; i < count; ++i) {
+        D3D12_INTERNAL_TextureTransitionToDefaultUsage(
+            cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, tracked[i]);
+    }
+    if (cmd->gpuDescriptorHeaps[0] && cmd->gpuDescriptorHeaps[1]) {
+        ID3D12DescriptorHeap *heaps[2] = {cmd->gpuDescriptorHeaps[0]->handle,
+                                          cmd->gpuDescriptorHeaps[1]->handle};
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(cmd->graphicsCommandList, 2, heaps);
+    }
+    return ok;
+}
+
+"""
+    d3d = d3d.replace(anchor, d3d_bridge + anchor, 1)
+
+    # Hook D3D12_INTERNAL_ResizeSwapchain
+    resize_anchor = """    // Resize the swapchain
+    HRESULT res = IDXGISwapChain_ResizeBuffers(
+        windowData->swapchain,
+        0, // Keep buffer count the same
+        0, // use client window width
+        0, // use client window height
+        DXGI_FORMAT_UNKNOWN, // Keep the old format
+        renderer->supportsTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    CHECK_D3D12_ERROR_AND_RETURN("Could not resize swapchain buffers", false);"""
+    assert d3d.count(resize_anchor) == 1, "Unexpected D3D12_INTERNAL_ResizeSwapchain anchor"
+    resize_replacement = """    // Resize the swapchain
+    HRESULT res;
+    if (g_sgt_swapchain_before_resize) {
+        g_sgt_swapchain_before_resize(windowData->swapchain);
+        DXGI_SWAP_CHAIN_DESC1 curDesc;
+        res = IDXGISwapChain3_GetDesc1(windowData->swapchain, &curDesc);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not query swapchain desc before resize", false);
+        HWND resizeHwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(windowData->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+        RECT rc = {0, 0, (LONG)curDesc.Width, (LONG)curDesc.Height};
+        if (resizeHwnd && GetClientRect(resizeHwnd, &rc)) {
+            if (rc.right <= rc.left) rc.right = rc.left + 1;
+            if (rc.bottom <= rc.top) rc.bottom = rc.top + 1;
+        }
+        res = IDXGISwapChain_ResizeBuffers(
+            windowData->swapchain,
+            windowData->swapchainTextureCount,
+            (UINT)(rc.right - rc.left),
+            (UINT)(rc.bottom - rc.top),
+            curDesc.Format,
+            curDesc.Flags);
+    } else {
+        res = IDXGISwapChain_ResizeBuffers(
+            windowData->swapchain,
+            0, // Keep buffer count the same
+            0, // use client window width
+            0, // use client window height
+            DXGI_FORMAT_UNKNOWN, // Keep the old format
+            renderer->supportsTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    }
+    CHECK_D3D12_ERROR_AND_RETURN("Could not resize swapchain buffers", false);
+    if (g_sgt_swapchain_after_resize) {
+        if (windowData->swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+            IDXGISwapChain3_SetColorSpace1(
+                windowData->swapchain,
+                SwapchainCompositionToColorSpace[windowData->swapchainComposition]);
+        }
+        g_sgt_swapchain_after_resize(windowData->swapchain);
+    }"""
+    d3d = d3d.replace(resize_anchor, resize_replacement, 1)
+
+    # Hook D3D12_INTERNAL_DestroySwapchain
+    destroy_anchor = """    IDXGISwapChain_Release(windowData->swapchain);
+    windowData->swapchain = NULL;"""
+    assert d3d.count(destroy_anchor) == 1, "Unexpected D3D12_INTERNAL_DestroySwapchain anchor"
+    destroy_replacement = """    if (!g_sgt_swapchain_destroy || !g_sgt_swapchain_destroy(windowData->swapchain)) {
+        IDXGISwapChain_Release(windowData->swapchain);
+    }
+    windowData->swapchain = NULL;"""
+    d3d = d3d.replace(destroy_anchor, destroy_replacement, 1)
+
+    # Hook D3D12_INTERNAL_CreateSwapchain
+    create_anchor = """    // Create the swapchain!
+    res = IDXGIFactory4_CreateSwapChainForHwnd(
+        renderer->factory,
+        (IUnknown *)renderer->commandQueue,
+        dxgiHandle,
+        &swapchainDesc,
+        &fullscreenDesc,
+        NULL,
+        &swapchain);
+    CHECK_D3D12_ERROR_AND_RETURN("Could not create swapchain", false);
+
+    res = IDXGISwapChain1_QueryInterface(
+        swapchain,
+        D3D_GUID(D3D_IID_IDXGISwapChain3),
+        (void **)&swapchain3);
+    IDXGISwapChain1_Release(swapchain);
+    CHECK_D3D12_ERROR_AND_RETURN("Could not create IDXGISwapChain3", false);
+
+    if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+        res = IDXGISwapChain3_SetColorSpace1(
+            swapchain3,
+            SwapchainCompositionToColorSpace[swapchainComposition]);
+        if (FAILED(res)) {
+            IDXGISwapChain3_Release(swapchain3);
+            CHECK_D3D12_ERROR_AND_RETURN("Could not set swapchain colorspace", false);
+        }
+    }"""
+    assert d3d.count(create_anchor) == 1, "Unexpected D3D12_INTERNAL_CreateSwapchain anchor"
+    create_replacement = """    // Create the swapchain!
+    swapchain3 = NULL;
+    if (g_sgt_swapchain_create) {
+        RECT clientRect = {0, 0, 1, 1};
+        if (GetClientRect(dxgiHandle, &clientRect)) {
+            swapchainDesc.Width = (UINT)((clientRect.right > clientRect.left) ? (clientRect.right - clientRect.left) : 1);
+            swapchainDesc.Height = (UINT)((clientRect.bottom > clientRect.top) ? (clientRect.bottom - clientRect.top) : 1);
+        }
+        swapchain3 = (IDXGISwapChain3 *)g_sgt_swapchain_create(
+            renderer->device,
+            renderer->commandQueue,
+            renderer->factory,
+            dxgiHandle,
+            &swapchainDesc,
+            &fullscreenDesc);
+    }
+    if (!swapchain3) {
+        swapchainDesc.Width = 0;
+        swapchainDesc.Height = 0;
+        res = IDXGIFactory4_CreateSwapChainForHwnd(
+            renderer->factory,
+            (IUnknown *)renderer->commandQueue,
+            dxgiHandle,
+            &swapchainDesc,
+            &fullscreenDesc,
+            NULL,
+            &swapchain);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not create swapchain", false);
+
+        res = IDXGISwapChain1_QueryInterface(
+            swapchain,
+            D3D_GUID(D3D_IID_IDXGISwapChain3),
+            (void **)&swapchain3);
+        IDXGISwapChain1_Release(swapchain);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not create IDXGISwapChain3", false);
+    }
+
+    if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+        res = IDXGISwapChain3_SetColorSpace1(
+            swapchain3,
+            SwapchainCompositionToColorSpace[swapchainComposition]);
+        if (FAILED(res)) {
+            if (!g_sgt_swapchain_destroy || !g_sgt_swapchain_destroy(swapchain3)) {
+                IDXGISwapChain3_Release(swapchain3);
+            }
+            CHECK_D3D12_ERROR_AND_RETURN("Could not set swapchain colorspace", false);
+        }
+    }"""
+    d3d = d3d.replace(create_anchor, create_replacement, 1)
+
+    d3d_path.write_text(d3d)
+
+print("SDL Vulkan + D3D12 frame generation bridges ready")
