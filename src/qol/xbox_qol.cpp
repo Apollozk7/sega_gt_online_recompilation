@@ -30,6 +30,7 @@ constexpr float k_showroom_open_angle = -0.5235987756f; // -30 degrees (matches 
 constexpr float k_showroom_base_radius = 5.2f;
 constexpr float k_showroom_base_y = 0.8f;
 constexpr uint64_t k_active_window_ms = 500;
+constexpr uint64_t k_turntable_window_ms = 3000;
 
 const char* sort_mode_name(XboxQol::SortMode mode)
 {
@@ -263,8 +264,8 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
 
     // 2. Showroom inspection / turntable controls (circular turntable showroom scenes only;
     // My Garage stays on its native fixed interior cameras so it never clips through garage walls).
-    const bool in_showroom = showroom_active_ms && (now - showroom_active_ms <= k_active_window_ms);
-    const bool in_showroom_room = showroom_room_ms && (now - showroom_room_ms <= k_active_window_ms);
+    const bool in_showroom = showroom_active_ms && (now - showroom_active_ms <= k_turntable_window_ms);
+    const bool in_showroom_room = showroom_room_ms && (now - showroom_room_ms <= k_turntable_window_ms);
     const bool in_turntable_scene = in_showroom || in_showroom_room;
     const bool in_sell = sell_active_ms && (now - sell_active_ms <= k_active_window_ms);
     const bool in_change_car = change_car_active_ms && (now - change_car_active_ms <= k_active_window_ms);
@@ -285,8 +286,6 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
     {
         showroom_ui_hidden = false;
         showroom_wake_latch = false;
-        turntable_world_active = false;
-        turntable_world_yaw = 0.f;
     }
     else
     {
@@ -699,11 +698,11 @@ void XboxQol::update_showroom_comparison(Cpu& c, uint32_t shop_obj)
 
 float XboxQol::active_turntable_yaw()
 {
-    const uint64_t now = SDL_GetTicks();
+    // Return the single guest-frame-latched yaw set by update_showroom_camera() so every
+    // draw in the frame (mirrored car, reflection mask, shadow, live car, railing, and
+    // circular tiled floor) rotates in exact lockstep with zero wall-clock or thread races.
     std::lock_guard guard(lock);
-    const bool in_room = showroom_room_ms && (now - showroom_room_ms <= k_active_window_ms);
-    const bool in_shop = showroom_active_ms && (now - showroom_active_ms <= k_active_window_ms);
-    if (!turntable_world_active || !(in_room || in_shop))
+    if (!turntable_world_active)
         return 0.f;
     return turntable_world_yaw;
 }
@@ -745,15 +744,14 @@ void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr
     // Surrounding showroom building (0x5ddba -> 0x5721a8), envmap walls/ceiling (0x5dd24, 0x5dca1),
     // and deferred replays (0x3f204 sorted car queue, 0x172690) are excluded so the room stays
     // stationary and deferred draws never rotate twice.
+    // Showroom floor (0x572198 / asset 0x2914) and contact shadow (0x572188 / asset 0x2912) are
+    // rotated per-material inside sega_draw_material_list so pass 0x13 (0x7a4ca / 0x16262a) and
+    // pass 0x14 (0x5d070) apply the exact same 1x rotation without double-rotating mat[01].
     bool is_turntable_part = false;
     switch (caller_16f8a0)
     {
     case 0x50493u: // 0x50420 pass 0x14: circular platform rim, railing/bars & restricted-car signs (0x572190)
-    case 0x7a4cau: // 0x7a2c0 pass 0x13: circular floor reflection mask (0x2914)
-    case 0x7a5aau: // 0x7a2c0 pass 3: flat contact shadow (0x572188)
     case 0x7a417u: // 0x7a2c0 pass 0x13: mirrored car root
-    case 0x16262au: // 0x162330 pass 0x13: circular floor reflection mask (0x2914)
-    case 0x162700u: // 0x162330 pass 3: flat contact shadow (0x572188)
     case 0x16259cu: // 0x162330 pass 0x13: mirrored car root
     case 0x3f8eau: // 0x3f850: mirrored car body
     case 0x3f993u: // 0x3f850: mirrored car wing
@@ -789,9 +787,9 @@ void XboxQol::update_showroom_camera(Cpu& c)
     float zoom = 1.f;
     {
         std::lock_guard guard(lock);
-        const bool in_shop = showroom_active_ms && (now - showroom_active_ms <= k_active_window_ms);
-        const bool in_room = showroom_room_ms && (now - showroom_room_ms <= k_active_window_ms);
-        in_turntable_scene = in_shop || in_room;
+        const bool in_shop = showroom_active_ms && (now - showroom_active_ms <= k_turntable_window_ms);
+        const bool in_room = showroom_room_ms && (now - showroom_room_ms <= k_turntable_window_ms);
+        in_turntable_scene = (c.rd32(0x51fc60u) < 3u) && (in_shop || in_room);
         use_turntable = in_turntable_scene && settings.car_shop_turntable;
         inspect_on = settings.showroom_inspect;
         ui_hidden = showroom_ui_hidden || idle_alpha < 0.5f;
@@ -941,6 +939,13 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         }
         if (state == 3)
         {
+            {
+                std::lock_guard guard(lock);
+                turntable_world_active = false;
+                turntable_world_yaw = 0.f;
+                showroom_active_ms = 0;
+                showroom_room_ms = 0;
+            }
             const uint32_t grid = c.rd32(shop + 0x24u);
             if (grid && shop_brand_restore_unused && c.rd32(grid + 0xccu) <= 2)
             {
@@ -1024,7 +1029,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     {
         const uint32_t shop = c.r[1];
         const uint32_t phase = c.rd32(shop + 0x498u);
-        if (phase == 2 || phase == 3 || phase == 4 || phase == 5 || phase == 7)
+        if (phase >= 1 && phase <= 7)
         {
             const uint32_t maker = c.rd32(shop + 0x2e0u);
             const uint32_t catalog = c.rd32(shop + 0x324u);
@@ -1045,6 +1050,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                 {
                     last_showroom_obj = shop;
                     turntable_phase = 0.f;
+                    turntable_world_yaw = 0.f;
                     showroom_zoom = 1.f;
                     turntable_paused = false;
                     showroom_ui_hidden = false;

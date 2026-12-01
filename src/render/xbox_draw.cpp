@@ -387,6 +387,16 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         draw_raster.depth_bias_constant_factor = reverse ? (rev_z ? 2000.f : 4.f) : -4.f;
         draw_raster.depth_bias_slope_factor = reverse ? (rev_z ? 1.5f : .5f) : -.5f;
     }
+    else if (showroom_floor_tile_pass)
+    {
+        // When switching showroom cars, 0x7a2c0 skips pass 0x13 so 0x5d070 falls through to pass 0x14
+        // and draws the rotated Y=0 floor tiles over 0x5721a8's coplanar Y=0 room floor. A small
+        // forward depth bias eliminates coplanar ULP z-fighting (black triangles) while keeping the
+        // live car (Y > 0) cleanly in front of the floor.
+        draw_raster.enable_depth_bias = true;
+        draw_raster.depth_bias_constant_factor = rev_z ? 64.f : -4.f;
+        draw_raster.depth_bias_slope_factor = rev_z ? 1.0f : -1.0f;
+    }
     else if (rev_z && draw_raster.enable_depth_bias)
     {
         // Reversed-Z flips depth bias sign so negative guest polygon offsets push toward
@@ -2107,7 +2117,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool capture_pbr_spec = (use_gtao || use_ssgi || use_ssr) && use_pbr && fixed && (texture_table || reflection_table) &&
         !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass) && (mask & 7) == 7 && !mirror_active &&
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
-        !draw_raster.enable_depth_bias && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
+        (!draw_raster.enable_depth_bias || showroom_floor_tile_pass) && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
         color_format == rgba_target_format;
     const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_ssr) &&
         !aux_owned_by_scene && !mirror_active && !count_visibility && !feedback && depth_target &&
