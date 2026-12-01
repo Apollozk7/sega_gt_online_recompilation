@@ -590,7 +590,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         }
         else if ((lightingOptions.x & 128u) != 0u)
         {
-            result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, uvq.xy / uvq.z, fogColor.rgb)));
+            result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
         }
 #endif
     }
@@ -625,7 +625,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
             if (alphaTest.w == 1) result = colorRange(float4(texel.rgb, color.a));
 #ifdef XBOX_TRACK_LIGHTING
             if ((lightingOptions.x & 128u) != 0u)
-                result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, uv, fogColor.rgb)));
+                result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
 #endif
         }
     }
@@ -687,8 +687,8 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         if (stageIblValid(fogIbl) && stageIblEnhancedAtmosphere(fogIbl))
         {
             float3 fogLin = decodeSRGBFast(fogColor.rgb);
-            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.18);
-            float atmoBlend = (stageIblIsNight(fogIbl) ? 0.18 : 0.56) * fogIbl.liveValid;
+            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.15);
+            float atmoBlend = (stageIblIsNight(fogIbl) ? 0.15 : 0.42) * fogIbl.liveValid;
             float3 atmoLin = lerp(fogLin, horizonLin, atmoBlend);
             if (fogIbl.sunStrength > 0.03 && dot(fogIbl.sunEyeDir, fogIbl.sunEyeDir) > 0.25)
             {
@@ -697,7 +697,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
                 float sDot = saturate(dot(viewRay, sunDir));
                 float sDot2 = sDot * sDot;
                 float sunGlow = sDot2 * sDot2 * sDot;
-                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.48);
+                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.28);
             }
             effectiveFog = colorRange(encodeSRGBFastHdr(atmoLin));
         }

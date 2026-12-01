@@ -269,33 +269,13 @@ float2 encodeOctNormal(float3 n)
     return p;
 }
 
-// Smooth UV-locked value noise (zero camera swimming, mip-attenuated by caller).
-float procHash21(float2 p)
-{
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
-}
-
-float procValueNoise(float2 p)
-{
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    float a = procHash21(i);
-    float b = procHash21(i + float2(1.0, 0.0));
-    float c = procHash21(i + float2(0.0, 1.0));
-    float d = procHash21(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
-
-// Expand bright sky/sun/lamp highlights from 8-bit SDR cubemaps into realistic linear HDR
-// so clearcoat lacquer and glass catch crisp light ribbons across hoods, roofs, and fenders.
+// Gently expand near-clipped 8-bit SDR highlights (sun disk, overhead lamps) into
+// linear HDR without blowing up ordinary daytime skies or night scenes into mirror slabs.
 float3 expandSdrEnv(float3 sdrRgb, float boost)
 {
     float3 lin = decodeSRGBFast(sdrRgb);
     float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
-    float hot = smoothstep(0.40, 1.0, luma);
+    float hot = smoothstep(0.60, 1.0, luma);
     return lin * (1.0 + boost * hot * hot);
 }
 
@@ -337,24 +317,24 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float rough = pbr.x;
     float metallic = pbr.y;
     float clearCoat = pbr.z * envMask;
-    float coatRough = isGlass ? 0.020 : min(pbr.w, 0.028);
+    float coatRough = min(pbr.w, 0.075);
     if (isWheelAtlas && hasTex)
     {
         float wheelLuma = dot(texLin, float3(0.2126, 0.7152, 0.0722));
-        float metalMask = smoothstep(0.032, 0.20, wheelLuma);
-        // Painted/machined alloy rims stay bright metallic-silver while rubber tread stays deep matte.
-        metallic = metalMask * 0.56;
-        rough = lerp(0.90, 0.20, metalMask);
-        clearCoat = metalMask * 0.45;
-        coatRough = 0.06;
+        float metalMask = smoothstep(0.035, 0.22, wheelLuma);
+        // Painted/machined alloy rims retain bright metallic-silver scatter while rubber tread stays deep matte.
+        metallic = metalMask * 0.75;
+        rough = lerp(0.88, 0.24, metalMask);
+        clearCoat = metalMask * 0.35;
+        coatRough = 0.10;
     }
     {
-        float rC = clamp(rough, 0.035, 0.96);
+        float rC = clamp(rough, 0.05, 0.96);
         float r2 = rC * rC;
-        rough = sqrt(sqrt(saturate(r2 * r2 + aaKernel * 0.75)));
-        float crC = clamp(coatRough, 0.022, 0.7);
+        rough = sqrt(sqrt(saturate(r2 * r2 + aaKernel)));
+        float crC = clamp(coatRough, 0.04, 0.7);
         float cr2 = crC * crC;
-        coatRough = sqrt(sqrt(saturate(cr2 * cr2 + aaKernel * 0.65)));
+        coatRough = sqrt(sqrt(saturate(cr2 * cr2 + aaKernel)));
     }
 
     uint sources = lightingOptions.z;
@@ -391,10 +371,10 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     }
     float dielectricF0 = isWater ? 0.02037 : 0.04;
     float scPeak = max(surfaceColor.r, max(surfaceColor.g, surfaceColor.b));
-    float3 metalF0 = scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.84 / scPeak), 0.14, 0.96) : float3(0.80, 0.82, 0.86);
+    float3 metalF0 = scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.78 / scPeak), 0.10, 0.96) : float3(0.76, 0.78, 0.82);
     float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
     // Metallic-flake automotive paint basecoat tint for clearcoated car bodies.
-    float3 paintFlakeF0 = lerp(F0, max(surfaceColor * 0.55, float3(0.06, 0.06, 0.06)), clearCoat * (1.0 - metallic) * 0.48);
+    float3 paintFlakeF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.35);
 
 #ifdef XBOX_STAGE_IBL_BOUND
     StageIblData stageIblData = getStageIblCached();
@@ -407,23 +387,23 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     bool isNightCourse = false;
 #endif
     // 8-bit SDR night cubemaps and track buffers stay artificially bright for visibility
-    // while car diffuse drops 5-10x at night; expand bright sky/sun/studio highlights into
-    // real HDR radiance during daytime/showrooms while keeping night lacquer controlled.
+    // while car diffuse drops 5-10x at night; scale course environment & SSR reflections
+    // with daylight energy so night cars keep natural dark lacquer instead of chrome mirrors.
 #ifdef XBOX_STAGE_IBL_BOUND
     float sunStrS1 = sqrt(max(stageIblData.sunStrength, 0.0));
     float courseEnvScale = isCourseStage
-        ? (isNightCourse ? 0.28 : lerp(0.55, 1.15, sunStrS1 * sqrt(sunStrS1)))
-        : 1.15;
+        ? (isNightCourse ? 0.24 : lerp(0.45, 1.0, sunStrS1 * sqrt(sunStrS1)))
+        : 1.0;
     float envHotBoost = isCourseStage
-        ? (isNightCourse ? 0.85 : lerp(1.1, 3.6, stageIblData.sunStrength))
-        : 4.5;
+        ? (isNightCourse ? 0.0 : lerp(0.15, 0.65, stageIblData.sunStrength))
+        : 0.65;
     float hiEnvScale = isCourseStage
-        ? (isNightCourse ? 0.22 : lerp(0.55, 1.35, stageIblData.sunStrength))
-        : 1.50;
+        ? (isNightCourse ? 0.14 : lerp(0.35, 1.0, stageIblData.sunStrength))
+        : 1.0;
 #else
-    float courseEnvScale = 1.15;
-    float envHotBoost = 4.0;
-    float hiEnvScale = 1.40;
+    float courseEnvScale = 1.0;
+    float envHotBoost = 0.65;
+    float hiEnvScale = 1.0;
 #endif
 
     float3 envBaseLin = hasEnv ? decodeSRGBFast(envCube) : 0;
@@ -479,15 +459,15 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         {
             // Use authoritative un-premultiplied stage sun specular/diffuse so dark car paint
             // or night courses never get a fake bright warm-yellow specular floor.
-            float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.78);
-            float stageScale = lerp(stageIblIsNight(stageIblData) ? 0.14 : 0.35, 2.20, stageIblData.sunStrength);
-            specLight = max(authSpecLin * 2.1, stageSpecBase * stageScale);
+            float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.72);
+            float stageScale = lerp(stageIblIsNight(stageIblData) ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
+            specLight = max(authSpecLin * 1.8, stageSpecBase * stageScale);
         }
         else
 #endif
         {
-            float sunScale = (!positional && i == 0u) ? clamp(max(rawDiffMax * 1.5, envLuma * 2.4), 0.50, 2.8) : rawDiffMax * 0.75;
-            specLight = isScenery ? max(authSpecLin * 1.4, rawDiffLin * 0.65) : max(authSpecLin * 2.0, float3(1.0, 0.95, 0.88) * sunScale * 1.65);
+            float sunScale = (!positional && i == 0u) ? clamp(max(rawDiffMax * 1.4, envLuma * 2.2), 0.45, 2.4) : rawDiffMax * 0.7;
+            specLight = isScenery ? max(authSpecLin * 1.4, rawDiffLin * 0.65) : max(authSpecLin * 1.8, float3(1.0, 0.95, 0.88) * sunScale * 1.45);
         }
 
         float3 H = unitVector(V + L);
@@ -497,13 +477,13 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float coatF = clearCoat * fresnel(VoH, 0.04).r;
         float coatTrans = (1.0 - coatF) * (1.0 - coatF);
 
-        // Compensate Xbox gamma-authored car lights so painted bodywork stays lush and vibrant in linear PBR.
-        directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.58) * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
+        // Preserve rich diffuse contrast in linear light; metals rely on specular + IBL.
+        directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.25) * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
         indirectAmb += attenuation * lightAmbLin;
         if (NoL > 0)
         {
             float3 lobe = microfacet(NoV, NoL, NoH, rough) * F * coatTrans;
-            if (coatF > 0) lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF * 2.10;
+            if (coatF > 0) lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF * 1.35;
             directSpec += attenuation * lobe * NoL * 3.14159265359 * specLight;
         }
     }
@@ -527,9 +507,9 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float nUp = saturate(dot(N, worldUpVec) * 0.5 + 0.5);
         float3 nSky = evalStageHemisphereIbl(stageIblData, N);
         float nSkyL = dot(nSky, float3(0.2126, 0.7152, 0.0722));
-        float3 skyChroma = nSkyL > 0.008 ? clamp(nSky / nSkyL, 0.74, 1.32) : float3(1.0, 1.0, 1.0);
-        // Upward-facing hood/roof catch live sky hue & brightness; shaded lower curves keep rich paint saturation.
-        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.84, 1.38, smoothstep(0.12, 0.85, nUp)) * lerp(float3(1, 1, 1), skyChroma, 0.22 * stageIblData.liveValid);
+        float3 skyChroma = nSkyL > 0.008 ? clamp(nSky / nSkyL, 0.72, 1.35) : float3(1.0, 1.0, 1.0);
+        // Upward-facing hood/roof catch live sky hue & brightness; downward rocker panels fall into ground bounce.
+        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.68, 1.24, smoothstep(0.15, 0.85, nUp)) * lerp(float3(1, 1, 1), skyChroma, 0.25 * stageIblData.liveValid);
         hemiSpecIbl = evalStageHemisphereIbl(stageIblData, R);
         float iblBrightness = max(stageIblData.skyLuma, stageIblData.horizonLuma);
         sceneLightScale = clamp(max(iblBrightness * 1.6, lerp(0.18, 0.90, stageIblData.sunStrength)), 0.16, 1.05);
@@ -543,47 +523,30 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float3 groundTint = skyTint * 0.45;
         float3 horizonBand = skyTint * 1.25;
         float nUp = saturate(N.y * 0.5 + 0.5);
-        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.84, 1.38, smoothstep(0.12, 0.85, nUp));
+        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.68, 1.24, smoothstep(0.15, 0.85, nUp));
         float rUp = saturate(R.y * 0.5 + 0.5);
         hemiSpecIbl = lerp(groundTint, lerp(horizonBand, skyTint * 1.15, smoothstep(0.45, 0.95, rUp)), smoothstep(0.22, 0.52, rUp));
         sceneLightScale = clamp(max(envLuma * 1.8, 0.50), 0.35, 1.0);
     }
     float baseReflOcc = max(baseBrdf.r, max(baseBrdf.g, baseBrdf.b)) * (1.0 - clearCoat * 0.85);
-    float carAmbGain = isScenery ? 1.0 : lerp(1.52, 1.0, metallic);
-    float3 ambientDiffuse = (baseAmb * texLin + indirectAmb) * carAmbGain * diffuseIblMod * lerp(1.0, 0.52, metallic) * (1.0 - baseReflOcc * 0.65) * coatTrans_v;
-    // Soft sky-hemisphere basecoat fill on painted bodywork so dark colors (racing green, navy) stay rich & vivid.
-#ifdef XBOX_STAGE_IBL_BOUND
-    if (hasStageIbl && !isScenery && !isGlass && !isNightCourse)
-    {
-        float skyLiftW = (isCourseStage ? 0.22 : 0.12) * (1.0 - metallic);
-        ambientDiffuse += surfaceColor * evalStageHemisphereIbl(stageIblData, N) * skyLiftW;
-    }
-#else
-    if (!isScenery && !isGlass)
-    {
-        ambientDiffuse += surfaceColor * hemiSpecIbl * (0.14 * (1.0 - metallic));
-    }
-#endif
+    float3 ambientDiffuse = (baseAmb * texLin + indirectAmb) * diffuseIblMod * lerp(1.0, 0.35, metallic) * (1.0 - baseReflOcc) * coatTrans_v;
 
     float3 envRefl = 0;
     float3 ssrWeightRgb = 0;
     if (hasEnv)
     {
-        float3 hiRawLin = decodeSRGBFast(hiCube);
-        float hiLuma = dot(hiRawLin, float3(0.2126, 0.7152, 0.0722));
-        float hiHot = smoothstep(0.54, 1.0, hiLuma);
-        float3 hiLin = hiRawLin * (1.0 + 3.2 * hiHot * hiHot);
+        float3 hiLin = decodeSRGBFast(hiCube);
         bool coatedPaint = clearCoat > 0.05 && metallic < 0.5 && !isGlass;
         if (coatedPaint)
         {
-            // Pure physical dielectric Fresnel clearcoat: straight-on views reveal deep saturated
-            // paint basecoat, while curved rooflines/shoulders/fenders mirror crisp HDR sky ribbons.
-            float sharpCoatW = saturate(coatBrdf * 1.25 * courseEnvScale);
+            // Automotive clearcoat: physical dielectric Fresnel curve scaled by stage illumination,
+            // plus soft tinted metallic-flake sheen from smooth hemisphere IBL underneath.
+            float sharpCoatW = saturate(coatBrdf * 1.15 * courseEnvScale);
             float3 coatRefl = envLin * sharpCoatW;
-            float3 softBaseIbl = hasStageIbl ? hemiSpecIbl : hemiSpecIbl * max(envLuma * 1.5, 0.30);
-            float3 baseRefl = softBaseIbl * baseBrdf * lerp(float3(1.0, 1.0, 1.0), max(surfaceColor * 1.4, float3(0.15, 0.15, 0.15)), 0.65) * coatTrans_v * lerp(0.55, 0.18, rough) * envMask * lerp(0.50, 1.20, courseEnvScale);
-            // Specular highlight cubemap accent for crisp studio lamps & sun streaks on lacquer.
-            float3 hiRefl = hiLin * (sharpCoatW * 0.75 + clearCoat * 0.016 * hiEnvScale) * hiEnvScale;
+            float3 softBaseIbl = hasStageIbl ? hemiSpecIbl : hemiSpecIbl * max(envLuma * 1.4, 0.25);
+            float3 baseRefl = softBaseIbl * baseBrdf * coatTrans_v * lerp(0.32, 0.10, rough) * envMask * lerp(0.35, 1.0, courseEnvScale);
+            // Specular highlight cubemap accent for studio lamps / sky glints on lacquer.
+            float3 hiRefl = hiLin * (sharpCoatW * 0.55 + clearCoat * 0.04 * hiEnvScale) * hiEnvScale;
             envRefl = baseRefl + coatRefl + hiRefl;
             ssrWeightRgb = float3(sharpCoatW, sharpCoatW, sharpCoatW);
         }
@@ -591,47 +554,41 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         {
             // Bare metal / chrome / glass / trim: sharp cubemap fades smoothly into hemisphere IBL with roughness.
             float nonPaintScale = isCourseStage
-                ? (isNightCourse ? (metallic > 0.5 ? 0.40 : 0.30) : lerp(0.58, 1.15, courseEnvScale))
-                : 1.15;
-            float roughBlend = saturate(rough * rough * 1.35);
-            float3 baseIbl = lerp(envLin, hemiSpecIbl * max(envLuma * 1.6, hasStageIbl ? 0.30 : 0.40), roughBlend);
-            float baseEnvStrength = lerp(1.10, 0.42, rough * rough) * envMask * (isGlass ? 1.40 : 1.0) * nonPaintScale;
+                ? (isNightCourse ? (metallic > 0.5 ? 0.36 : 0.28) : lerp(0.50, 1.0, courseEnvScale))
+                : 1.0;
+            float roughBlend = saturate(rough * rough * 1.4);
+            float3 baseIbl = lerp(envLin, hemiSpecIbl * max(envLuma * 1.5, hasStageIbl ? 0.25 : 0.35), roughBlend);
+            float baseEnvStrength = lerp(1.0, 0.35, rough * rough) * envMask * (isGlass ? 1.25 : 1.0) * nonPaintScale;
             float3 baseRefl = baseIbl * baseBrdf * coatTrans_v * baseEnvStrength;
             float3 coatRefl = envLin * coatBrdf * nonPaintScale;
-            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.55 + coatBrdf * 0.55 * nonPaintScale) * (isGlass ? 1.05 : 0.70) * hiEnvScale;
+            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.45 + coatBrdf * 0.45 * nonPaintScale) * (isGlass ? 0.85 : 0.55) * hiEnvScale;
             envRefl = baseRefl + coatRefl + hiRefl;
             ssrWeightRgb = saturate(baseBrdf * coatTrans_v * baseEnvStrength * (1.0 - roughBlend) + coatBrdf * nonPaintScale);
         }
     }
     else
     {
-        // Energy-conserving outdoor/studio hemisphere IBL for non-cubemapped parts:
-        // rough matte rubber stays deep matte while machined alloy rims and chrome gleam brightly.
-        float roughAtten = pow(1.0 - saturate(rough), isScenery ? 2.0 : 1.5);
-        float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.35 : 1.25) : max(sceneLightScale * 1.25, 0.65);
+        // Energy-conserving outdoor sky-ground hemisphere IBL for non-cubemapped parts:
+        // rough matte rubber/asphalt/concrete stay rich matte while alloy rims and chrome gleam.
+        float roughAtten = pow(1.0 - saturate(rough), isScenery ? 2.2 : 1.8);
+        float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.30 : 1.0) : sceneLightScale;
         if (isScenery && !isGlass && !isWater)
         {
             float localLit = dot(baseAmb * texLin + indirectAmb + directDiffuse, float3(0.2126, 0.7152, 0.0722));
             float skyVis = smoothstep(0.008, 0.09, localLit) * lerp(0.25, 1.0, saturate(dot(N, worldUpVec) * 0.5 + 0.5));
 #ifdef XBOX_STAGE_IBL_BOUND
-            float stageGate = hasStageIbl ? (stageIblIsNight(stageIblData) ? 0.18 : lerp(0.35, 0.85, stageIblData.sunStrength)) : 0.60;
+            float stageGate = hasStageIbl ? (stageIblIsNight(stageIblData) ? 0.18 : lerp(0.30, 0.75, stageIblData.sunStrength)) : 0.55;
 #else
-            float stageGate = 0.60;
+            float stageGate = 0.55;
 #endif
             iblScale *= skyVis * stageGate;
         }
         float baseEnvStrength = (isScenery && metallic < 0.2 && !isGlass && !isWater)
-            ? lerp(0.0, 0.55, roughAtten) * iblScale
-            : lerp(0.04, 1.15, roughAtten) * iblScale;
+            ? lerp(0.0, 0.45, roughAtten) * iblScale
+            : lerp(0.025, 0.85, roughAtten) * iblScale;
         float3 baseW = baseBrdf * coatTrans_v * baseEnvStrength;
-        float coatW = coatBrdf * iblScale * 1.15;
+        float coatW = coatBrdf * iblScale;
         envRefl = hemiSpecIbl * (baseW + coatW);
-        if (isWheelAtlas && metallic > 0.15)
-        {
-            // Bright machined-rim studio/sky sheen so alloy spokes pop instead of turning dark grey.
-            float rimHighlight = pow(saturate(dot(R, worldUpVec) * 0.5 + 0.5), 2.0);
-            envRefl += surfaceColor * lerp(0.18, 0.52, rimHighlight) * metallic * iblScale;
-        }
         bool allowSsrLit = !isScenery || isGlass || isWater || (metallic > 0.5 && rough < 0.35);
         ssrWeightRgb = allowSsrLit ? (baseW * (1.0 - saturate(rough * rough * 1.4)) + coatW) : float3(0, 0, 0);
     }
@@ -646,15 +603,15 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     return totalLin;
 }
 
-// Upgrades unlit baked track & showroom surfaces with world-locked procedural micro-detail,
-// true directional sun/sky sculptural relighting, sunlit grazing asphalt sheen, and
-// energy-conserving IBL/SSR scaled by surface roughness and lighting visibility.
-float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV, float3 fogRgb)
+// Preserves baked diffuse lighting on unlit course surfaces while adding subtle bounded
+// micro-normal relief, physically rough GGX sun response, and energy-conserving IBL/SSR
+// only where the material roughness and surface visibility physically warrant it.
+float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb)
 {
     float3 bakedLin = decodeSRGBFast(baseRgb);
     float dist = length(eyePos);
     // Smoothly fade out toward distant scenery so skybox domes and horizon backdrops stay untouched.
-    float distFade = 1.0 - smoothstep(140.0, 260.0, dist);
+    float distFade = 1.0 - smoothstep(110.0, 240.0, dist);
     if (distFade <= 0.001) return bakedLin;
 
     float3 V = unitVector(-eyePos);
@@ -667,53 +624,22 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
     bool isWater = (lightingOptions.x & 512u) != 0u;
     bool isAsphalt = (lightingOptions.x & 1024u) != 0u;
     bool smoothSurface = isGlass || isWater;
-    float rough = clamp(pbr.x, 0.05, 0.96);
+    float rough = clamp(pbr.x, 0.06, 0.96);
     float metallic = pbr.y;
 
     float NoV_flat = max(dot(N_flat, V), 0.001);
-    float texLuma = dot(decodeSRGBFast(saturate(texRgb)), float3(0.2126, 0.7152, 0.0722));
 
-    // Dual-scale world-locked UV micro-noise (mip-attenuated via fwidth so zero shimmering).
-    float2 uvFw = fwidth(surfUV);
-    float uvRate = max(uvFw.x, uvFw.y);
-    float macroFade = 1.0 - smoothstep(0.035, 0.18, uvRate);
-    float microFade = 1.0 - smoothstep(0.008, 0.055, uvRate);
-    float macroNoise = 0.60 * procValueNoise(surfUV * (isAsphalt ? 3.5 : 4.5)) + 0.40 * procValueNoise(surfUV * (isAsphalt ? 11.0 : 12.0));
-    float fineNoise = 0.55 * procValueNoise(surfUV * (isAsphalt ? 56.0 : 34.0)) + 0.45 * procValueNoise(surfUV * (isAsphalt ? 128.0 : 72.0));
-
-    // Subtle procedural detail modulation (100% UV-locked) adds crisp high-frequency asphalt
-    // aggregate & concrete grit over low-res 2002 textures, fading cleanly into the distance.
-    float detailAlbedo = 1.0;
-    if (isAsphalt)
-    {
-        float aggregate = saturate(0.55 * macroNoise + 0.45 * fineNoise);
-        float texVar = smoothstep(0.04, 0.30, texLuma);
-        rough = lerp(0.24, 0.72, saturate(aggregate * 0.70 + texVar * 0.30));
-        float wearMod = 1.0 + (macroNoise - 0.5) * 0.16 * macroFade;
-        float gritMod = 1.0 + (fineNoise - 0.5) * 0.16 * microFade;
-        detailAlbedo = wearMod * gritMod;
-    }
-    else if (isGlass && !isWater && rough <= 0.14)
-    {
-        // Showroom tile floor: dark grout seams drop to matte while polished tiles stay crisp.
-        float groutMask = 1.0 - smoothstep(0.015, 0.075, texLuma);
-        rough = lerp(max(rough, 0.05) + (macroNoise - 0.5) * 0.03 * microFade, 0.58, groutMask);
-    }
-    else if (!smoothSurface && metallic < 0.2)
-    {
-        rough = clamp(rough - 0.14 + (macroNoise - 0.5) * 0.20 * macroFade, 0.48, 0.90);
-        detailAlbedo = 1.0 + (fineNoise - 0.5) * 0.11 * microFade;
-    }
-
-    // Mikkelsen texture-luminance relief + UV-locked procedural micro-grain normal perturbation.
+    // Bounded, subtle Mikkelsen micro-normal relief from authored texture luminance.
+    // Saturating the world-space gradient prevents low-res Xbox texel steps and painted
+    // sponsor logos/road lines from turning flat tarmac or concrete walls into glossy blisters.
     float3 N = N_flat;
     if (!smoothSurface)
     {
-        float detailHeight = texLuma + (isAsphalt ? 0.28 : 0.16) * (fineNoise - 0.5) * microFade;
-        float dLdx = ddx(detailHeight), dLdy = ddy(detailHeight);
-        float bumpFade = (1.0 - smoothstep(20.0, 90.0, dist)) * smoothstep(0.04, 0.28, NoV_flat);
+        float bumpFade = (1.0 - smoothstep(12.0, 55.0, dist)) * smoothstep(0.08, 0.35, NoV_flat);
         if (bumpFade > 0.001)
         {
+            float texLuma = dot(decodeSRGBFast(saturate(texRgb)), float3(0.2126, 0.7152, 0.0722));
+            float dLdx = ddx(texLuma), dLdy = ddy(texLuma);
             float3 r1 = cross(dPdy, N_flat), r2 = cross(N_flat, dPdx);
             float det = dot(dPdx, r1);
             float absDet = abs(det);
@@ -723,8 +649,8 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
                 float gMag = length(grad);
                 if (gMag > 1e-5)
                 {
-                    float gBounded = gMag / (1.0 + gMag * 0.95);
-                    float bumpStrength = (isAsphalt ? 0.55 : lerp(0.24, 0.36, saturate(rough))) * bumpFade;
+                    float gBounded = gMag / (1.0 + gMag * 1.5);
+                    float bumpStrength = (isAsphalt ? 0.14 : lerp(0.08, 0.14, saturate(rough))) * bumpFade;
                     N = unitVector(N_flat - (bumpStrength * gBounded / gMag) * grad);
                 }
             }
@@ -732,16 +658,16 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
     }
 
     float NoV = max(dot(N, V), 0.001);
-    float dielectricF0 = isWater ? 0.02037 : (isAsphalt ? 0.045 : 0.04);
+    float dielectricF0 = isWater ? 0.02037 : 0.04;
     float bPeak = max(bakedLin.r, max(bakedLin.g, bakedLin.b));
-    float3 metalF0 = bPeak > 0.015 ? clamp(bakedLin * max(1.0, 0.78 / bPeak), 0.14, 0.94) : float3(0.65, 0.68, 0.72);
+    float3 metalF0 = bPeak > 0.015 ? clamp(bakedLin * max(1.0, 0.75 / bPeak), 0.12, 0.94) : float3(0.62, 0.64, 0.68);
     float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
 
     float bakedLuma = dot(bakedLin, float3(0.2126, 0.7152, 0.0722));
-    float bakedVis = smoothstep(0.012, 0.10, bakedLuma);
+    float bakedVis = smoothstep(0.015, 0.12, bakedLuma);
 
-    // Macro directional sun/sky sculptural relighting + micro-normal relief + GGX sun sheen.
-    float3 relightTint = float3(1.0, 1.0, 1.0);
+    // Directional sun micro-normal shading relief + GGX specular from Bank 0 scenery lighting.
+    float microRelief = 1.0;
     float3 specAdd = 0;
 #ifdef XBOX_STAGE_IBL_BOUND
     StageIblData stageIblData = getStageIblCached();
@@ -750,13 +676,6 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
 #else
     bool hasStageIbl = false;
     bool isNightStage = false;
-#endif
-    float3 worldUp = float3(0, 1, 0);
-#ifdef XBOX_STAGE_IBL_BOUND
-    if (hasStageIbl)
-    {
-        worldUp = stageIblData.viewUpEye;
-    }
 #endif
     float3 sunDirVec = eyePosition.xyz;
     float sunActive = eyePosition.w;
@@ -769,48 +688,17 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
     {
         sunDirVec = stageIblData.sunEyeDir;
         sunActive = stageIblData.directShare;
-        if (!isNightStage && stageIblData.sunStrength > 0.05)
-        {
-            sunLin = max(sunLin, stageIblData.sunDiffuseLin * stageIblData.sunStrength);
-        }
     }
 #endif
     if (sunActive > 0 && sceneryStrength > 0.005)
     {
         float3 L = unitVector(sunDirVec);
-        float NoL_raw = dot(N_flat, L);
-        float NoL_flat = saturate(NoL_raw);
+        float NoL_flat = saturate(dot(N_flat, L));
         float NoL = saturate(dot(N, L));
-
         if (!smoothSurface)
         {
-            // Give flat unlit track walls, barriers, curbs, and terrain unmistakable 3D directional
-            // warm sunlight vs. cool sky-shaded faces instead of uniform 2002 flat vertex shading.
-            float dirWeight = (isNightStage ? 0.15 : 1.0) * sceneryStrength * saturate(sunActive * 1.4);
-            float upDot = dot(N_flat, worldUp);
-            float verticalness = 1.0 - smoothstep(0.65, 0.94, abs(upDot));
-            float sunWarmAmt = smoothstep(0.12, 0.82, NoL_flat) * lerp(0.14, 0.34, verticalness);
-            float shadowCoolAmt = smoothstep(0.28, -0.42, NoL_raw) * lerp(0.12, 0.34, verticalness);
-            float underRoof = smoothstep(-0.10, -0.75, upDot);
-
-            float3 sunChroma = float3(1.10, 1.02, 0.88);
-            float3 skyChroma = float3(0.76, 0.90, 1.24);
-#ifdef XBOX_STAGE_IBL_BOUND
-            if (hasStageIbl && stageIblData.liveValid > 0.05)
-            {
-                float sL = dot(stageIblData.sunDiffuseLin, float3(0.2126, 0.7152, 0.0722));
-                if (sL > 0.01) sunChroma = clamp(stageIblData.sunDiffuseLin / sL, 0.80, 1.22) * float3(1.03, 1.01, 0.95);
-                float zL = dot(stageIblData.skyZenith, float3(0.2126, 0.7152, 0.0722));
-                if (zL > 0.01) skyChroma = clamp(stageIblData.skyZenith / zL, 0.72, 1.32) * float3(0.92, 0.98, 1.12);
-            }
-#endif
-            float3 macroMod = lerp(float3(1.0, 1.0, 1.0), sunChroma * (1.0 + sunWarmAmt), dirWeight * saturate(NoL_flat * 1.20));
-            macroMod *= lerp(float3(1.0, 1.0, 1.0), skyChroma * (1.0 - shadowCoolAmt), dirWeight * smoothstep(0.32, -0.35, NoL_raw));
-            macroMod *= lerp(1.0, 0.72, underRoof * dirWeight);
-
-            float reliefGain = (isAsphalt ? 0.95 : 0.72) * sceneryStrength;
-            float microRelief = clamp(1.0 + reliefGain * (NoL - NoL_flat), 0.68, 1.32);
-            relightTint = macroMod * microRelief * detailAlbedo;
+            float reliefGain = (isAsphalt ? 0.45 : 0.35) * sceneryStrength;
+            microRelief = clamp(1.0 + reliefGain * (NoL - NoL_flat), 0.88, 1.12);
         }
 
         if (NoL > 0)
@@ -819,24 +707,23 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
             float NoH = saturate(dot(N, H));
             float VoH = saturate(dot(V, H));
             float3 F = fresnel(VoH, F0);
-            float specRough = isAsphalt ? max(rough * 0.82, 0.22) : rough;
-            float specRoughAtten = smoothSurface ? 1.35 : (isAsphalt ? lerp(0.95, 1.85, pow(1.0 - NoV, 1.8)) : lerp(pow(1.0 - rough, 1.1), 1.0, metallic));
-            float specEnergy = isAsphalt ? 4.00 : (smoothSurface ? 1.60 : 1.35);
-            specAdd = microfacet(NoV, NoL, NoH, specRough) * F * NoL * 3.14159265359 * sunLin * specRoughAtten * specEnergy * lerp(0.18, 1.0, bakedVis);
+            float specRoughAtten = smoothSurface ? 1.0 : lerp(pow(1.0 - rough, 1.2), 1.0, metallic);
+            specAdd = microfacet(NoV, NoL, NoH, rough) * F * NoL * 3.14159265359 * sunLin * specRoughAtten * lerp(0.15, 1.0, bakedVis);
         }
     }
 
-    // Physical split-sum environment BRDF on geometric/perturbed normal:
-    // Dry worn asphalt picks up sunlit grazing sky sheen ahead of the car; polished showroom
-    // floors and glass gleam crisply; vertical rough barriers stay clean and matte.
-    float3 envN = isAsphalt ? normalize(lerp(N_flat, N, 0.50)) : N_flat;
-    float envNoV = max(dot(envN, V), 0.001);
-    float3 envBrdf = envBrdfApprox(envNoV, rough, F0);
-    float3 R = reflect(-V, envN);
+    // Physical split-sum environment BRDF on smooth geometric normal N_flat.
+    // Baked unlit Xbox surfaces already contain diffuse sky ambient, so matte dielectrics
+    // (dry asphalt rough=0.94, concrete 0.85, stone 0.82) attenuate strongly with roughness
+    // and stay dark under shadowed overhangs or at night; glass, water, and polished floors gleam.
+    float3 envBrdf = envBrdfApprox(NoV_flat, rough, F0);
+    float3 R = reflect(-V, N_flat);
     float3 envSky;
+    float3 worldUp = float3(0, 1, 0);
 #ifdef XBOX_STAGE_IBL_BOUND
     if (hasStageIbl)
     {
+        worldUp = stageIblData.viewUpEye;
         envSky = evalStageHemisphereIbl(stageIblData, R);
     }
     else
@@ -852,28 +739,20 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float2 surfUV
     float envScale;
     if (smoothSurface)
     {
-        envScale = 1.45;
-    }
-    else if (isAsphalt)
-    {
-        // Grazing sky sheen across sunlit tarmac — crisp modern racing look without wet mirrors.
-        float skyFacing = saturate(dot(N_flat, worldUp));
-        float nightGate = isNightStage ? 0.16 : lerp(0.48, 1.0, sceneryStrength);
-        float grazing = pow(1.0 - envNoV, 2.0);
-        envScale = lerp(0.24, 1.30, grazing) * (1.0 - rough * 0.45) * bakedVis * skyFacing * nightGate;
+        envScale = 1.25;
     }
     else
     {
         float skyFacing = lerp(0.20, 1.0, saturate(dot(N_flat, worldUp) * 0.5 + 0.5));
         float nightGate = isNightStage ? 0.20 : lerp(0.45, 1.0, sceneryStrength);
-        float roughDielectric = pow(1.0 - rough, 1.8) * 0.58;
-        float roughMetal = pow(1.0 - rough, 1.5) * 0.78;
+        float roughDielectric = pow(1.0 - rough, 2.2) * 0.55;
+        float roughMetal = pow(1.0 - rough, 1.6) * 0.70;
         envScale = lerp(roughDielectric, roughMetal, metallic) * bakedVis * skyFacing * nightGate;
     }
 
     float3 envSheen = envSky * envBrdf * envScale;
-    float3 shadedLin = max(bakedLin * relightTint * (1.0 - metallic * 0.25) + envSheen + specAdd, 0);
-    gPbrSpecOut = float4(max((envSheen + specAdd * 0.45) * distFade, 0), max(rough, 0.04));
+    float3 shadedLin = max(bakedLin * microRelief * (1.0 - metallic * 0.25) + envSheen + specAdd, 0);
+    gPbrSpecOut = float4(max((envSheen + specAdd * 0.35) * distFade, 0), max(rough, 0.04));
     bool allowSsrUnlit = smoothSurface || (metallic > 0.5 && rough < 0.35);
     float ssrWeightUnlit = allowSsrUnlit ? saturate(max(envBrdf.r, max(envBrdf.g, envBrdf.b)) * envScale * distFade) : 0.0;
     gSsrSurfaceOut = float4(encodeOctNormal(N_flat), ssrWeightUnlit, max(rough, 0.04));

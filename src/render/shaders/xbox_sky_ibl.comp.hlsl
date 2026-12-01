@@ -46,8 +46,8 @@ float3 decodeEnvSample(float3 sdr)
 {
     float3 lin = decodeSRGB(saturate(sdr));
     float l = iblLuma(lin);
-    // Inverse-SDR expansion for bright sky/sun/lamp highlights in RGB565 cubemaps.
-    return lin * (1.0 + 1.85 * l * l);
+    // Gentle inverse-SDR expansion for bright sun/horizon highlights in RGB565 cubemaps.
+    return lin * (1.0 + 0.95 * l * l);
 }
 
 [numthreads(64, 1, 1)]

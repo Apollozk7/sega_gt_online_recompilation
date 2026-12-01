@@ -796,7 +796,7 @@ bool ask_user_to_update(const ReleaseInfo& release)
     {
         update_sub += L" (" + format_megabytes(release.asset_size) + L")";
     }
-    update_sub += L", launches it, and removes the old file";
+    update_sub += L", updates in place, and relaunches";
 
     const std::wstring update_btn_text = L"Update Now\n" + update_sub;
     const std::wstring later_btn_text = L"Later\nKeep using v" SGT_VERSION_WIDE L" for now";
@@ -1080,17 +1080,6 @@ bool download_with_progress(const ReleaseInfo& release, const fs::path& temp_pat
     return state.ok.load(std::memory_order_acquire);
 }
 
-std::wstring sanitize_filename(const std::string& raw)
-{
-    const fs::path p = fs::path(utf8_to_wide(raw)).filename();
-    const std::wstring name = p.wstring();
-    if (name.empty() || name == L"." || name == L".." || !ends_with_ci(wide_to_utf8(name), ".exe"))
-    {
-        return L"sega_gt_online_new.exe";
-    }
-    return name;
-}
-
 bool paths_equal_ci(const fs::path& a, const fs::path& b)
 {
     return _wcsicmp(a.lexically_normal().c_str(), b.lexically_normal().c_str()) == 0;
@@ -1104,8 +1093,8 @@ void install_and_relaunch(const ReleaseInfo& release)
         return;
     }
     const fs::path dir = current_exe.parent_path();
-    const std::wstring target_name = sanitize_filename(release.asset_name);
-    const fs::path final_exe = dir / target_name;
+    const std::wstring target_name = current_exe.filename().wstring();
+    const fs::path final_exe = current_exe;
     const fs::path temp_exe = dir / (target_name + L".sgt_update.tmp");
 
     std::wstring error;
@@ -1118,24 +1107,21 @@ void install_and_relaunch(const ReleaseInfo& release)
         return;
     }
 
-    fs::path old_to_delete = current_exe;
-    if (paths_equal_ci(current_exe, final_exe))
+    // Windows permits renaming a running executable so the new one can claim its exact filename,
+    // preserving Steam shortcuts and any custom filename the player chose.
+    const fs::path displaced = dir / (target_name + L".sgt_update.old");
+    DeleteFileW(displaced.c_str());
+    if (!MoveFileExW(current_exe.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
-        // Windows permits renaming a running executable so the new one can claim its filename.
-        const fs::path displaced = dir / (target_name + L".old");
-        DeleteFileW(displaced.c_str());
-        if (!MoveFileExW(current_exe.c_str(), displaced.c_str(), MOVEFILE_REPLACE_EXISTING))
-        {
-            DeleteFileW(temp_exe.c_str());
-            MessageBoxW(nullptr, L"Could not replace the current executable.",
-                        L"Sega GT Online - Update Failed", MB_OK | MB_ICONWARNING);
-            return;
-        }
-        old_to_delete = displaced;
+        DeleteFileW(temp_exe.c_str());
+        MessageBoxW(nullptr, L"Could not replace the current executable.",
+                    L"Sega GT Online - Update Failed", MB_OK | MB_ICONWARNING);
+        return;
     }
 
     if (!MoveFileExW(temp_exe.c_str(), final_exe.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
+        MoveFileExW(displaced.c_str(), current_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
         DeleteFileW(temp_exe.c_str());
         MessageBoxW(nullptr, L"Could not finalize the downloaded update.",
                     L"Sega GT Online - Update Failed", MB_OK | MB_ICONWARNING);
@@ -1143,7 +1129,7 @@ void install_and_relaunch(const ReleaseInfo& release)
     }
 
     std::wstring cmdline = L"\"" + final_exe.wstring() + L"\" --cleanup-old \"" +
-                           old_to_delete.wstring() + L"\" --wait-pid " +
+                           displaced.wstring() + L"\" --wait-pid " +
                            std::to_wstring(GetCurrentProcessId());
     std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
     mutable_cmd.push_back(L'\0');
@@ -1255,7 +1241,7 @@ void finish_pending_update_cleanup(int argc, wchar_t** argv)
         }
     }
 
-    // Sweep any stale temporary update downloads in our folder.
+    // Sweep any stale temporary or displaced update files in our folder.
     const fs::path self = current_executable_path();
     if (!self.empty())
     {
@@ -1265,7 +1251,7 @@ void finish_pending_update_cleanup(int argc, wchar_t** argv)
             if (entry.is_regular_file(ec))
             {
                 const std::string name = wide_to_utf8(entry.path().filename().wstring());
-                if (ends_with_ci(name, ".sgt_update.tmp"))
+                if (ends_with_ci(name, ".sgt_update.tmp") || ends_with_ci(name, ".sgt_update.old"))
                 {
                     fs::remove(entry.path(), ec);
                 }

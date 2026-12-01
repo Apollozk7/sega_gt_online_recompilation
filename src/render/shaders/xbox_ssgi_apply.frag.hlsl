@@ -143,7 +143,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     // Soft highlight shoulder prevents blowing out already-bright sunlit surfaces while
     // letting bounce light cleanly warm and lift shadowed undersides, walls, and curbs.
     float linLum = dot(linColor, float3(0.2126, 0.7152, 0.0722));
-    float shoulder = 1.0 / (1.0 + linLum * 0.35);
+    float shoulder = 1.0 / (1.0 + linLum * 0.55);
 
     float3 diffuseBounce = estAlbedo * indirectIrr * (grid.w * diffuseShare * shoulder);
     float3 finalLin = max(linColor + max(diffuseBounce, 0), linColor);

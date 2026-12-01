@@ -102,7 +102,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 
 1. **Download once** from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** and place `sega_gt_online.exe` in any writable folder.
 2. **Select your own legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
-3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, launch the new executable, and automatically remove the old one.
+3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update `sega_gt_online.exe` in place, and relaunch.
 4. **Built-in crash reporter**: if the game ever crashes, it saves a `.dmp` + `.txt` crash report in `crashdumps/` and opens a 2-step dialog (**1. Open Crash Folder** / **2. Report Crash on GitHub**). Attach those files when opening an issue.
 5. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
 

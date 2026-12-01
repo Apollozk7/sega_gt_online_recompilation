@@ -4357,7 +4357,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect,
-                    {fuse_ao_ssgi ? 1.85f : 0.f, 0.f, 0.f, 0.f}};
+                    {fuse_ao_ssgi ? 1.15f : 0.f, 0.f, 0.f, 0.f}};
                 SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
             }
             else
@@ -4366,7 +4366,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 const std::array<float, 4> constants[]{
                     depth_image->second.projection,
                     focal,
-                    {float(ao_w), float(ao_h), float(w) / float(ao_w), 1.85f},
+                    {float(ao_w), float(ao_h), float(w) / float(ao_w), 1.15f},
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect};
@@ -4508,7 +4508,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_shadows.point_color,
                 frame_shadows.point_atten,
                 frame_shadows.point_proj,
-                {fuse_contact_ao ? ao_intensity : 0.f, fuse_contact_ssgi ? 1.85f : 0.f, ao_bent_normals ? 1.f : 0.f, ao_sun_share},
+                {fuse_contact_ao ? ao_intensity : 0.f, fuse_contact_ssgi ? 1.15f : 0.f, ao_bent_normals ? 1.f : 0.f, ao_sun_share},
                 {r_axis[1], u_axis[1], f_axis[1], ao_sun_share},
                 {ao_sun[0] * sx, ao_sun[1] * sy, ao_sun[2] * sz, 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));

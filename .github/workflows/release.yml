@@ -72,7 +72,7 @@ jobs:
             }
           }
           $nextTag = "v$nextVer"
-          $assetName = "sega_gt_online_${nextTag}.exe"
+          $assetName = "sega_gt_online.exe"
 
           if ($lastTag) {
             $commits = @(git log "${lastTag}..HEAD" --no-merges --pretty=format:"- %s (%h)")
@@ -93,7 +93,7 @@ jobs:
             "---",
             "",
             "### How to Install / Update",
-            "- **Already installed?** Just launch the app - it automatically detects **$nextTag**, downloads ``$assetName``, launches it, and removes the old executable.",
+            "- **Already installed?** Just launch the app - it automatically detects **$nextTag**, updates ``$assetName`` in place, and relaunches it.",
             "- **First time?** Download ``$assetName``, run it, and select your own European Sega GT Online Xbox ISO."
           )
           Set-Content -Path release_notes.md -Value ($lines -join "`n") -Encoding UTF8

@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
 Automatically bumps the version (v1.0 -> v1.1 -> v1.2...), builds the standalone
-sega_gt_online_vX.Y.exe with baked-in version metadata, authors bulleted release
+sega_gt_online.exe with baked-in version metadata, authors bulleted release
 notes from commits since the last tag, and publishes a GitHub Release.
 
 .EXAMPLE
@@ -43,7 +43,7 @@ else
     }
 }
 $nextTag = "v$nextVersion"
-$assetName = "sega_gt_online_${nextTag}.exe"
+$assetName = 'sega_gt_online.exe'
 
 # 2. Collect bulleted commits since the previous release tag.
 $hasCommits = $true
@@ -84,7 +84,7 @@ $commitsBlock
 ---
 
 ### How to Install / Update
-- **Already installed?** Just launch the app — it automatically detects **$nextTag**, downloads ``$assetName``, starts the new version, and deletes the old executable.
+- **Already installed?** Just launch the app — it automatically detects **$nextTag**, updates ``$assetName`` in place, and relaunches it.
 - **First time?** Download ``$assetName``, run it, and pick your own European Sega GT Online Xbox ISO.
 "@
 
