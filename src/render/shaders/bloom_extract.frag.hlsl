@@ -7,10 +7,11 @@ float3 decode(float3 x) { x = max(x, 0); return lerp(x/12.92, pow((x+.055)/1.055
 float3 extract(float3 color, float expScale)
 {
     color = (settings.w != 0 ? max(color, 0) : decode(color)) * expScale;
-    // Soft knee around SDR white; HDR energy above white remains in linear light.
+    // Soft knee above diffuse midtones so bright sunlit concrete and overcast skies
+    // stay crisp while sun glints, headlights, tail lights and studio lamps bloom cleanly.
     float brightness = max(color.r, max(color.g, color.b));
-    float knee = clamp(brightness - .5, 0, .4);
-    float excess = max(brightness - .7, knee * knee / .8);
+    float knee = clamp(brightness - .65, 0, .45);
+    float excess = max(brightness - .875, knee * knee / .9);
     return min(color, 16) * excess / max(brightness, 1e-5);
 }
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0

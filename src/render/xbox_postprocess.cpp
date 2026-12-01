@@ -3677,15 +3677,29 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         return pool[0];
     };
     struct Pass { SceneFilter* filter; bool enabled; const char* name; std::array<float, 4> params; unsigned w, h; unsigned samplers = 1; unsigned storage = 0; };
-    // Cap upward auto-exposure on night/dusk stages so dark scenes keep their authored mood
-    // instead of getting boosted +1 EV into twilight grey.
+    // Calibrate auto-exposure bounds per stage: allow pulling down overly bright daytime
+    // tracks to eliminate the washed-out Xbox look while preserving night/dusk mood and studio depth.
+    const bool is_dark_stage = stage_lighting.valid && (stage_lighting.is_night || stage_lighting.has_headlights);
+    // Continuous 0..1 shadow-protection weight: 0.0 on bright daytime/sunset courses,
+    // up to 0.70 on shadowed dusk/overcast courses (low Bank 0 scenery daylight),
+    // 1.0 on night/headlight stages, and 0.35 for studio/showroom interiors.
+    const float dark_stage_weight = !stage_lighting.valid ? 0.25f
+        : is_dark_stage ? 1.0f
+        : stage_lighting.from_course_table
+            ? std::clamp((0.55f - stage_lighting.scenery_strength) / 0.45f, 0.0f, 0.70f)
+            : 0.35f;
+    const float exposure_min = stage_lighting.valid
+        ? (is_dark_stage
+            ? 0.78f
+            : (stage_lighting.from_course_table ? 0.60f : 0.72f))
+        : 0.66f;
     const float exposure_max = stage_lighting.valid
-        ? (stage_lighting.is_night || stage_lighting.has_headlights
+        ? (is_dark_stage
             ? 1.05f
             : (stage_lighting.from_course_table
-                ? (1.05f + 0.30f * std::clamp(stage_lighting.sun_strength, 0.0f, 1.0f))
-                : 1.25f))
-        : 1.35f;
+                ? (1.02f + 0.08f * std::clamp(stage_lighting.sun_strength, 0.0f, 1.0f))
+                : 1.08f))
+        : 1.12f;
     const bool fuse_contact_ao = contact && ao && !check_geometry;
     const bool fuse_contact_ssgi = fuse_contact_ao && indirect;
     const bool fuse_ao_ssgi = !fuse_contact_ao && ao && indirect && !check_geometry;
@@ -3716,7 +3730,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&motion_neighbors, blur, "motion_neighbor", {}, tiles_w, tiles_h},
         {&camera_blur, blur, "xbox_camera_blur", {}, width, height, 4},
         {&percentile, use_exposure, "exposure_percentile", {}, 1, 1},
-        {&adapt, use_exposure, "exposure_adapt", {dt, float(history), .65f, exposure_max}, 1, 1, 2},
+        {&adapt, use_exposure, "exposure_adapt", {dt, float(history), exposure_min, exposure_max}, 1, 1, 2},
         // When GT7 tonemapping is active, fuse exposure + bloom composite directly into gt7_output
         // to eliminate two full-resolution RGBA16F passes and redundant sRGB round-trips.
         {&exposure_output, use_exposure && !use_tonemap, "exposure_output", {0, 0, 0, float(extended_pre_tonemap)}, width, height, 2},
@@ -4423,7 +4437,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const std::array<float, 4> grade_constants[]{
                 params,
-                {use_exposure ? 1.f : 0.f, use_bloom ? 1.f : 0.f, 0.f, 0.f}};
+                {use_exposure ? 1.f : 0.f, use_bloom ? 1.f : 0.f, dark_stage_weight, 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, grade_constants, sizeof(grade_constants));
         }
         else SDL_PushGPUFragmentUniformData(cmd, 0, params.data(), sizeof(params));
@@ -4526,7 +4540,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             };
             const float luminance = read_scalar(percentile.output);
             const float exposure = read_scalar(adapt.output);
-            const float target_exposure = std::clamp(.18f / std::exp2(luminance), .5f, 2.f);
+            const float target_exposure = std::clamp(.13f / std::exp2(luminance), exposure_min, exposure_max);
             if (!std::isfinite(exposure) || !std::isfinite(luminance) || std::abs(exposure - target_exposure) > .0001f)
                 throw std::runtime_error("Race camera cut retained the previous shot's exposure");
             log << "Exposure reset on camera switch " << previous_camera.mode << " -> " << current_camera.mode

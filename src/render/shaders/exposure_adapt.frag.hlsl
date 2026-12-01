@@ -6,7 +6,9 @@ SamplerState previousSampler:register(s1,space2);
 cbuffer Settings:register(b0,space3) { float4 settings; }
 float main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target0
 {
-    float target=clamp(log2(.18)-luminance.Load(int3(0,0,0)),log2(settings.z),log2(settings.w));
+    // Target photographic 13% reflected-light key (GT7-style grounded daylight exposure)
+    // rather than 18% which washes out bright asphalt and concrete on legacy Xbox stages.
+    float target=clamp(log2(.13)-luminance.Load(int3(0,0,0)),log2(settings.z),log2(settings.w));
     if(settings.y==0) return exp2(target);
     float old=log2(max(previous.Load(int3(0,0,0)),1e-5));
     // Adapt in exposure stops: faster on entering light, slower on entering shade.
