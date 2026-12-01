@@ -377,7 +377,8 @@ void XboxGraphics::refresh_sprite_offsets(Cpu& cpu)
     }();
     glyph_offsets.clear();
     prompt_offsets.clear();
-    greek_sprite_offsets.clear();
+    hd_sprite_offsets.clear();
+    sprite_offsets_refreshed = true;
     const auto record = [&](auto& offsets, unsigned id) {
         const auto slot = 0x5c3518 + 8 * id;
         if ((cpu.rd32(slot + 4) & 7) != 2) return;
@@ -390,11 +391,16 @@ void XboxGraphics::refresh_sprite_offsets(Cpu& cpu)
         for (unsigned id = 14532; id <= 14605; ++id)
             if (sgt::host::controller_art_bit(id)) record(prompt_offsets, id);
     if (greek_language)
-        for (unsigned id : sgt::greek::sprite_ids()) record(greek_sprite_offsets, id);
+        for (unsigned id : sgt::greek::sprite_ids()) record(hd_sprite_offsets, id);
     if (high_quality_fonts)
     {
+        for (unsigned id : sgt::greek::hd_sprite_ids())
+            if (!greek_language || !sgt::greek::sprite_text(id)) record(hd_sprite_offsets, id);
         for (unsigned id : glyph_ids)
-            if (!greek_language || !sgt::greek::sprite_text(id)) record(glyph_offsets, id);
+        {
+            const bool replaced = (greek_language && sgt::greek::sprite_text(id)) || sgt::greek::hd_sprite_text(id);
+            if (!replaced) record(glyph_offsets, id);
+        }
         // Also include dynamic fontpack.afs bitmap font atlases ([0x631e4c .. 0x631e50), D3DTexture* at font+0x38).
         const uint32_t begin = cpu.rd32(0x631e4c);
         const uint32_t end = cpu.rd32(0x631e50);
@@ -527,25 +533,29 @@ SDL_GPUTexture* XboxGraphics::upload_bgra_texture(const uint8_t* bgra, unsigned 
     return tex;
 }
 
-SDL_GPUTexture* XboxGraphics::greek_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height)
+SDL_GPUTexture* XboxGraphics::hd_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height)
 {
-    if (image.greek_sprite && image.greek_sprite_id == id) return image.greek_sprite;
-    if (image.greek_sprite)
-    {
-        SDL_ReleaseGPUTexture(device, image.greek_sprite);
-        image.greek_sprite = nullptr;
-        image.greek_sprite_id = 0;
-    }
-    const char16_t* text = sgt::greek::sprite_text(id);
+    const char16_t* greek_text = greek_language ? sgt::greek::sprite_text(id) : nullptr;
+    const bool use_greek = greek_text != nullptr;
+    const char16_t* text = use_greek ? greek_text : (high_quality_fonts ? sgt::greek::hd_sprite_text(id) : nullptr);
     if (!text) return image.texture;
+    if (image.hd_sprite && image.hd_sprite_id == id && image.hd_sprite_greek == use_greek) return image.hd_sprite;
+    if (image.hd_sprite)
+    {
+        SDL_ReleaseGPUTexture(device, image.hd_sprite);
+        image.hd_sprite = nullptr;
+        image.hd_sprite_id = 0;
+        image.hd_sprite_greek = false;
+    }
     const auto pixels = read_target(image.texture, width, height, true);
     std::vector<uint8_t> out_bgra;
     unsigned out_w = 0, out_h = 0;
     if (!sgt::greek::rasterize_sprite(text, width, height, pixels.data(), out_bgra, out_w, out_h))
         return image.texture;
-    image.greek_sprite = upload_bgra_texture(out_bgra.data(), out_w, out_h);
-    image.greek_sprite_id = id;
-    return image.greek_sprite;
+    image.hd_sprite = upload_bgra_texture(out_bgra.data(), out_w, out_h);
+    image.hd_sprite_id = id;
+    image.hd_sprite_greek = use_greek;
+    return image.hd_sprite;
 }
 
 SDL_GPUTexture* XboxGraphics::rasterized_glyph(SampledTexture& image, unsigned width, unsigned height)
@@ -620,12 +630,12 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
             if (it->second.gpu) return it->second.gpu;
         }
     }
-    unsigned greek_sprite_id = 0;
-    if (greek_language && !volume && width <= 1024 && height <= 1024)
+    unsigned hd_sprite_id = 0;
+    if ((greek_language || high_quality_fonts) && !volume && width <= 1024 && height <= 1024)
     {
-        if (greek_sprite_offsets.empty()) refresh_sprite_offsets(cpu);
-        if (const auto it = greek_sprite_offsets.find(unit.offset); it != greek_sprite_offsets.end())
-            greek_sprite_id = it->second;
+        if (!sprite_offsets_refreshed) refresh_sprite_offsets(cpu);
+        if (const auto it = hd_sprite_offsets.find(unit.offset); it != hd_sprite_offsets.end())
+            hd_sprite_id = it->second;
     }
     if (pitched && (!width || !height || unit.pitch < width * texel_bytes || unit.pitch % texel_bytes))
         cpu.stop(cpu.eip, "Xbox linear texture pitch or extent");
@@ -675,7 +685,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
                 ++profile_watched_images;
                 profile_watched_bytes += image.pixels.size();
             }
-            if (greek_sprite_id) return greek_sprite_texture(image, greek_sprite_id, width, height);
+            if (hd_sprite_id) return hd_sprite_texture(image, hd_sprite_id, width, height);
             return glyph ? rasterized_glyph(image, width, height) : image.texture;
         }
         const auto start = profile_end_ms ? SDL_GetTicksNS() : 0;
@@ -699,7 +709,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         }
         if (equal)
         {
-            if (greek_sprite_id) return greek_sprite_texture(image, greek_sprite_id, width, height);
+            if (hd_sprite_id) return hd_sprite_texture(image, hd_sprite_id, width, height);
             return glyph ? rasterized_glyph(image, width, height) : image.texture;
         }
     }
@@ -809,11 +819,12 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         SDL_ReleaseGPUTexture(device, image.glyph);
         image.glyph = nullptr;
     }
-    if (image.greek_sprite)
+    if (image.hd_sprite)
     {
-        SDL_ReleaseGPUTexture(device, image.greek_sprite);
-        image.greek_sprite = nullptr;
-        image.greek_sprite_id = 0;
+        SDL_ReleaseGPUTexture(device, image.hd_sprite);
+        image.hd_sprite = nullptr;
+        image.hd_sprite_id = 0;
+        image.hd_sprite_greek = false;
     }
     auto* pass = SDL_BeginGPUCopyPass(commands);
     if (!pass)
@@ -912,7 +923,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     std::memcpy(image.pixels.data(), source, bytes);
     image.write_protected = armed;
     image.validated_write = armed ? texture_write_epoch : 0;
-    if (greek_sprite_id) return greek_sprite_texture(image, greek_sprite_id, width, height);
+    if (hd_sprite_id) return hd_sprite_texture(image, hd_sprite_id, width, height);
     return glyph ? rasterized_glyph(image, width, height) : image.texture;
 }
 

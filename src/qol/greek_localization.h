@@ -26,9 +26,11 @@ uint32_t init_font_hook(Cpu& cpu, XboxGraphics* graphics, std::ostream& log);
 // Resets per-session cached guest font allocations (called when starting a new Xbox run).
 void reset_session_cache();
 
-// Greek UI text sprite replacement table and auto-styled 4x DirectWrite rasterizer.
+// Greek and HD English UI text sprite replacement tables and auto-styled 4x DirectWrite rasterizer.
 const char16_t* sprite_text(unsigned id);
 const std::vector<unsigned>& sprite_ids();
+const char16_t* hd_sprite_text(unsigned id);
+const std::vector<unsigned>& hd_sprite_ids();
 bool rasterize_sprite(const char16_t* text, unsigned src_w, unsigned src_h, const uint32_t* src_bgra,
                       std::vector<uint8_t>& out_bgra, unsigned& out_w, unsigned& out_h);
 bool rasterize_text_mask(const char16_t* text, float font_size, bool extra_bold,

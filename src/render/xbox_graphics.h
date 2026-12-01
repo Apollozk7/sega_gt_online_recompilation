@@ -658,8 +658,9 @@ class XboxGraphics
     {
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUTexture* glyph = nullptr;
-        SDL_GPUTexture* greek_sprite = nullptr;
-        unsigned greek_sprite_id = 0;
+        SDL_GPUTexture* hd_sprite = nullptr;
+        unsigned hd_sprite_id = 0;
+        bool hd_sprite_greek = false;
         std::vector<uint8_t> pixels;
         const uint8_t* source = nullptr;
         uint64_t mapping_revision = 0, validated_write = 0;
@@ -1053,7 +1054,8 @@ class XboxGraphics
     bool high_quality_fonts = false;
     std::map<uint32_t, unsigned> glyph_offsets;
     bool greek_language = false;
-    std::map<uint32_t, unsigned> greek_sprite_offsets;
+    bool sprite_offsets_refreshed = false;
+    std::map<uint32_t, unsigned> hd_sprite_offsets;
     struct GreekFontAtlas
     {
         uint32_t width = 0, height = 0;
@@ -1065,7 +1067,7 @@ class XboxGraphics
     void refresh_sprite_offsets(Cpu& cpu);
     SDL_GPUTexture* upload_bgra_texture(const uint8_t* bgra, unsigned width, unsigned height);
     SDL_GPUTexture* rasterized_glyph(SampledTexture& image, unsigned width, unsigned height);
-    SDL_GPUTexture* greek_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height);
+    SDL_GPUTexture* hd_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height);
     SDL_GPUTexture* prompt_texture(unsigned id);
     SDL_GPUTexture* upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph = false);
     bool logged_textured_draw = false;

@@ -205,6 +205,178 @@ constexpr GreekSpriteEntry k_greek_sprites[] =
     {18013, u"ΜΕΝΟΥ ΑΓΩΝΑ"},
 };
 
+// Verified original English (and shared menu) UI text sprites re-rasterized at 4x HD when HD fonts are enabled.
+constexpr GreekSpriteEntry k_english_hd_sprites[] =
+{
+    // Main menu & mode buttons
+    {15174, u"CHRONICLE MODE"},
+    {15176, u"GATHERING MODE"},
+    {15178, u"GARAGE TUNES GALLERY"},
+    {15180, u"ONLINE MODE"},
+    {15183, u"OPTIONS"},
+    {15186, u"QUICK BATTLE"},
+    {15189, u"SAVE/LOAD"},
+    {15192, u"SEGA GT 2002"},
+    {15194, u"REPLAY STUDIO"},
+    {15197, u"TIME ATTACK"},
+
+    // Title & loading banners
+    {15019, u"• PRESS START BUTTON"},
+    {15020, u"• APPUYER SUR START"},
+    {15021, u"• START DRÜCKEN"},
+    {15022, u"• Premere START per iniziare"},
+    {15023, u"• Presionar START para comenzar"},
+    {14636, u"NOW LOADING"},
+    {14638, u"CANCEL"},
+    {14640, u"EXIT"},
+    {14673, u"WRONG WAY"},
+
+    // Opening / Save & Load
+    {17331, u"LOAD GAME"},
+    {17334, u"NEW GAME"},
+    {16860, u"DELETE"},
+    {16865, u"BEST LAP"},
+    {16866, u"PLAY TIME"},
+    {16867, u"TIME"},
+    {16868, u"TOTAL TIME"},
+    {16871, u"LOAD"},
+    {16881, u"SAVE"},
+
+    // Career hub (SEGA GT 2002)
+    {15947, u"CAR SHOP"},
+    {15948, u"EVENT RACE"},
+    {15949, u"EXIT"},
+    {15950, u"MY GARAGE"},
+    {15951, u"OFFICIAL RACE"},
+    {15952, u"PARTS SHOP"},
+    {15953, u"SAVE/LOAD"},
+    {15954, u"USED PARTS SHOP"},
+
+    // Common race / pause / replay / photo buttons
+    {14552, u"EXIT"},
+    {14553, u"GHOST CAR"},
+    {14554, u"REPLAY"},
+    {14555, u"RETRY"},
+    {14556, u"SAVE GHOST"},
+    {14557, u"SAVE REPLAY"},
+    {14573, u"EXIT"},
+    {14607, u"CHANGE CAMERA"},
+    {14608, u"GALLERY"},
+    {14609, u"MAIN VIEW"},
+    {14610, u"OK"},
+    {14611, u"CHANGE PHOTO"},
+    {14612, u"PHOTO MODE"},
+    {14613, u"TIME COUNT OFF"},
+    {14614, u"TIME COUNT ON"},
+
+    // Car select / Quick Battle / Shop / Garage / Chronicle / Official
+    {15242, u"EXIT"},
+    {15243, u"GARAGE"},
+    {15282, u"SELL"},
+    {15283, u"TRADE IN"},
+    {15361, u"AT"},
+    {15362, u"LIGHT\nTUNED"},
+    {15363, u"MT"},
+    {15364, u"NORMAL"},
+    {15373, u"LAP"},
+    {15374, u"TEAM"},
+    {15376, u"PLAYER 1"},
+    {15377, u"PLAYER 2"},
+    {15386, u"CPU RACE"},
+    {15387, u"DUAL RACE"},
+    {15388, u"FOURTH RACE"},
+    {15389, u"SINGLE RACE"},
+    {15390, u"TRIPLE RACE"},
+    {15411, u"EASY"},
+    {15412, u"HARD"},
+    {15413, u"NORMAL"},
+    {15414, u"VERY EASY"},
+    {15415, u"VERY HARD"},
+    {15426, u"PLEASE WAIT"},
+    {15609, u"START"},
+    {15665, u"AT"},
+    {15666, u"MT"},
+    {15684, u"AT"},
+    {15688, u"MT"},
+    {15721, u"The second season is here!!\nBecome the fastest driver in the world!\nWIN IT ALL!!"},
+    {15741, u"START"},
+    {15751, u"AT"},
+    {15755, u"MT"},
+    {15806, u"CHANGE"},
+    {15812, u"TUNE"},
+    {16008, u"NOT FOR SALE"},
+    {16037, u"congratulations!"},
+    {16052, u"BROKEN!!"},
+
+    // Options / Controller / Studio / Audio
+    {16590, u"DEFAULT"},
+    {16591, u"TYPE"},
+    {16592, u"A"},
+    {16593, u"B"},
+    {16594, u"C"},
+    {16595, u"D"},
+    {16596, u"OFF"},
+    {16597, u"ON"},
+    {16598, u"VIBRATION"},
+    {16599, u"ACCELERATOR"},
+    {16600, u"BACK"},
+    {16601, u"BRAKE"},
+    {16602, u"DOWN SHIFT"},
+    {16603, u"LOOK BACK"},
+    {16604, u"SIDE BRAKE"},
+    {16605, u"UP SHIFT"},
+    {16606, u"VIEW CHANGE"},
+    {16615, u"CHANGE CONTROLLER TYPE"},
+    {16729, u"DEFAULT"},
+    {17276, u"FILTER OFF"},
+    {17277, u"FILTER ON"},
+    {17278, u"SELECT A FILTER"},
+    {17302, u"EDIT"},
+    {17303, u"GHOST PLAY"},
+    {17304, u"PAUSE"},
+    {17305, u"PLAY"},
+    {17316, u"BGM VOLUME"},
+    {17317, u"CHANGE SOUNDTRACK"},
+    {17318, u"HEADPHONE"},
+    {17319, u"SE VOLUME"},
+    {17320, u"TRACK"},
+
+    // Prize banners, sub-menus, license penalties, online & gathering
+    {17368, u"Goods acquisition!"},
+    {17394, u"You received a special prize!"},
+    {17557, u"CANCEL"},
+    {17558, u"NO"},
+    {17559, u"OK"},
+    {17560, u"YES"},
+    {17561, u"CHANGE BGM"},
+    {17562, u"CANCEL"},
+    {17563, u"CHANGE CAR"},
+    {17564, u"CHANGE COLOR"},
+    {17565, u"EXIT"},
+    {17566, u"SELECT PARTS"},
+    {17567, u"CHANGE RACE"},
+    {17568, u"SKIP"},
+    {17569, u"CHANGE STAGE"},
+    {17622, u"Drive over the curve."},
+    {17623, u"Half spin"},
+    {17624, u"Off the track"},
+    {17625, u"Hit pylon"},
+    {17777, u"PLEASE WAIT\nMASTER IS SELECTING..."},
+    {17875, u"In-game menu"},
+    {17907, u"PLEASE WAIT"},
+    {17930, u"In-game menu"},
+    {18013, u"In-game menu"},
+    {18052, u"CLEAR !!"},
+    {18064, u"FAILED..."},
+    {18065, u"GYMKHANA"},
+    {18079, u"LIMITED TIME"},
+    {18084, u"REQUIRE"},
+    {18090, u"TECHNICAL TEST"},
+    {18091, u"TIME SURVIVAL"},
+    {18092, u"AT"},
+    {18096, u"MT"},
+};
+
 std::atomic_bool g_greek_enabled{false};
 
 struct CachedGreekFont
@@ -300,7 +472,8 @@ bool rasterize_alpha_mask(const wchar_t* text, UINT32 length, float font_size, D
     Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
     if (FAILED(dw.factory->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
-                                            DWRITE_FONT_STRETCH_NORMAL, font_size, L"el-GR", &format)))
+                                            DWRITE_FONT_STRETCH_NORMAL, font_size,
+                                            enabled() ? L"el-GR" : L"en-US", &format)))
         return false;
     format->SetTextAlignment(align);
     format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -794,6 +967,27 @@ const std::vector<unsigned>& sprite_ids()
         std::vector<unsigned> out;
         out.reserve(std::size(k_greek_sprites));
         for (const auto& entry : k_greek_sprites)
+            out.push_back(entry.id);
+        return out;
+    }();
+    return ids;
+}
+
+const char16_t* hd_sprite_text(unsigned id)
+{
+    for (const auto& entry : k_english_hd_sprites)
+        if (entry.id == id)
+            return entry.text;
+    return nullptr;
+}
+
+const std::vector<unsigned>& hd_sprite_ids()
+{
+    static const auto ids = []
+    {
+        std::vector<unsigned> out;
+        out.reserve(std::size(k_english_hd_sprites));
+        for (const auto& entry : k_english_hd_sprites)
             out.push_back(entry.id);
         return out;
     }();

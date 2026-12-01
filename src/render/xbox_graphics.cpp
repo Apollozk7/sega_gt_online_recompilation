@@ -1529,7 +1529,7 @@ XboxGraphics::~XboxGraphics()
     {
         if (entry.second.texture) SDL_ReleaseGPUTexture(device, entry.second.texture);
         if (entry.second.glyph) SDL_ReleaseGPUTexture(device, entry.second.glyph);
-        if (entry.second.greek_sprite) SDL_ReleaseGPUTexture(device, entry.second.greek_sprite);
+        if (entry.second.hd_sprite) SDL_ReleaseGPUTexture(device, entry.second.hd_sprite);
     }
     for (const auto& entry : greek_font_atlases)
     {
