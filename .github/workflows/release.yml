@@ -16,8 +16,10 @@ on:
           - major
 
 concurrency:
-  group: release-main
-  cancel-in-progress: false
+  # Cancel older unfinished builds when a newer code commit arrives, while ensuring
+  # [skip release] and bot version-bump commits never cancel an active release build.
+  group: ${{ (contains(github.event.head_commit.message, '[skip release]') || startsWith(github.event.head_commit.message, 'chore(release):')) && format('skip-{0}', github.run_id) || 'release-main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -77,6 +79,7 @@ jobs:
           } else {
             $commits = @(git log --no-merges --pretty=format:"- %s (%h)")
           }
+          $commits = @($commits | Where-Object { $_ -notmatch '\[skip release\]' -and $_ -notmatch '^- chore\(release\):' })
           if ($commits.Count -eq 0) {
             $commits = @("- Maintenance update ($(git rev-parse --short HEAD))")
           }
