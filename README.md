@@ -20,13 +20,29 @@ A complete, standalone native Windows recompilation of **Sega GT Online** (Origi
 
 Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off live.
 
-### Car Showroom
+### Car Showroom — PBR Paint, IBL & Ambient Occlusion
+*Clear-coated PBR car paint, CORTAO ambient occlusion with indirect light bounce, and grounded floor reflections.*
+
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
 | ![Ford Mustang GT showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Ford Mustang GT showroom with upgrades on](docs/media/compare-showroom-on.png) |
 
-### Restored Content & Localization
-| 11 Unreleased & Unfinished Cut Cars | Full Greek Localization & 4× HD Fonts |
+### Starting Grid — Volumetric Sun Shafts, Shadows & GT7 Tone Mapping
+*Filtered volumetric sunset shafts, cascaded sun shadows, PBR car lighting, and Gran Turismo 7 highlight roll-off.*
+
+| Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
+| :---: | :---: |
+| ![Toyota Levin TE27 starting grid with upgrades off](docs/media/compare-race-off.png) | ![Toyota Levin TE27 starting grid with upgrades on](docs/media/compare-race-on.png) |
+
+### Feature Highlights
+
+#### New Chassis-Mounted Hood Camera & Scaled Rear-View Mirror
+*Adds a brand-new hood camera to the camera cycle, showing cascaded overpass & foliage shadows, volumetric sunlight, and independent high-res mirror scaling.*
+
+![New chassis-mounted hood camera with cascaded shadows and volumetric sunlight](docs/media/hood-camera.png)
+
+#### 11 Unreleased Cut Cars & Full Greek Localization
+| **11 Unreleased Cars Restored**<br>Optional *Unreleased & Unfinished* shop maker unlocking 11 cut original models left on the disc | **Full Greek Localization & 4× HD Fonts**<br>Complete Greek translation added alongside the 6 original European languages, rendered with crisp 4× re-rasterized fonts |
 | :---: | :---: |
 | ![Unreleased & Unfinished 11 cut models in Car Maker Select](docs/media/unreleased-cars.png) | ![Greek localization in SEGA GT 2002 career menu](docs/media/language-greek.png) |
 
