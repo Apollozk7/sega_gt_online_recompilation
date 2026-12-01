@@ -1013,7 +1013,8 @@ class XboxGraphics
     SDL_GPUSampler* point_sampler();
     SceneFilter percentile, adapt, exposure_output;
     SDL_GPUTexture* previous_exposure = nullptr;
-    SDL_GPUTexture* histogram = nullptr;
+    SDL_GPUGraphicsPipeline* copy_pipeline = nullptr;
+    SDL_GPUBuffer* histogram = nullptr;
     SDL_GPUComputePipeline* clear_histogram = nullptr;
     SDL_GPUComputePipeline* build_histogram = nullptr;
     Uint64 exposure_update = 0;

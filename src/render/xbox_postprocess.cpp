@@ -307,7 +307,7 @@ void XboxGraphics::meter_scene(SDL_GPUTexture* source, unsigned width, unsigned 
     if (!histogram)
     {
         SDL_GPUComputePipelineCreateInfo info{};
-        info.num_readwrite_storage_textures = 1;
+        info.num_readwrite_storage_buffers = 1;
         info.threadcount_x = 128;
         info.threadcount_y = info.threadcount_z = 1;
         clear_histogram = take_prewarmed_compute("exposure_histogram_clear");
@@ -316,20 +316,17 @@ void XboxGraphics::meter_scene(SDL_GPUTexture* source, unsigned width, unsigned 
         info.threadcount_x = info.threadcount_y = 16;
         build_histogram = take_prewarmed_compute("exposure_histogram");
         if (!build_histogram) build_histogram = load_compute(device, "exposure_histogram", info);
-        SDL_GPUTextureCreateInfo texture{};
-        texture.type = SDL_GPU_TEXTURETYPE_2D;
-        texture.format = SDL_GPU_TEXTUREFORMAT_R32_UINT;
-        texture.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
-        texture.width = 128;
-        texture.height = texture.layer_count_or_depth = texture.num_levels = 1;
-        histogram = SDL_CreateGPUTexture(device, &texture);
+        SDL_GPUBufferCreateInfo buf{};
+        buf.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+        buf.size = 128u * sizeof(uint32_t);
+        histogram = SDL_CreateGPUBuffer(device, &buf);
         if (!histogram) throw std::runtime_error(SDL_GetError());
     }
     auto* cmd = draw_commands();
-    SDL_GPUStorageTextureReadWriteBinding bins{histogram, 0, 0, false};
+    SDL_GPUStorageBufferReadWriteBinding bins{histogram, false};
     for (auto* pipeline : {clear_histogram, build_histogram})
     {
-        auto* pass = SDL_BeginGPUComputePass(cmd, &bins, 1, nullptr, 0);
+        auto* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, &bins, 1);
         if (!pass) throw std::runtime_error(SDL_GetError());
         SDL_BindGPUComputePipeline(pass, pipeline);
         if (pipeline == clear_histogram) SDL_DispatchGPUCompute(pass, 1, 1, 1);
@@ -962,7 +959,7 @@ void XboxGraphics::start_pipeline_warmup()
                     attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, color)};
                     attributes[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, secondary)};
                     attributes[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(StaticVertex, uv)};
-                    attributes[5] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+                    attributes[5] = {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
                     num_attributes = 6u;
                 }
                 else if (layout == DrawWarmLayout::unpacked_table)
@@ -1206,17 +1203,17 @@ void XboxGraphics::start_pipeline_warmup()
     if (enable_exposure)
     {
         SDL_GPUComputePipelineCreateInfo clear_h{};
-        clear_h.num_readwrite_storage_textures = 1;
+        clear_h.num_readwrite_storage_buffers = 1;
         clear_h.threadcount_x = 128;
         clear_h.threadcount_y = clear_h.threadcount_z = 1;
         add_compute("exposure_histogram_clear", clear_h);
         SDL_GPUComputePipelineCreateInfo build_h{};
-        build_h.num_readwrite_storage_textures = 1;
+        build_h.num_readwrite_storage_buffers = 1;
         build_h.num_samplers = build_h.num_uniform_buffers = 1;
         build_h.threadcount_x = build_h.threadcount_y = 16;
         build_h.threadcount_z = 1;
         add_compute("exposure_histogram", build_h);
-        add_filter("exposure_percentile", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 1);
+        add_filter("exposure_percentile", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 0, 1);
         add_filter("exposure_adapt", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 2);
         if (!enable_tonemap)
             add_filter("exposure_output", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
@@ -3729,7 +3726,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&motion_tiles, blur, "motion_tile", {}, tiles_w, tiles_h},
         {&motion_neighbors, blur, "motion_neighbor", {}, tiles_w, tiles_h},
         {&camera_blur, blur, "xbox_camera_blur", {}, width, height, 4},
-        {&percentile, use_exposure, "exposure_percentile", {}, 1, 1},
+        {&percentile, use_exposure, "exposure_percentile", {}, 1, 1, 0, 1},
         {&adapt, use_exposure, "exposure_adapt", {dt, float(history), exposure_min, exposure_max}, 1, 1, 2},
         // When GT7 tonemapping is active, fuse exposure + bloom composite directly into gt7_output
         // to eliminate two full-resolution RGBA16F passes and redundant sRGB round-trips.
@@ -3941,7 +3938,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         if (filter == &motion_tiles) scene = active_velocity;
         if (filter == &motion_neighbors) scene = motion_tiles.output;
         if (filter == &camera_blur) secondary = active_velocity;
-        if (filter == &percentile) scene = histogram;
         if (filter == &adapt)
         {
             scene = percentile.output;
@@ -4103,8 +4099,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {fuse_contact_ssgi ? ssgi_temporal.output : ao_geometry.output, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
+        else if (filter == &percentile)
+        {
+            SDL_BindGPUFragmentStorageBuffers(pass, 0, &histogram, 1);
+        }
         else SDL_BindGPUFragmentSamplers(pass, 0, bindings, samplers);
-        if (storage > 0)
+        if (storage > 0 && filter != &percentile)
         {
             ensure_stage_ibl_resources();
             SDL_BindGPUFragmentStorageBuffers(pass, 0, &stage_ibl_buffer, 1);
