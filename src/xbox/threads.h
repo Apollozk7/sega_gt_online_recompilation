@@ -52,6 +52,11 @@ public:
     bool schedule(Cpu& cpu, int64_t now, bool interrupt);
     bool dispatch(Cpu& cpu, uint32_t import, std::ostream& log);
     bool close(Cpu& cpu, uint32_t handle);
+    bool is_known_handle(uint32_t handle) const
+    {
+        return (handle >= 0x50000000u && handle < next_id && ((handle - 0x50000000u) & 3u) == 0) ||
+               (handle >= 0x51000000u && handle < next_event && ((handle - 0x51000000u) & 3u) == 0);
+    }
     bool has_ready() const { return !ready.empty(); }
     bool consume_idle_yield() { const bool v = idle_yield_requested; idle_yield_requested = false; return v; }
     int64_t next_timeout_100ns() const { return next_timeout; }

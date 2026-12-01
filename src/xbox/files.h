@@ -77,4 +77,10 @@ public:
     uint32_t query_directory(Cpu& cpu, std::ostream& log);
     uint32_t transfer(Cpu& cpu, bool write);
     bool close(uint32_t handle);
+    bool is_known_handle(uint32_t handle) const
+    {
+        return handle == disc_handle || handle == save_volume_handle ||
+               (handle >= 0x100u && handle < next_handle) ||
+               (handle >= 0x40000000u && handle < link_handle);
+    }
 };

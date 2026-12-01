@@ -3839,9 +3839,19 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         if (next == 0x800000bb) // NtClose
         {
             const auto handle = c.rd32(c.r[4] + 4);
-            if (!threads.close(c, handle) && !files.close(handle))
-                c.stop(c.eip, "NtClose on an unimplemented handle");
-            c.r[0] = 0;
+            if (threads.close(c, handle) || files.close(handle))
+            {
+                c.r[0] = 0;
+            }
+            else if (!handle || handle == UINT32_MAX || threads.is_known_handle(handle) || files.is_known_handle(handle))
+            {
+                c.r[0] = 0xc0000008; // STATUS_INVALID_HANDLE for null, INVALID_HANDLE_VALUE, or closed handles.
+            }
+            else
+            {
+                const auto reason = std::format("NtClose on an unimplemented handle 0x{:08x}", handle);
+                c.stop(c.eip, reason.c_str());
+            }
             c.eip = c.pop32();
             c.r[4] += 4;
             continue;

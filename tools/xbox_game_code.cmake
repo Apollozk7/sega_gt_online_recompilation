@@ -90,8 +90,9 @@ add_custom_command(OUTPUT "${generated}/translation.stamp"
         --callback-table 0x81aec:0x81b2c
         # Offline_race_parent_update dispatches its twelve race states here.
         --callback-table 0x126544:0x126574
-        # Lamp glare and course sun-flare objects install paired update/draw interfaces.
-        --callback-table 0x2a6b60:0x2a6b80
+        # Lamp glare, course sun-flare and car exhaust-effect objects install paired update/draw/teardown interfaces
+        # (including 0x2a6b80 -> 0x49ca0 -> 0x42330, previously blocked by .data weak seed 0x42340).
+        --callback-table 0x2a6b60:0x2a6b90
         # Race instrument cluster object constructed at 0xb74e9; draw is 0xb4980.
         --callback-table 0x2b5e60:0x2b5e70
         # Course renderer virtual methods; draw modes 3 through 10 switch at 0x2d431.
