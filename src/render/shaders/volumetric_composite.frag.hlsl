@@ -46,10 +46,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float sunElev = saturate(sunViewDir.w);
     float3 sunLin = stageIblValid(ibl) ? ibl.sunDiffuseLin : max(sunRadiance.rgb, 0);
 
-    // Low-angle sunsets pass through a longer atmospheric airmass: give sunsets a gentle
-    // warm boost while keeping midday and overcast subtle and clear.
+    // Low-angle sunsets pass through a longer atmospheric airmass: give sunsets a rich
+    // warm boost while keeping midday crisp, airy, and readable.
     float lowSun = 1.0 - smoothstep(0.25, 0.72, sunElev);
-    float airmassBoost = isNight ? 1.0 : lerp(1.0, 1.75, lowSun);
+    float airmassBoost = isNight ? 1.0 : lerp(1.0, 1.95, lowSun);
 
     // Tint directional Mie shafts by BOTH the authoritative directional light (sun/moon)
     // and the live sampled sun-side skylight so blue-sky days feel crisp, sunsets glow
@@ -58,22 +58,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float skySunLuma = dot(skySunRef, float3(0.2126, 0.7152, 0.0722));
     float3 skyChroma = skySunLuma > 0.01 ? clamp(skySunRef / skySunLuma, 0.45, 2.20) : float3(1.0, 1.0, 1.0);
     float3 tintedSun = lerp(sunLin, sunLin * skyChroma, 0.58 * ibl.liveValid);
-    float3 directSkyGlow = skySunRef * (0.14 * ibl.liveValid);
-    float skyMieMask = isSky ? (isNight ? 0.30 : lerp(0.35, 0.72, lowSun)) : 1.0;
-    float mieIntensity = (isNight ? 0.14 : (lerp(0.24, 0.45, sunStrength) * airmassBoost)) * skyMieMask;
+    float3 directSkyGlow = skySunRef * (0.20 * ibl.liveValid);
+    float skyMieMask = isSky ? (isNight ? 0.35 : lerp(0.45, 0.80, lowSun)) : 1.0;
+    float mieIntensity = (isNight ? 0.18 : (lerp(0.42, 0.78, sunStrength) * airmassBoost)) * skyMieMask;
     float3 mieColor = (tintedSun + directSkyGlow) * mieIntensity;
 
     // Skylight Rayleigh / aerial in-scattering blends live horizon and zenith skylight along
     // the vertical view direction so distant air inherits the real sky gradient without
     // double-brightening the already-authored sky dome itself.
     float skyGrad = saturate(1.0 - uv.y * 1.45);
-    float3 skyAir = min(lerp(ibl.skyHorizon, ibl.skyZenith, skyGrad * 0.65), 1.0);
+    float3 skyAir = min(lerp(ibl.skyHorizon, ibl.skyZenith, skyGrad * 0.55), 1.0);
     float skyAirLuma = dot(skyAir, float3(0.2126, 0.7152, 0.0722));
     float skyRayleighMask = isSky ? 0.10 : 1.0;
     float rayleighScale = (isNight
-        ? 0.05
-        : (0.055 * lerp(0.45, 1.0, sunStrength) * lerp(1.0, 1.40, lowSun))) * skyRayleighMask;
-    float3 rayleighColor = skyAir * (rayleighScale * saturate(skyAirLuma * 4.0 + 0.15));
+        ? 0.06
+        : (0.095 * lerp(0.50, 1.0, sunStrength) * lerp(1.0, 1.45, lowSun))) * skyRayleighMask;
+    float3 rayleighColor = skyAir * (rayleighScale * saturate(skyAirLuma * 4.0 + 0.18));
 #else
     float depth = sceneDepth.Load(int3(pixel, 0));
     float z = min(projection.z / max(1 - depth, 1e-7), dimensions.w);
@@ -103,9 +103,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float2 resolvedScatter = weights > 1e-5 ? max(scatter / weights, 0) : 0;
     float3 light = mieColor * resolvedScatter.x + rayleighColor * resolvedScatter.y;
 
-    // Keep volumetric scattering a subtle atmospheric veil: hue-preserving luminance cap
-    // ensures clear visibility ahead and prevents runaway bloom even facing a low sun.
-    float maxVeil = isNight ? 0.045 : lerp(0.13, 0.22, lowSun);
+    // Hue-preserving volumetric luminance rolloff: lets daylight & sunset shafts read cleanly
+    // across bridges, stands, and trees without washing out the track ahead.
+    float maxVeil = isNight ? 0.07 : lerp(0.26, 0.44, lowSun);
     float lightLuma = dot(light, float3(0.2126, 0.7152, 0.0722));
     if (lightLuma > 1e-5)
         light *= maxVeil / (maxVeil + lightLuma);
@@ -116,7 +116,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float basePeak = max(baseLin.r, max(baseLin.g, baseLin.b));
     if (hdr)
     {
-        light *= 1.0 / (1.0 + basePeak * 0.65);
+        light *= 1.0 / (1.0 + basePeak * 0.40);
         color.rgb = encodeSRGBFastHdr(max(baseLin + light, 0.0));
     }
     else
@@ -124,7 +124,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         // Softly roll off added volumetric light as scene approaches SDR white so
         // warm sunset shafts keep their golden-amber hue instead of clipping R first.
         float headroom = saturate(1.0 - basePeak);
-        light *= lerp(0.18, 1.0, sqrt(headroom));
+        light *= lerp(0.22, 1.0, sqrt(headroom));
         float3 linearColor = baseLin + light;
         float peak = max(linearColor.r, max(linearColor.g, linearColor.b));
         if (peak > 1.0)

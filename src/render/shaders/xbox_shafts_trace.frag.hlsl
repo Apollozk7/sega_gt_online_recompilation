@@ -145,39 +145,39 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
 
         float hRel = max(0.0, worldY - baseHeight);
-        float weight = exp(-(hRel * heightFalloff + 0.0026 * distMeters)) * ds;
+        float weight = exp(-(hRel * heightFalloff + 0.0022 * distMeters)) * ds;
 
         blocked += (1.0 - visibility);
         stepCount += 1.0;
-        // Keep the road immediately ahead of the car crystal clear; directional sunbeams
-        // build smoothly past the foreground and only scatter in directly sunlit air.
-        float mieRamp = smoothstep(5.0, 28.0, distMeters);
+        // Start sunshaft scattering right past the car so overhead bridges, gantries, and
+        // trackside trees carve unmistakable 3D shadow volumes through the lit air.
+        float mieRamp = smoothstep(2.0, 12.0, distMeters);
         mieAccum += visibility * mieRamp * weight;
-        // Skylight aerial haze ramps in past the foreground so nearby cars and shadow
-        // canyons stay crisp and contrasty while mid/far distances gain subtle depth.
-        float skyRamp = smoothstep(14.0, 64.0, distMeters);
-        skyAccum += (0.18 + 0.82 * visibility) * skyRamp * weight;
+        // Skylight aerial haze ramps in past the foreground while preserving dark shadow
+        // corridors underneath bridges, stands, and trees.
+        float skyRamp = smoothstep(10.0, 48.0, distMeters);
+        skyAccum += (0.10 + 0.90 * visibility) * skyRamp * weight;
 
         z0 = z1;
     }
 
     // Two-lobe Henyey-Greenstein phase function in true world space:
-    // gentle forward crepuscular sunbeams + subtle broad aerosol scatter so 3D shadows
-    // carve visible shafts without blinding the player when driving directly toward the sun.
+    // crisp forward crepuscular sunbeams + moderate broad aerosol scatter so 3D CSM
+    // shadows carve unmistakable light/dark shafts through trees, gantries, and bridges.
     float cosTheta = dot(rayDirWorld, sunWorld);
-    const float gSharp = 0.65;
-    const float gWide = 0.16;
-    float phaseSharp = (1.0 - gSharp * gSharp) / pow(max(0.03, 1.0 + gSharp * gSharp - 2.0 * gSharp * cosTheta), 1.5);
+    const float gSharp = 0.78;
+    const float gWide = 0.24;
+    float phaseSharp = (1.0 - gSharp * gSharp) / pow(max(0.025, 1.0 + gSharp * gSharp - 2.0 * gSharp * cosTheta), 1.5);
     float phaseWide = (1.0 - gWide * gWide) / pow(max(0.03, 1.0 + gWide * gWide - 2.0 * gWide * cosTheta), 1.5);
-    float phase = min(2.4, 0.34 * phaseSharp + 0.66 * phaseWide);
+    float phase = min(4.2, 0.42 * phaseSharp + 0.58 * phaseWide);
 
-    float rawMie = mieAccum * 0.0028 * phase;
-    // Soft shoulder keeps forward sunbeams rich and subtle without washing out the track.
-    float mieOut = rawMie / (1.0 + rawMie * 1.25);
+    float rawMie = mieAccum * 0.0046 * phase;
+    // Soft shoulder keeps forward sunbeams rich and readable without blowing out the track.
+    float mieOut = rawMie / (1.0 + rawMie * 0.85);
 
     float occFrac = stepCount > 0.0 ? saturate(blocked / stepCount) : 0.0;
-    float rawSky = skyAccum * 0.0018;
-    float skyOut = rawSky / (1.0 + rawSky * 1.25);
+    float rawSky = skyAccum * 0.0022;
+    float skyOut = rawSky / (1.0 + rawSky * 1.10);
 
     // Output channels:
     //   R = Mie directional light-shaft inscatter (shadowed by 3D CSM + player shadow map)

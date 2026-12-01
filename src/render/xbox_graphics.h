@@ -955,11 +955,11 @@ class XboxGraphics
         unsigned count = 0;
         std::array<HeadlightSource, 6> lamps{};
     };
-    static constexpr unsigned sun_cascade_size = 2048;
+    static constexpr unsigned sun_cascade_size = 4096;
     static constexpr unsigned sun_cascade_count = 4;
     static constexpr unsigned sun_atlas_cols = 2;
     static constexpr unsigned sun_atlas_rows = 2;
-    static constexpr unsigned player_shadow_size = 2048;
+    static constexpr unsigned player_shadow_size = 4096;
     static constexpr unsigned point_shadow_size = 1536;
     static constexpr unsigned point_atlas_cols = 3;
     static constexpr unsigned point_atlas_rows = 2;

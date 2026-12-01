@@ -85,14 +85,14 @@ float3 depthDiff(float3 p, float3 minus, float3 plus)
 }
 
 // Reconstruct surface normal at native depth-buffer resolution for silhouette
-// fallback (e.g. tires on a garage floor) where 2x bilateral taps disagree.
-float3 reconstructDepthNormal(float2 uv, float3 fallback)
+// fallback (e.g. tires on a garage floor) and distant terrain where FP16 surf.w quantizes.
+float3 reconstructDepthNormal(float2 uv, float3 fallback, bool tightStep)
 {
     uint dw, dh;
     sceneDepth.GetDimensions(dw, dh);
     int2 depthSize = int2(dw, dh);
     float2 invDepthSize = 1.0 / float2(depthSize);
-    int2 stepPx = max(int2(round(float2(depthSize) / max(options.yz, float2(1.0, 1.0)))), int2(2, 2));
+    int2 stepPx = tightStep ? int2(1, 1) : max(int2(round(float2(depthSize) / max(options.yz, float2(1.0, 1.0)))), int2(2, 2));
     int2 c = clamp(int2(uv * float2(depthSize)), int2(0, 0), depthSize - 1);
     float3 p = depthSurfaceAt(c, invDepthSize);
     if (p.z <= 0.0) return fallback;
@@ -209,13 +209,27 @@ bool sunCascadeCoords(float3 worldPos, int cascade, out float2 uv, out float dep
     return all(uv > 0.01) && all(uv < 0.99) && depth > 0.002 && depth < 0.998;
 }
 
-float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, bool isParked, float ca, float sa)
+float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, bool isParked, float ca, float sa, float pixelWorld)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
     float texel = sunRight.w;
     float worldTexel = 2.0 * texel / origin.w;
-    float normalBias = min(max(worldTexel * (1.8 + 3.2 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), 0.35);
+    float normalBias;
+    float bias;
+    if (cascade >= 2)
+    {
+        // Scale distant cascade bias with the render-depth pixel footprint (especially under
+        // upscalers like DLSS/FSR) so grazing faraway mountains never self-shadow and flicker.
+        float farStep = max(worldTexel, pixelWorld * 0.85);
+        normalBias = min(farStep * (2.4 + 4.5 * slope), cascade == 2 ? 1.5 : 3.5);
+        bias = max(0.00025, farStep * (1.35 + 2.8 * slope) * depthRange.y);
+    }
+    else
+    {
+        normalBias = min(max(worldTexel * (1.8 + 3.2 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), 0.35);
+        bias = max(isParked ? 0.00045 : 0.00018, worldTexel * (0.75 + 1.5 * slope) * depthRange.y);
+    }
     float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - origin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
@@ -223,7 +237,6 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     if (any(uv <= 0.001) || any(uv >= 0.999) || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = max(isParked ? 0.00045 : 0.00018, worldTexel * (0.75 + 1.5 * slope) * depthRange.y);
     float reference = depth - bias;
     float angularRadius = sunUp.w;
     float halfTexel = 0.5 * texel;
@@ -233,7 +246,7 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     // visually while eliminating blocker search and extra atlas fetches per distant pixel.
     [branch] if (cascade >= 2)
     {
-        float farRadius = 1.35 * texel;
+        float farRadius = (cascade == 2 ? 2.0 : 2.8) * texel;
         float vis = 0.0;
         [unroll] for (int j = 0; j < 4; ++j)
         {
@@ -531,18 +544,28 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 ssgiIncident = 0.0;
     float ssgiWeight = 0.0;
     bool aoValid = false;
-    if (abs(options.w - 1.0) < 0.05)
+    if (eyeZ > 100.0 && !doAo && !doSsgi)
+    {
+        // Past 100 m, FP16 ao_geometry surf.w (1 - 1/z) quantizes into coarse depth buckets;
+        // reconstruct N directly from native D32_FLOAT sceneDepth so distant mountains never flip.
+        N = reconstructDepthNormal(uv, V, true);
+    }
+    else if (abs(options.w - 1.0) < 0.05)
     {
         float4 surf = surfaces.Load(int3(pixel, 0));
         bool surfGood = surf.w < 1.0 && dot(surf.xyz, surf.xyz) > 1e-4;
-        if (surfGood)
+        if (eyeZ > 100.0)
+        {
+            N = reconstructDepthNormal(uv, V, true);
+        }
+        else if (surfGood)
         {
             float surfZ = 1.0 / (1.0 - surf.w);
-            N = (abs(surfZ - eyeZ) <= max(0.25, eyeZ * 0.02)) ? surf.xyz : reconstructDepthNormal(uv, V);
+            N = (abs(surfZ - eyeZ) <= max(0.25, eyeZ * 0.02)) ? surf.xyz : reconstructDepthNormal(uv, V, false);
         }
         else
         {
-            N = reconstructDepthNormal(uv, V);
+            N = reconstructDepthNormal(uv, V, false);
         }
         if (doAo)
         {
@@ -626,12 +649,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
         if (weight > 0.001 && dot(normSum, normSum) > 1e-4)
         {
-            N = normSum;
+            N = eyeZ > 100.0 ? reconstructDepthNormal(uv, V, true) : normSum;
             if (doAo) { ao = aoSum / weight; B = bentSum; aoValid = true; }
         }
         else
         {
-            N = reconstructDepthNormal(uv, V);
+            N = reconstructDepthNormal(uv, V, eyeZ > 100.0);
             if (doAo && bestDepthDiff < 1e19) { ao = bestAo; B = bestBent; aoValid = true; }
         }
         if (doSsgi && ssgiWeight <= 0.001 && bestSsgiDepthDiff < max(0.45, eyeZ * 0.05))
@@ -721,6 +744,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                         float csmVis = 1.0;
                         if (hasCSM)
                         {
+                            uint depthW, depthH;
+                            sceneDepth.GetDimensions(depthW, depthH);
+                            float pixelWorld = (2.0 * eyeZ) / max(focalOffset.y * float(depthH), 1.0);
                             int chosen = -1;
                             float2 chosenUV = 0.0;
                             float chosenDepth = 0.0;
@@ -737,7 +763,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                             }
                             if (chosen >= 0)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, isParked, ca, sa);
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, isParked, ca, sa, pixelWorld);
                                 float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
                                 float blend = smoothstep(0.82, 0.96, maxCoord);
                                 [branch] if (blend > 0.001)
@@ -748,12 +774,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                                         float2 nextUV;
                                         float nextDepth;
                                         if (sunCascadeCoords(worldPos, chosen + 1, nextUV, nextDepth))
-                                            vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, isParked, ca, sa);
+                                            vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, isParked, ca, sa, pixelWorld);
                                     }
                                     csmVis = lerp(csmVis, vNext, blend);
                                 }
                             }
-                            float farFade = smoothstep(sunForward.w, sunForward.w * 0.85, eyeZ);
+                            float farFade = smoothstep(sunForward.w, sunForward.w * 0.68, eyeZ);
                             csmVis = lerp(1.0, csmVis, farFade);
                         }
                         dirVis = min(min(csmVis, playerVis), sssVis);
@@ -1032,7 +1058,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         {
             ao = bestAo;
             B = bestBent;
-            N = reconstructDepthNormal(uv, V);
+            N = reconstructDepthNormal(uv, V, false);
         }
         else
         {
