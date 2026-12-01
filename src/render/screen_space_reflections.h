@@ -21,6 +21,9 @@ public:
     using PassCheckpoint = std::function<SDL_GPUCommandBuffer*(const char*)>;
     ScreenSpaceReflections(SDL_GPUDevice*, unsigned width, unsigned height, bool own_output = true);
     ~ScreenSpaceReflections();
+    static constexpr unsigned prewarm_pipeline_count = 6;
+    static void prewarm_pipeline(SDL_GPUDevice* device, unsigned index);
+    static void release_cached_pipelines(SDL_GPUDevice* device);
     void reset();
     // Output remains at the scene's internal resolution, before DLSS/FXAA and UI.
     SDL_GPUTexture* render(SDL_GPUCommandBuffer*, SDL_GPUTexture* color, SDL_GPUTexture* depth,

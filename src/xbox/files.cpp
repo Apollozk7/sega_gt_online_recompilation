@@ -48,8 +48,12 @@ void XboxFiles::mount_utility(bool clear)
     const auto dir = utility_directory();
     sgt::host::check_cache_tree(dir);
     if (clear)
+    {
+        created_volumes.erase(dir);
         std::filesystem::remove_all(dir);
+    }
     std::filesystem::create_directories(dir);
+    created_volumes.insert(dir);
     symbolic_links["\\??\\z:"] = std::string(utility);
 }
 
@@ -120,7 +124,8 @@ uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool 
             volume = utility_directory();
         }
         else throw std::runtime_error("Xbox file device has no native implementation yet: " + path);
-        std::filesystem::create_directories(volume);
+        if (created_volumes.insert(volume).second)
+            std::filesystem::create_directories(volume);
         native_name = L"\\??\\" + volume.wstring();
     }
     while (!name.empty())

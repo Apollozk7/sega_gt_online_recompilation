@@ -12,10 +12,21 @@
 #include "app/package_paths.h"
 
 #include <DirectXMath.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -24,6 +35,14 @@
 
 using sgt::render::load_compute;
 using sgt::render::load_shader;
+
+namespace
+{
+std::string filter_pipeline_key(const char* name, SDL_GPUTextureFormat format, unsigned num_targets)
+{
+    return std::string(name) + "|" + std::to_string(unsigned(format)) + "|" + std::to_string(num_targets);
+}
+} // namespace
 
 // Keep the guest counter on the GPU across draws. Only GET_REPORT (or a change
 // of physical resolution) needs a CPU-visible total. Repeated reports reuse it.
@@ -291,10 +310,12 @@ void XboxGraphics::meter_scene(SDL_GPUTexture* source, unsigned width, unsigned 
         info.num_readwrite_storage_textures = 1;
         info.threadcount_x = 128;
         info.threadcount_y = info.threadcount_z = 1;
-        clear_histogram = load_compute(device, "exposure_histogram_clear", info);
+        clear_histogram = take_prewarmed_compute("exposure_histogram_clear");
+        if (!clear_histogram) clear_histogram = load_compute(device, "exposure_histogram_clear", info);
         info.num_samplers = info.num_uniform_buffers = 1;
         info.threadcount_x = info.threadcount_y = 16;
-        build_histogram = load_compute(device, "exposure_histogram", info);
+        build_histogram = take_prewarmed_compute("exposure_histogram");
+        if (!build_histogram) build_histogram = load_compute(device, "exposure_histogram", info);
         SDL_GPUTextureCreateInfo texture{};
         texture.type = SDL_GPU_TEXTURETYPE_2D;
         texture.format = SDL_GPU_TEXTUREFORMAT_R32_UINT;
@@ -329,6 +350,8 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
 {
     const auto ensure_pipeline = [&](SceneFilter& filter, const char* name, unsigned samplers)
     {
+        if (filter.pipeline) return;
+        filter.pipeline = take_prewarmed_graphics(filter_pipeline_key(name, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1));
         if (filter.pipeline) return;
         auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
         auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1);
@@ -548,13 +571,17 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
     ensure_stage_ibl_resources();
     if (!sky_ibl_pipeline)
     {
-        SDL_GPUComputePipelineCreateInfo info{};
-        info.num_samplers = 3;
-        info.num_readwrite_storage_buffers = 1;
-        info.num_uniform_buffers = 1;
-        info.threadcount_x = 64;
-        info.threadcount_y = info.threadcount_z = 1;
-        sky_ibl_pipeline = load_compute(device, "xbox_sky_ibl", info);
+        sky_ibl_pipeline = take_prewarmed_compute("xbox_sky_ibl");
+        if (!sky_ibl_pipeline)
+        {
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.num_samplers = 3;
+            info.num_readwrite_storage_buffers = 1;
+            info.num_uniform_buffers = 1;
+            info.threadcount_x = 64;
+            info.threadcount_y = info.threadcount_z = 1;
+            sky_ibl_pipeline = load_compute(device, "xbox_sky_ibl", info);
+        }
     }
     if (!screen_pipeline) create_screen_pipeline();
     const bool has_env_cube = active_stage_env_cube != nullptr && guest_frame >= active_stage_env_cube_frame &&
@@ -733,13 +760,583 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
     camera_continuous = camera_moved = true;
 }
 
+SDL_GPUComputePipeline* XboxGraphics::take_prewarmed_compute(const std::string& key)
+{
+    std::lock_guard<std::mutex> lock(warmup_mutex);
+    const auto it = prewarmed_compute.find(key);
+    if (it == prewarmed_compute.end()) return nullptr;
+    auto* pipeline = it->second;
+    prewarmed_compute.erase(it);
+    return pipeline;
+}
+
+SDL_GPUGraphicsPipeline* XboxGraphics::take_prewarmed_graphics(const std::string& key)
+{
+    std::lock_guard<std::mutex> lock(warmup_mutex);
+    const auto it = prewarmed_graphics.find(key);
+    if (it == prewarmed_graphics.end()) return nullptr;
+    auto* pipeline = it->second;
+    prewarmed_graphics.erase(it);
+    return pipeline;
+}
+
+void XboxGraphics::reap_retired_temporal()
+{
+    for (auto it = retired_temporal_tasks.begin(); it != retired_temporal_tasks.end();)
+    {
+        if (it->valid() && it->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            try
+            {
+                (void)it->get();
+            }
+            catch (...)
+            {
+            }
+            it = retired_temporal_tasks.erase(it);
+        }
+        else if (!it->valid())
+        {
+            it = retired_temporal_tasks.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void XboxGraphics::start_temporal_async(unsigned width, unsigned height)
+{
+    if (!device || !width || !height || temporal_provider == "off") return;
+    const bool rev_z = display_reversed_depth();
+    if (pending_temporal &&
+        pending_temporal->width == width && pending_temporal->height == height &&
+        pending_temporal->provider == temporal_provider &&
+        pending_temporal->mode == temporal_mode &&
+        pending_temporal->reversed_depth == rev_z)
+    {
+        return;
+    }
+    if (pending_temporal && pending_temporal->future.valid())
+    {
+        retired_temporal_tasks.push_back(std::move(pending_temporal->future));
+    }
+    pending_temporal.reset();
+    reap_retired_temporal();
+
+    SDL_GPUDevice* const gpu = device;
+    const std::string provider = temporal_provider;
+    const std::string mode = temporal_mode;
+    PendingTemporal task{};
+    task.width = width;
+    task.height = height;
+    task.provider = provider;
+    task.mode = mode;
+    task.reversed_depth = rev_z;
+    task.future = std::async(std::launch::async, [gpu, width, height, provider, mode, rev_z]() -> AsyncTemporalResult
+    {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        AsyncTemporalResult result{};
+        result.width = width;
+        result.height = height;
+        result.provider = provider;
+        result.mode = mode;
+        result.reversed_depth = rev_z;
+        try
+        {
+            result.upscaler = std::make_unique<sgt::host::TemporalUpscaler>(
+                gpu, int(width), int(height), true, provider, mode, rev_z, false);
+        }
+        catch (...)
+        {
+        }
+        return result;
+    });
+    pending_temporal = std::move(task);
+}
+
+void XboxGraphics::start_pipeline_warmup()
+{
+    if (!device) return;
+    stop_background_warmup();
+    warmup_cancel.store(false, std::memory_order_release);
+
+    SDL_GPUDevice* const gpu = device;
+    const SDL_GPUTextureFormat color_fmt = rgba_target_format;
+    const SDL_GPUTextureFormat depth_fmt = SDL_GPUTextureSupportsFormat(
+        gpu, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT, SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)
+        ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT
+        : SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+    const bool enable_gtao = sgt::host::renderer_gtao(renderer);
+    const bool enable_ssgi = sgt::host::renderer_ssgi(renderer);
+    const bool enable_ssr = sgt::host::renderer_ssr(renderer);
+    const bool enable_shadows = sgt::host::renderer_shadows(renderer);
+    const bool enable_shafts = sgt::host::renderer_volumetric_lighting(renderer);
+    const bool enable_bloom = use_bloom;
+    const bool enable_exposure = use_exposure;
+    const bool enable_tonemap = use_tonemap;
+    const bool enable_cas = use_cas;
+    const bool enable_fxaa = use_fxaa;
+    const bool enable_blur = use_motion_blur;
+    const bool enable_temporal = use_mirror && temporal_provider != "off";
+
+    auto jobs = std::make_shared<std::vector<std::function<void()>>>();
+    const auto add_compute = [&](const char* name, SDL_GPUComputePipelineCreateInfo info)
+    {
+        std::string key(name);
+        jobs->push_back([this, gpu, key, info]()
+        {
+            if (warmup_cancel.load(std::memory_order_acquire)) return;
+            try
+            {
+                auto* p = load_compute(gpu, key.c_str(), info);
+                std::lock_guard<std::mutex> lock(warmup_mutex);
+                if (warmup_cancel.load(std::memory_order_acquire) || !prewarmed_compute.emplace(key, p).second)
+                    SDL_ReleaseGPUComputePipeline(gpu, p);
+            }
+            catch (...)
+            {
+            }
+        });
+    };
+    const auto add_filter = [&](const char* name, SDL_GPUTextureFormat format, unsigned samplers,
+                                unsigned storage = 0, unsigned num_targets = 1)
+    {
+        std::string shader_name(name);
+        std::string key = filter_pipeline_key(name, format, num_targets);
+        jobs->push_back([this, gpu, shader_name, key, format, samplers, storage, num_targets]()
+        {
+            if (warmup_cancel.load(std::memory_order_acquire)) return;
+            try
+            {
+                auto vs = load_shader(gpu, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
+                auto fs = load_shader(gpu, shader_name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, storage);
+                SDL_GPUColorTargetDescription colors[2]{};
+                colors[0].format = format;
+                colors[1].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+                pipeline.vertex_shader = vs.get();
+                pipeline.fragment_shader = fs.get();
+                pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+                pipeline.target_info.color_target_descriptions = colors;
+                pipeline.target_info.num_color_targets = num_targets;
+                auto* p = SDL_CreateGPUGraphicsPipeline(gpu, &pipeline);
+                if (!p) return;
+                std::lock_guard<std::mutex> lock(warmup_mutex);
+                if (warmup_cancel.load(std::memory_order_acquire) || !prewarmed_graphics.emplace(key, p).second)
+                    SDL_ReleaseGPUGraphicsPipeline(gpu, p);
+            }
+            catch (...)
+            {
+            }
+        });
+    };
+    enum class DrawWarmLayout { unpacked_table, static_table, normal, textured };
+    const auto add_draw_driver_warm = [&](DrawWarmLayout layout, const char* vs_name, const char* fs_name,
+                                          unsigned fs_samplers, unsigned fs_uniforms, unsigned fs_storage,
+                                          unsigned num_color_targets, bool spec_out)
+    {
+        std::string vs_str(vs_name), fs_str(fs_name);
+        jobs->push_back([this, gpu, layout, vs_str, fs_str, fs_samplers, fs_uniforms, fs_storage,
+                         num_color_targets, spec_out, color_fmt, depth_fmt]()
+        {
+            if (warmup_cancel.load(std::memory_order_acquire)) return;
+            try
+            {
+                const bool draw_table_vs = layout == DrawWarmLayout::unpacked_table || layout == DrawWarmLayout::static_table;
+                auto vs = load_shader(gpu, vs_str, SDL_GPU_SHADERSTAGE_VERTEX, 0,
+                                      draw_table_vs ? 0u : 1u, draw_table_vs ? 2u : 0u);
+                auto fs = load_shader(gpu, fs_str, SDL_GPU_SHADERSTAGE_FRAGMENT, fs_samplers, fs_uniforms, fs_storage);
+                SDL_GPUVertexAttribute attributes[9]{};
+                unsigned num_attributes = 8u;
+                uint32_t stride = 8u * 16u;
+                if (layout == DrawWarmLayout::static_table)
+                {
+                    stride = uint32_t(sizeof(StaticVertex));
+                    attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(StaticVertex, position)};
+                    attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT, offsetof(StaticVertex, normal)};
+                    attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, color)};
+                    attributes[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, secondary)};
+                    attributes[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(StaticVertex, uv)};
+                    attributes[5] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+                    num_attributes = 6u;
+                }
+                else if (layout == DrawWarmLayout::unpacked_table)
+                {
+                    for (unsigned i = 0; i < 8; ++i)
+                        attributes[i] = {i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, i * 16u};
+                    attributes[8] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+                    num_attributes = 9u;
+                }
+                else if (layout == DrawWarmLayout::normal)
+                {
+                    stride = uint32_t(sizeof(NormalVertex));
+                    attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(NormalVertex, position)};
+                    attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT, offsetof(NormalVertex, normal)};
+                    attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(NormalVertex, uv)};
+                    num_attributes = 3u;
+                }
+                else
+                {
+                    for (unsigned i = 0; i < 8; ++i)
+                        attributes[i] = {i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, i * 16u};
+                    num_attributes = 8u;
+                }
+                SDL_GPUVertexBufferDescription streams[]{
+                    {0, stride, SDL_GPU_VERTEXINPUTRATE_VERTEX, 0},
+                    {1, sizeof(uint32_t), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0}};
+                SDL_GPUColorTargetDescription targets[4]{};
+                targets[0].format = color_fmt;
+                for (unsigned i = 1; i < num_color_targets && i < 4; ++i)
+                    targets[i].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                (void)spec_out;
+                SDL_GPUGraphicsPipelineCreateInfo p{};
+                p.vertex_shader = vs.get();
+                p.fragment_shader = fs.get();
+                p.vertex_input_state = {streams, draw_table_vs ? 2u : 1u, attributes, num_attributes};
+                p.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+                p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+                p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+                p.depth_stencil_state.enable_depth_test = true;
+                p.depth_stencil_state.enable_depth_write = true;
+                p.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
+                p.target_info.color_target_descriptions = targets;
+                p.target_info.num_color_targets = num_color_targets;
+                p.target_info.has_depth_stencil_target = depth_fmt != SDL_GPU_TEXTUREFORMAT_INVALID;
+                p.target_info.depth_stencil_format = depth_fmt;
+                auto* pipeline = SDL_CreateGPUGraphicsPipeline(gpu, &p);
+                if (!pipeline) return;
+                std::lock_guard<std::mutex> lock(warmup_mutex);
+                if (warmup_cancel.load(std::memory_order_acquire))
+                    SDL_ReleaseGPUGraphicsPipeline(gpu, pipeline);
+                else
+                    driver_warm_pipelines.push_back(pipeline);
+            }
+            catch (...)
+            {
+            }
+        });
+    };
+
+    // Priority 1: heavy 3D draw shaders (heaviest first so parallel compilation finishes ASAP,
+    // starting with xbox_unpacked_table + xbox_track_texture_table which is hit during boot).
+    add_draw_driver_warm(DrawWarmLayout::unpacked_table, "xbox_unpacked_table", "xbox_track_texture_table", 16, 0, 3, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_track_texture_table_ao", 16, 0, 3, 4, true);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_reflections_table", 3, 0, 3, 3, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_masked_reflections_table", 4, 0, 3, 3, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_reflections_table_ao", 3, 0, 3, 4, true);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_masked_reflections_table_ao", 4, 0, 3, 4, true);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_track_texture_table", 16, 0, 3, 3, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_single_reflection", 2, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_triple_cube", 3, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_single_cube", 1, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_cube_pair", 2, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_textured_three_cubes", 4, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_blended_base_cube", 3, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_detail_reflections", 4, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_planar_reflections", 3, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_planar_pair", 2, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_textured_three_planar", 4, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::textured, "xbox_textured", "xbox_texture_mix", 2, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::textured, "xbox_textured", "xbox_four_tap", 4, 1, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::textured, "xbox_textured", "xbox_track_textured", 1, 2, 0, 1, false);
+    add_draw_driver_warm(DrawWarmLayout::textured, "xbox_textured", "xbox_track_diffuse", 0, 2, 0, 1, false);
+
+    // Priority 2: heaviest post-processing and SSR shaders.
+    if (enable_gtao)
+    {
+        add_filter("xbox_ao_trace", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 2, 0, 2);
+        add_filter("xbox_ao_resolve", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 4);
+        add_filter("xbox_ao_temporal", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 6);
+        add_filter("xbox_ao_apply", color_fmt, 6, 1);
+    }
+    if (enable_shadows)
+    {
+        add_filter("xbox_contact_apply", color_fmt, 10, 1);
+        SDL_GPUComputePipelineCreateInfo sss{};
+        sss.num_samplers = sss.num_readwrite_storage_textures = sss.num_uniform_buffers = 1;
+        sss.threadcount_x = 64;
+        sss.threadcount_y = sss.threadcount_z = 1;
+        add_compute("screen_space_shadows", sss);
+        for (const bool alpha_tested : {false, true})
+        {
+            jobs->push_back([this, gpu, alpha_tested]()
+            {
+                if (warmup_cancel.load(std::memory_order_acquire)) return;
+                try
+                {
+                    const char* name = alpha_tested ? "xbox_shadow_depth_alpha" : "xbox_shadow_depth";
+                    auto vs = load_shader(gpu, name, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+                    auto fs = load_shader(gpu, name, SDL_GPU_SHADERSTAGE_FRAGMENT, alpha_tested ? 1u : 0u, alpha_tested ? 1u : 0u);
+                    SDL_GPUVertexBufferDescription stream{0, uint32_t(sizeof(StaticVertex)), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+                    SDL_GPUVertexAttribute attributes[2]{
+                        {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0},
+                        {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(StaticVertex, uv)}};
+                    SDL_GPUGraphicsPipelineCreateInfo p{};
+                    p.vertex_shader = vs.get();
+                    p.fragment_shader = fs.get();
+                    p.vertex_input_state = {&stream, 1, attributes, alpha_tested ? 2u : 1u};
+                    p.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+                    p.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+                    p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+                    p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+                    p.rasterizer_state.enable_depth_bias = true;
+                    p.rasterizer_state.depth_bias_constant_factor = 1.5f;
+                    p.rasterizer_state.depth_bias_slope_factor = 2.0f;
+                    p.rasterizer_state.enable_depth_clip = false;
+                    p.depth_stencil_state.enable_depth_test = true;
+                    p.depth_stencil_state.enable_depth_write = true;
+                    p.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+                    p.target_info.num_color_targets = 0;
+                    p.target_info.has_depth_stencil_target = true;
+                    p.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+                    auto* pipeline = SDL_CreateGPUGraphicsPipeline(gpu, &p);
+                    if (!pipeline) return;
+                    std::lock_guard<std::mutex> lock(warmup_mutex);
+                    if (warmup_cancel.load(std::memory_order_acquire))
+                        SDL_ReleaseGPUGraphicsPipeline(gpu, pipeline);
+                    else
+                        driver_warm_pipelines.push_back(pipeline);
+                }
+                catch (...)
+                {
+                }
+            });
+        }
+    }
+    if (enable_ssgi)
+    {
+        add_filter("xbox_ssgi_trace", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3);
+        add_filter("xbox_ssgi_resolve", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
+        add_filter("xbox_ssgi_temporal", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 5);
+        add_filter("xbox_ssgi_apply", color_fmt, 6);
+    }
+    if (enable_ssr)
+    {
+        for (unsigned i = 0; i < sgt::host::ScreenSpaceReflections::prewarm_pipeline_count; ++i)
+        {
+            jobs->push_back([this, gpu, i]()
+            {
+                if (warmup_cancel.load(std::memory_order_acquire)) return;
+                try
+                {
+                    sgt::host::ScreenSpaceReflections::prewarm_pipeline(gpu, i);
+                }
+                catch (...)
+                {
+                }
+            });
+        }
+        SDL_GPUComputePipelineCreateInfo ssr_prep{};
+        ssr_prep.num_samplers = 6;
+        ssr_prep.num_readwrite_storage_textures = 4;
+        ssr_prep.num_uniform_buffers = 1;
+        ssr_prep.threadcount_x = ssr_prep.threadcount_y = 8;
+        ssr_prep.threadcount_z = 1;
+        add_compute("xbox_ssr_prepare", ssr_prep);
+    }
+    if (enable_gtao || enable_shadows || enable_ssgi || enable_ssr)
+        add_filter("xbox_ao_geometry", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 1);
+    {
+        SDL_GPUComputePipelineCreateInfo ibl{};
+        ibl.num_samplers = 3;
+        ibl.num_readwrite_storage_buffers = 1;
+        ibl.num_uniform_buffers = 1;
+        ibl.threadcount_x = 64;
+        ibl.threadcount_y = ibl.threadcount_z = 1;
+        add_compute("xbox_sky_ibl", ibl);
+    }
+    if (enable_shafts)
+    {
+        add_filter("xbox_shafts_trace", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3);
+        add_filter("xbox_shafts_apply", color_fmt, 3, 1);
+    }
+    add_filter("xbox_headlights_apply", color_fmt, 5, 1);
+    if (enable_temporal)
+    {
+        add_filter("xbox_temporal_output", color_fmt, 2);
+        jobs->push_back([this, gpu]()
+        {
+            if (warmup_cancel.load(std::memory_order_acquire)) return;
+            try
+            {
+                constexpr SDL_GPUTextureFormat formats[]{SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                    SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                    SDL_GPU_TEXTUREFORMAT_R8_UNORM};
+                auto vs = load_shader(gpu, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+                auto fs = load_shader(gpu, "xbox_temporal_prepare", SDL_GPU_SHADERSTAGE_FRAGMENT, 3);
+                SDL_GPUColorTargetDescription targets[4]{};
+                for (unsigned i = 0; i < 4; ++i) targets[i].format = formats[i];
+                SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+                pipeline.vertex_shader = vs.get();
+                pipeline.fragment_shader = fs.get();
+                pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+                pipeline.target_info.color_target_descriptions = targets;
+                pipeline.target_info.num_color_targets = 4;
+                auto* p = SDL_CreateGPUGraphicsPipeline(gpu, &pipeline);
+                if (!p) return;
+                std::lock_guard<std::mutex> lock(warmup_mutex);
+                if (warmup_cancel.load(std::memory_order_acquire) ||
+                    !prewarmed_graphics.emplace("xbox_temporal_prepare", p).second)
+                    SDL_ReleaseGPUGraphicsPipeline(gpu, p);
+            }
+            catch (...)
+            {
+            }
+        });
+    }
+    if (enable_blur)
+    {
+        SDL_GPUComputePipelineCreateInfo mt{};
+        mt.num_samplers = 1;
+        mt.num_readwrite_storage_textures = 1;
+        mt.num_uniform_buffers = 1;
+        mt.threadcount_x = mt.threadcount_y = 8;
+        mt.threadcount_z = 1;
+        add_compute("motion_tile", mt);
+        add_filter("motion_neighbor", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 1);
+        add_filter("xbox_camera_blur", color_fmt, 4);
+    }
+    if (enable_blur || enable_gtao || enable_ssgi)
+        add_filter("xbox_camera_velocity", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 1);
+    if (enable_exposure)
+    {
+        SDL_GPUComputePipelineCreateInfo clear_h{};
+        clear_h.num_readwrite_storage_textures = 1;
+        clear_h.threadcount_x = 128;
+        clear_h.threadcount_y = clear_h.threadcount_z = 1;
+        add_compute("exposure_histogram_clear", clear_h);
+        SDL_GPUComputePipelineCreateInfo build_h{};
+        build_h.num_readwrite_storage_textures = 1;
+        build_h.num_samplers = build_h.num_uniform_buffers = 1;
+        build_h.threadcount_x = build_h.threadcount_y = 16;
+        build_h.threadcount_z = 1;
+        add_compute("exposure_histogram", build_h);
+        add_filter("exposure_percentile", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 1);
+        add_filter("exposure_adapt", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 2);
+        if (!enable_tonemap)
+            add_filter("exposure_output", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
+    }
+    if (enable_bloom)
+    {
+        add_filter("bloom_extract", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
+        add_filter("bloom_filter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
+        if (!enable_tonemap)
+            add_filter("bloom_composite", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
+    }
+    if (enable_tonemap)
+        add_filter("gt7_output", color_fmt, 3);
+    if (enable_cas)
+        add_filter("cas", color_fmt, 1);
+    if (enable_fxaa)
+        add_filter("fxaa", color_fmt, 1);
+
+    if (jobs->empty()) return;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned workers = (std::min)(4u, (std::max)(2u, hw ? hw / 2u : 2u));
+    auto next_index = std::make_shared<std::atomic<size_t>>(0);
+    warmup_threads.reserve(workers);
+    for (unsigned w = 0; w < workers; ++w)
+    {
+        warmup_threads.emplace_back([this, jobs, next_index]()
+        {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            while (!warmup_cancel.load(std::memory_order_acquire))
+            {
+                const size_t idx = next_index->fetch_add(1, std::memory_order_relaxed);
+                if (idx >= jobs->size()) break;
+                (*jobs)[idx]();
+            }
+        });
+    }
+}
+
+void XboxGraphics::stop_background_warmup()
+{
+    warmup_cancel.store(true, std::memory_order_release);
+    for (auto& worker : warmup_threads)
+    {
+        if (worker.joinable()) worker.join();
+    }
+    warmup_threads.clear();
+
+    if (pending_temporal)
+    {
+        if (pending_temporal->future.valid())
+        {
+            try
+            {
+                (void)pending_temporal->future.get();
+            }
+            catch (...)
+            {
+            }
+        }
+        pending_temporal.reset();
+    }
+    for (auto& f : retired_temporal_tasks)
+    {
+        if (f.valid())
+        {
+            try
+            {
+                (void)f.get();
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    retired_temporal_tasks.clear();
+
+    if (device)
+    {
+        std::lock_guard<std::mutex> lock(warmup_mutex);
+        for (const auto& entry : prewarmed_compute)
+            if (entry.second) SDL_ReleaseGPUComputePipeline(device, entry.second);
+        prewarmed_compute.clear();
+        for (const auto& entry : prewarmed_graphics)
+            if (entry.second) SDL_ReleaseGPUGraphicsPipeline(device, entry.second);
+        prewarmed_graphics.clear();
+        for (auto* p : driver_warm_pipelines)
+            if (p) SDL_ReleaseGPUGraphicsPipeline(device, p);
+        driver_warm_pipelines.clear();
+        sgt::host::ScreenSpaceReflections::release_cached_pipelines(device);
+    }
+}
+
 bool XboxGraphics::ensure_temporal(unsigned width, unsigned height, std::ostream& log)
 {
     constexpr SDL_GPUTextureFormat formats[]{SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
         SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
         SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT};
+    reap_retired_temporal();
     if (width != temporal_width || height != temporal_height || !temporal)
     {
+        if (temporal_provider == "off") return false;
+        const bool rev_z = display_reversed_depth();
+        if (!pending_temporal ||
+            pending_temporal->width != width || pending_temporal->height != height ||
+            pending_temporal->provider != temporal_provider ||
+            pending_temporal->mode != temporal_mode ||
+            pending_temporal->reversed_depth != rev_z)
+        {
+            start_temporal_async(width, height);
+        }
+        if (!pending_temporal || !pending_temporal->future.valid() ||
+            pending_temporal->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            // Keep the main loop and loading screen responsive while DLSS/FSR/XeSS initializes asynchronously.
+            return false;
+        }
+        auto completed = pending_temporal->future.get();
+        pending_temporal.reset();
         if (temporal)
         {
             submit_draws();
@@ -754,13 +1351,12 @@ bool XboxGraphics::ensure_temporal(unsigned width, unsigned height, std::ostream
         temporal_width = width;
         temporal_height = height;
         temporal_frame = 0;
-        // Reversed-Z D32_FLOAT_S8_UINT uses inverted depth (1 = near, 0 = far).
-        temporal = std::make_unique<sgt::host::TemporalUpscaler>(
-            device, width, height, true, temporal_provider, temporal_mode, display_reversed_depth(), false);
-        if (!temporal->active())
+        temporal = std::move(completed.upscaler);
+        if (!temporal || !temporal->active())
         {
             log << temporal_provider << " unavailable. Using configured spatial filtering.\n" << std::flush;
             temporal_provider = "off";
+            temporal.reset();
             return false;
         }
         for (unsigned i = 0; i < temporal_textures.size(); ++i)
@@ -790,18 +1386,22 @@ SDL_GPUTexture* XboxGraphics::reconstruct_scene(SDL_GPUTexture* color, SDL_GPUTe
     if (!ensure_temporal(width, height, log)) return nullptr;
     if (!temporal_prepare)
     {
-        auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
-        auto fs = load_shader(device, "xbox_temporal_prepare", SDL_GPU_SHADERSTAGE_FRAGMENT, 3);
-        SDL_GPUColorTargetDescription targets[4]{};
-        for (unsigned i = 0; i < 4; ++i) targets[i].format = formats[i];
-        SDL_GPUGraphicsPipelineCreateInfo pipeline{};
-        pipeline.vertex_shader = vs.get();
-        pipeline.fragment_shader = fs.get();
-        pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        pipeline.target_info.color_target_descriptions = targets;
-        pipeline.target_info.num_color_targets = 4;
-        temporal_prepare = SDL_CreateGPUGraphicsPipeline(device, &pipeline);
-        if (!temporal_prepare) throw std::runtime_error(SDL_GetError());
+        temporal_prepare = take_prewarmed_graphics("xbox_temporal_prepare");
+        if (!temporal_prepare)
+        {
+            auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+            auto fs = load_shader(device, "xbox_temporal_prepare", SDL_GPU_SHADERSTAGE_FRAGMENT, 3);
+            SDL_GPUColorTargetDescription targets[4]{};
+            for (unsigned i = 0; i < 4; ++i) targets[i].format = formats[i];
+            SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+            pipeline.vertex_shader = vs.get();
+            pipeline.fragment_shader = fs.get();
+            pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            pipeline.target_info.color_target_descriptions = targets;
+            pipeline.target_info.num_color_targets = 4;
+            temporal_prepare = SDL_CreateGPUGraphicsPipeline(device, &pipeline);
+            if (!temporal_prepare) throw std::runtime_error(SDL_GetError());
+        }
     }
     std::array<float, 2> jitter{};
     if (jitter_frame == guest_frame)
@@ -2684,13 +3284,17 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
     }
     if (!ssr_prepare_pipeline)
     {
-        SDL_GPUComputePipelineCreateInfo info{};
-        info.num_samplers = 6;
-        info.num_readwrite_storage_textures = 4;
-        info.num_uniform_buffers = 1;
-        info.threadcount_x = info.threadcount_y = 8;
-        info.threadcount_z = 1;
-        ssr_prepare_pipeline = load_compute(device, "xbox_ssr_prepare", info);
+        ssr_prepare_pipeline = take_prewarmed_compute("xbox_ssr_prepare");
+        if (!ssr_prepare_pipeline)
+        {
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.num_samplers = 6;
+            info.num_readwrite_storage_textures = 4;
+            info.num_uniform_buffers = 1;
+            info.threadcount_x = info.threadcount_y = 8;
+            info.threadcount_z = 1;
+            ssr_prepare_pipeline = load_compute(device, "xbox_ssr_prepare", info);
+        }
     }
     if (!camera_continuous || ssr_history_frame + 1 != guest_frame)
         xbox_ssr->reset();
@@ -2990,11 +3594,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     {
         if (!contact_pipeline)
         {
-            SDL_GPUComputePipelineCreateInfo info{};
-            info.num_samplers = info.num_readwrite_storage_textures = info.num_uniform_buffers = 1;
-            info.threadcount_x = 64;
-            info.threadcount_y = info.threadcount_z = 1;
-            contact_pipeline = load_compute(device, "screen_space_shadows", info);
+            contact_pipeline = take_prewarmed_compute("screen_space_shadows");
+            if (!contact_pipeline)
+            {
+                SDL_GPUComputePipelineCreateInfo info{};
+                info.num_samplers = info.num_readwrite_storage_textures = info.num_uniform_buffers = 1;
+                info.threadcount_x = 64;
+                info.threadcount_y = info.threadcount_z = 1;
+                contact_pipeline = load_compute(device, "screen_space_shadows", info);
+            }
         }
         const unsigned sss_w = ssr_w;
         const unsigned sss_h = ssr_h;
@@ -3136,13 +3744,17 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             if (!motion_tile_compute)
             {
-                SDL_GPUComputePipelineCreateInfo info{};
-                info.num_samplers = 1;
-                info.num_readwrite_storage_textures = 1;
-                info.num_uniform_buffers = 1;
-                info.threadcount_x = info.threadcount_y = 8;
-                info.threadcount_z = 1;
-                motion_tile_compute = load_compute(device, "motion_tile", info);
+                motion_tile_compute = take_prewarmed_compute("motion_tile");
+                if (!motion_tile_compute)
+                {
+                    SDL_GPUComputePipelineCreateInfo info{};
+                    info.num_samplers = 1;
+                    info.num_readwrite_storage_textures = 1;
+                    info.num_uniform_buffers = 1;
+                    info.threadcount_x = info.threadcount_y = 8;
+                    info.threadcount_z = 1;
+                    motion_tile_compute = load_compute(device, "motion_tile", info);
+                }
             }
             if (!filter->output || w != filter->width || h != filter->height)
             {
@@ -3208,19 +3820,24 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         const auto format = (filter == &shafts_trace || ssgi_pass || ao_bent_pass || float_color_pass) ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : (ao_surface || baseline_pass) ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : tiles ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : velocity ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : intermediate ? SDL_GPU_TEXTUREFORMAT_R32_FLOAT : rgba_target_format;
         if (!filter->pipeline)
         {
-            auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
-            auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, storage);
-            SDL_GPUColorTargetDescription colors[2]{};
-            colors[0].format = format;
-            colors[1].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            SDL_GPUGraphicsPipelineCreateInfo pipeline{};
-            pipeline.vertex_shader = vs.get();
-            pipeline.fragment_shader = fs.get();
-            pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-            pipeline.target_info.color_target_descriptions = colors;
-            pipeline.target_info.num_color_targets = filter == &ao_trace ? 2u : 1u;
-            filter->pipeline = SDL_CreateGPUGraphicsPipeline(device, &pipeline);
-            if (!filter->pipeline) throw std::runtime_error(SDL_GetError());
+            const unsigned num_targets = filter == &ao_trace ? 2u : 1u;
+            filter->pipeline = take_prewarmed_graphics(filter_pipeline_key(name, format, num_targets));
+            if (!filter->pipeline)
+            {
+                auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
+                auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, storage);
+                SDL_GPUColorTargetDescription colors[2]{};
+                colors[0].format = format;
+                colors[1].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+                pipeline.vertex_shader = vs.get();
+                pipeline.fragment_shader = fs.get();
+                pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+                pipeline.target_info.color_target_descriptions = colors;
+                pipeline.target_info.num_color_targets = num_targets;
+                filter->pipeline = SDL_CreateGPUGraphicsPipeline(device, &pipeline);
+                if (!filter->pipeline) throw std::runtime_error(SDL_GetError());
+            }
         }
         const bool use_color_pool = !intermediate && format == rgba_target_format;
         SDL_GPUTexture* pass_output = nullptr;

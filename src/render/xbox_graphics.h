@@ -11,6 +11,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -18,6 +19,8 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 class XboxVirtualMemory;
@@ -724,6 +727,34 @@ class XboxGraphics
     SDL_GPUTexture* build_bloom_pyramid(SDL_GPUTexture* source, unsigned width, unsigned height, SDL_GPUTexture* exposure = nullptr);
     std::string temporal_provider, temporal_mode;
     std::unique_ptr<sgt::host::TemporalUpscaler> temporal;
+    struct AsyncTemporalResult
+    {
+        unsigned width = 0, height = 0;
+        std::string provider, mode;
+        bool reversed_depth = false;
+        std::unique_ptr<sgt::host::TemporalUpscaler> upscaler;
+    };
+    struct PendingTemporal
+    {
+        unsigned width = 0, height = 0;
+        std::string provider, mode;
+        bool reversed_depth = false;
+        std::future<AsyncTemporalResult> future;
+    };
+    std::optional<PendingTemporal> pending_temporal;
+    std::vector<std::future<AsyncTemporalResult>> retired_temporal_tasks;
+    std::mutex warmup_mutex;
+    std::atomic_bool warmup_cancel{false};
+    std::vector<std::thread> warmup_threads;
+    std::unordered_map<std::string, SDL_GPUComputePipeline*> prewarmed_compute;
+    std::unordered_map<std::string, SDL_GPUGraphicsPipeline*> prewarmed_graphics;
+    std::vector<SDL_GPUGraphicsPipeline*> driver_warm_pipelines;
+    void start_temporal_async(unsigned width, unsigned height);
+    void reap_retired_temporal();
+    void start_pipeline_warmup();
+    void stop_background_warmup();
+    SDL_GPUComputePipeline* take_prewarmed_compute(const std::string& key);
+    SDL_GPUGraphicsPipeline* take_prewarmed_graphics(const std::string& key);
     std::array<SDL_GPUTexture*, 5> temporal_textures{};
     SDL_GPUGraphicsPipeline* temporal_prepare = nullptr;
     SceneFilter temporal_output;
@@ -1527,6 +1558,7 @@ public:
         share_vertex_uniform = reinterpret_cast<ShareVertexUniform>(SDL_GetPointerProperty(properties, "sgt.d3d12.share_vertex_uniform", nullptr));
         create_mapped_draw = reinterpret_cast<CreateDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.create_draw_buffer", nullptr));
         map_mapped_draw = reinterpret_cast<MapDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.map_draw_buffer", nullptr));
+        start_pipeline_warmup();
     }
     XboxQol* qol = nullptr;
     bool draw_unused_catalog_name = false;

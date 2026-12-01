@@ -5,6 +5,7 @@
 #include <string_view>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct DiscEntry
@@ -20,6 +21,7 @@ class XboxDisc
     std::ifstream input;
     uint64_t length = 0;
     uint64_t partition_offset = 0;
+    std::unordered_map<uint64_t, std::vector<DiscEntry>> directory_cache;
 public:
     explicit XboxDisc(const std::filesystem::path& path);
     DiscEntry root;

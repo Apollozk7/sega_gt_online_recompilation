@@ -1385,6 +1385,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
 
 XboxGraphics::~XboxGraphics()
 {
+    stop_background_warmup();
     if (phys_host_base)
     {
         for (uint32_t p = 0; p < phys_pages; ++p)
@@ -1760,6 +1761,10 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
     log << "Xbox D3D created " << colors << " SDL color surfaces at " << request.desc[0].width
         << "x" << request.desc[0].height << ", depth " << request.desc[3].width << "x"
         << request.desc[3].height << " on " << SDL_GetGPUDeviceDriver(device) << ".\n" << std::flush;
+    const unsigned warm_w = (std::max)(request.desc[0].width, request.desc[3].width) * render_scale;
+    const unsigned warm_h = (std::max)(request.desc[0].height, request.desc[3].height) * render_scale;
+    if (warm_w && warm_h && use_mirror && temporal_provider != "off")
+        start_temporal_async(warm_w, warm_h);
     cpu.r[0] = 0;
     const auto caller = cpu.pop32();
     cpu.r[4] += 4;

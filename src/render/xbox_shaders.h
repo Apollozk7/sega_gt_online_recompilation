@@ -9,12 +9,33 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sgt::render
 {
+
+inline std::shared_ptr<const std::vector<uint8_t>> cached_shader_bytecode(const std::filesystem::path& path)
+{
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<const std::vector<uint8_t>>> cache;
+    const std::string key = path.u8string();
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (const auto it = cache.find(key); it != cache.end())
+            return it->second;
+    }
+    std::ifstream file(path, std::ios::binary);
+    auto code = std::make_shared<std::vector<uint8_t>>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    if (code->empty())
+        return {};
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto [it, inserted] = cache.emplace(key, std::move(code));
+    return it->second;
+}
 
 struct ReleaseShader
 {
@@ -36,15 +57,14 @@ inline ShaderHandle load_shader(SDL_GPUDevice* device, std::string name,
     name += stage == SDL_GPU_SHADERSTAGE_FRAGMENT ? ".frag" : ".vert";
     name += dxil ? ".dxil" : ".spv";
     const auto path = sgt::host::cache_directory() / "shaders" / name;
-    std::ifstream file(path, std::ios::binary);
-    std::vector<uint8_t> code((std::istreambuf_iterator<char>(file)), {});
-    if (code.empty())
+    const auto code = cached_shader_bytecode(path);
+    if (!code || code->empty())
     {
         throw std::runtime_error("Missing Xbox GPU shader " + name);
     }
     SDL_GPUShaderCreateInfo info{};
-    info.code = code.data();
-    info.code_size = code.size();
+    info.code = code->data();
+    info.code_size = code->size();
     info.entrypoint = "main";
     info.format = dxil ? SDL_GPU_SHADERFORMAT_DXIL : SDL_GPU_SHADERFORMAT_SPIRV;
     info.stage = stage;
@@ -65,14 +85,13 @@ inline SDL_GPUComputePipeline* load_compute(SDL_GPUDevice* device, const char* n
     const bool dxil = (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_DXIL) != 0;
     const auto path = sgt::host::cache_directory() / "shaders" /
                       (std::string(name) + (dxil ? ".comp.dxil" : ".comp.spv"));
-    std::ifstream input(path, std::ios::binary);
-    std::vector<uint8_t> code((std::istreambuf_iterator<char>(input)), {});
-    if (code.empty())
+    const auto code = cached_shader_bytecode(path);
+    if (!code || code->empty())
     {
         throw std::runtime_error("Missing GPU compute shader " + path.string());
     }
-    info.code = code.data();
-    info.code_size = code.size();
+    info.code = code->data();
+    info.code_size = code->size();
     info.entrypoint = "main";
     info.format = dxil ? SDL_GPU_SHADERFORMAT_DXIL : SDL_GPU_SHADERFORMAT_SPIRV;
     auto* result = SDL_CreateGPUComputePipeline(device, &info);

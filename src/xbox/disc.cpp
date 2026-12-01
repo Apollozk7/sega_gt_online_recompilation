@@ -95,6 +95,9 @@ std::vector<DiscEntry> XboxDisc::list(const DiscEntry& directory)
     if (!directory.directory() || directory.size > 16 * 1024 * 1024)
         throw std::runtime_error("Invalid Xbox disc directory");
     if (!directory.size) return {};
+    const uint64_t key = (uint64_t(directory.sector) << 32) | directory.size;
+    if (const auto cached = directory_cache.find(key); cached != directory_cache.end())
+        return cached->second;
     std::vector<uint8_t> data(directory.size);
     read(directory, 0, data.data(), directory.size);
     std::vector<uint32_t> pending{0};
@@ -115,12 +118,14 @@ std::vector<DiscEntry> XboxDisc::list(const DiscEntry& directory)
         }
     }
     std::vector<DiscEntry> result;
+    result.reserve(visited.size());
     for (auto offset : visited)
     {
         const auto* h = data.data() + offset;
         result.push_back({std::string(reinterpret_cast<const char*>(h + 14), h[13]),
                           word(h + 4), word(h + 8), h[12]});
     }
+    directory_cache.emplace(key, result);
     return result;
 }
 

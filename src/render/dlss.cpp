@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -97,7 +98,9 @@ struct Context
 
 std::shared_ptr<Context> context(SDL_GPUDevice* device)
 {
+    static std::mutex contexts_mutex;
     static std::map<SDL_GPUDevice*, std::weak_ptr<Context>> contexts;
+    std::lock_guard<std::mutex> lock(contexts_mutex);
     for (auto it = contexts.begin(); it != contexts.end();)
         if (it->second.expired())
             it = contexts.erase(it);
@@ -241,9 +244,14 @@ Dlss::Dlss(SDL_GPUDevice* device, int output_width, int output_height, bool hdr,
         if (!command)
             throw std::runtime_error(SDL_GetError());
         const bool ok = p.context->compute(command, nullptr, 0, Impl::create, &p);
-        if (!SDL_SubmitGPUCommandBuffer(command))
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (!fence)
             throw std::runtime_error(SDL_GetError());
-        SDL_WaitForGPUIdle(device);
+        // Poll the timeline fence without holding SDL's submit lock so background
+        // DLSS initialization never stalls the main render loop's submissions.
+        while (!SDL_QueryGPUFence(device, fence))
+            SDL_Delay(1);
+        SDL_ReleaseGPUFence(device, fence);
         if (!ok)
             throw std::runtime_error("NGX could not create DLSS Super Resolution");
         p.enabled = true;

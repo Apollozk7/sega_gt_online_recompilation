@@ -60,6 +60,7 @@ class XboxFiles
     std::map<uint32_t, std::string> open_links;
     uint32_t link_handle = 0x40000000;
     std::map<std::string, std::string> symbolic_links;
+    std::set<std::filesystem::path> created_volumes;
 public:
     explicit XboxFiles(XboxDisc& disc) : disc(disc) {}
     std::string storage_screen(Cpu& cpu, bool enabled, bool select_backup);
