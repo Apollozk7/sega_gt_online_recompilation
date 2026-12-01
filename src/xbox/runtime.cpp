@@ -2826,7 +2826,8 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 c.eip = ret;
                 return;
             }
-            if (c.eip == 0x172b50)
+            if (c.eip == 0x172b50 && c.rd32(0x51fc60) < 3u &&
+                !(car_render_stack && c.fs_base == car_render_thread && c.r[4] < car_render_stack))
             {
                 const auto model = c.rd32(c.r[4] + 4);
                 if (model && (model == c.rd32(0x572188) || model == c.rd32(0x56e8a0) || model == c.rd32(0x55e970)))

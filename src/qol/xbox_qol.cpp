@@ -286,6 +286,8 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
     {
         showroom_ui_hidden = false;
         showroom_wake_latch = false;
+        turntable_world_active = false;
+        turntable_world_yaw = 0.f;
     }
     else
     {
@@ -726,6 +728,15 @@ void XboxQol::rotate_world_matrix_y(Cpu& c, uint32_t world_matrix_addr, float ya
 
 void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr, uint32_t caller_16f8a0)
 {
+    if (c.rd32(0x51fc60u) >= 3u)
+    {
+        std::lock_guard guard(lock);
+        turntable_world_active = false;
+        turntable_world_yaw = 0.f;
+        showroom_active_ms = 0;
+        showroom_room_ms = 0;
+        return;
+    }
     const uint64_t now = SDL_GetTicks();
     if (caller_16f8a0 == 0x5ddbau)
     {

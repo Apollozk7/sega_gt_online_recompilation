@@ -40,8 +40,9 @@ cbuffer Settings : register(b0, space2)
     p.NearDepthValue = depthSettings.z;
     p.FarDepthValue = depthSettings.w;
     p.ArraySliceIndex = 0;
-    p.DepthTexture = sceneDepth;
-    p.PointBorderSampler = depthSampler;
+    uint dw, dh;
+    sceneDepth.GetDimensions(dw, dh);
+    p.DepthTextureSize = int2(dw, dh);
     p.OutputTexture = visibility;
-    WriteScreenSpaceShadow(p, int3(group), int(thread.x));
+    WriteScreenSpaceShadow(p, sceneDepth, int3(group), int(thread.x));
 }

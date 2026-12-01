@@ -1023,11 +1023,11 @@ void XboxGraphics::start_pipeline_warmup()
     // starting with xbox_unpacked_table + xbox_track_texture_table which is hit during boot).
     add_draw_driver_warm(DrawWarmLayout::unpacked_table, "xbox_unpacked_table", "xbox_track_texture_table", 16, 0, 3, 1, false);
     add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_track_texture_table_ao", 16, 0, 3, 4, true);
-    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_reflections_table", 3, 0, 3, 3, false);
-    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_masked_reflections_table", 4, 0, 3, 3, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_reflections_table_vel", 3, 0, 3, 2, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_masked_reflections_table_vel", 4, 0, 3, 2, false);
     add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_reflections_table_ao", 3, 0, 3, 4, true);
     add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_masked_reflections_table_ao", 4, 0, 3, 4, true);
-    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_track_texture_table", 16, 0, 3, 3, false);
+    add_draw_driver_warm(DrawWarmLayout::static_table, "xbox_static_table", "xbox_track_texture_table_vel", 16, 0, 3, 2, false);
     add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_single_reflection", 2, 1, 0, 1, false);
     add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_triple_cube", 3, 1, 0, 1, false);
     add_draw_driver_warm(DrawWarmLayout::normal, "xbox_normal", "xbox_single_cube", 1, 1, 0, 1, false);
@@ -1116,12 +1116,12 @@ void XboxGraphics::start_pipeline_warmup()
     {
         for (unsigned i = 0; i < sgt::host::ScreenSpaceReflections::prewarm_pipeline_count; ++i)
         {
-            jobs->push_back([this, gpu, i]()
+            jobs->push_back([this, gpu, i, color_fmt]()
             {
                 if (warmup_cancel.load(std::memory_order_acquire)) return;
                 try
                 {
-                    sgt::host::ScreenSpaceReflections::prewarm_pipeline(gpu, i);
+                    sgt::host::ScreenSpaceReflections::prewarm_pipeline(gpu, i, color_fmt);
                 }
                 catch (...)
                 {
@@ -3274,7 +3274,7 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
         if (!clear_pass) throw std::runtime_error(SDL_GetError());
         SDL_EndGPURenderPass(clear_pass);
         if (!SDL_SubmitGPUCommandBuffer(clear_cmd)) throw std::runtime_error(SDL_GetError());
-        xbox_ssr = std::make_unique<sgt::host::ScreenSpaceReflections>(device, ssr_w, ssr_h, false);
+        xbox_ssr = std::make_unique<sgt::host::ScreenSpaceReflections>(device, ssr_w, ssr_h, false, rgba_target_format);
         xbox_ssr_width = ssr_w;
         xbox_ssr_height = ssr_h;
         ssr_history_frame = 0;
@@ -3372,7 +3372,7 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
     auto* vel_tex = has_scene_velocity ? scene_velocity : ssr_zero_velocity;
     auto* result = xbox_ssr->render(cmd, input, ssr_prep_depth, ssr_prep_normals, vel_tex,
                                     ssr_prep_material, ssr_prep_baseline, ssr_cam, checkpoint,
-                                    out_w, out_h, out_target);
+                                    out_w, out_h, out_target, rgba_target_format);
     ssr_history_frame = guest_frame;
 
     if (verify_change)

@@ -55,7 +55,7 @@ struct StaticInput
     float2 uv : TEXCOORD4;
 };
 
-Output main(StaticInput packed, uint drawIndex : TEXCOORD8)
+Output main(StaticInput packed, uint drawIndex : TEXCOORD5)
 {
     dt = drawTable[drawIndex];
     DrawVertex v = (DrawVertex)0;
@@ -87,7 +87,7 @@ struct PackedInput
 
 Output main(PackedInput packed
 #ifdef XBOX_TEXTURE_TABLE
-    , uint drawIndex : TEXCOORD8
+    , uint drawIndex : TEXCOORD3
 #endif
     )
 {

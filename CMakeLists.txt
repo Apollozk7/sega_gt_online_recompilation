@@ -151,18 +151,25 @@ set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(COMPILED_SHADERS)
 
 function(compile_shader OUTPUT_NAME STAGE SOURCE_FILE)
-    cmake_parse_arguments(ARG "" "PROFILE" "DXC_EXTRA;GLSL_EXTRA;DEFINES;DEPENDS" ${ARGN})
+    cmake_parse_arguments(ARG "" "PROFILE" "DXC_EXTRA;GLSL_EXTRA;DEFINES;DEPENDS;SPV_FORMATS" ${ARGN})
     set(DEFINES_ARGS)
     foreach(DEF ${ARG_DEFINES})
         list(APPEND DEFINES_ARGS "-D${DEF}")
     endforeach()
     set(OUT_BASE "${SHADER_OUT_DIR}/${OUTPUT_NAME}.${STAGE}")
+    set(SPV_POST_CMD)
+    set(EXTRA_DEPENDS)
+    if(ARG_SPV_FORMATS)
+        set(SPV_POST_CMD COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/set_spv_image_formats.py" "${OUT_BASE}.spv" ${ARG_SPV_FORMATS})
+        set(EXTRA_DEPENDS "${CMAKE_SOURCE_DIR}/tools/set_spv_image_formats.py")
+    endif()
     add_custom_command(
         OUTPUT "${OUT_BASE}.dxil" "${OUT_BASE}.spv"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
         COMMAND "${DXC_EXECUTABLE}" -T ${ARG_PROFILE} ${ARG_DXC_EXTRA} -E main -O3 ${DEFINES_ARGS} -Fo "${OUT_BASE}.dxil" "${SOURCE_FILE}"
         COMMAND "${GLSLANG_EXECUTABLE}" -D -V ${ARG_GLSL_EXTRA} ${DEFINES_ARGS} -S ${STAGE} -e main --hlsl-iomap --auto-sampled-textures -o "${OUT_BASE}.spv" "${SOURCE_FILE}"
-        DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS}
+        ${SPV_POST_CMD}
+        DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS} ${EXTRA_DEPENDS}
         VERBATIM
     )
     set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.dxil" "${OUT_BASE}.spv" PARENT_SCOPE)
@@ -228,19 +235,27 @@ set(XBOX_FRAGMENT_VARIANTS
     xbox_reflections
     xbox_diffuse
 )
-compile_shader(xbox_textured frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_textured     frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_textured_vel frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
 foreach(VARIANT ${XBOX_FRAGMENT_VARIANTS})
     string(TOUPPER "${VARIANT}" DEFINE_NAME)
     compile_shader(${VARIANT} frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES "${DEFINE_NAME}=1" DEPENDS ${XBOX_FS_DEPS})
+    if(NOT "${VARIANT}" STREQUAL "xbox_reflections_baseline")
+        compile_shader(${VARIANT}_vel frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES "${DEFINE_NAME}=1" XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+    endif()
 endforeach()
 
-compile_shader(xbox_texture_table            frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TEXTURE_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_track_texture_table      frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TRACK_TEXTURED=1 XBOX_TEXTURE_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_track_texture_table_ao   frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TRACK_TEXTURED=1 XBOX_TEXTURE_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_reflections_table        frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_reflections_table_ao     frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_masked_reflections_table    frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_MASKED_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
-compile_shader(xbox_masked_reflections_table_ao frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_MASKED_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_texture_table                frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TEXTURE_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_texture_table_vel            frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TEXTURE_TABLE=1 XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_track_texture_table          frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TRACK_TEXTURED=1 XBOX_TEXTURE_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_track_texture_table_vel      frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TRACK_TEXTURED=1 XBOX_TEXTURE_TABLE=1 XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_track_texture_table_ao       frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_TRACK_TEXTURED=1 XBOX_TEXTURE_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_reflections_table            frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_reflections_table_vel        frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_reflections_table_ao         frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_masked_reflections_table     frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_MASKED_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_masked_reflections_table_vel frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_MASKED_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_masked_reflections_table_ao  frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_MASKED_REFLECTIONS=1 XBOX_REFLECTION_TABLE=1 XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
 
 # Core Xbox render-pass fragment shaders
 compile_shader(xbox_clear            frag "${SHADER_SRC_DIR}/xbox_clear.frag.hlsl"        PROFILE ps_6_0)
@@ -250,6 +265,7 @@ compile_shader(xbox_shadow_depth     frag "${SHADER_SRC_DIR}/xbox_shadow_depth.f
 compile_shader(xbox_shadow_depth_alpha frag "${SHADER_SRC_DIR}/xbox_shadow_depth.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_SHADOW_ALPHA=1)
 compile_shader(xbox_wheel_mask       frag "${SHADER_SRC_DIR}/xbox_wheel_mask.frag.hlsl"   PROFILE ps_6_0)
 compile_shader(xbox_hud_limit        frag "${SHADER_SRC_DIR}/xbox_hud_limit.frag.hlsl"    PROFILE ps_6_0)
+compile_shader(xbox_copy             frag "${SHADER_SRC_DIR}/xbox_copy.frag.hlsl"         PROFILE ps_6_0)
 compile_shader(xbox_mirror_resolve   frag "${SHADER_SRC_DIR}/xbox_mirror_resolve.frag.hlsl" PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
 compile_shader(xbox_scene_depth      frag "${SHADER_SRC_DIR}/xbox_scene_depth.frag.hlsl"  PROFILE ps_6_0)
 compile_shader(xbox_camera_velocity  frag "${SHADER_SRC_DIR}/xbox_camera_velocity.frag.hlsl" PROFILE ps_6_0)
@@ -293,13 +309,13 @@ compile_shader(exposure_histogram       comp "${SHADER_SRC_DIR}/exposure_histogr
 compile_shader(exposure_histogram_clear comp "${SHADER_SRC_DIR}/exposure_histogram_clear.comp.hlsl" PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
 compile_shader(xbox_visibility          comp "${SHADER_SRC_DIR}/xbox_visibility.comp.hlsl"          PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/xbox_visibility_sum.hlsli")
 compile_shader(xbox_visibility_total    comp "${SHADER_SRC_DIR}/xbox_visibility_total.comp.hlsl"    PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/xbox_visibility_sum.hlsli")
-compile_shader(xbox_ssr_prepare         comp "${SHADER_SRC_DIR}/xbox_ssr_prepare.comp.hlsl"         PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
-compile_shader(motion_tile              comp "${SHADER_SRC_DIR}/motion_tile.comp.hlsl"              PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
-foreach(SSSR_PASS depth intersect reproject prefilter temporal)
-    compile_shader(ssr_${SSSR_PASS} comp "${SHADER_SRC_DIR}/ssr_${SSSR_PASS}.comp.hlsl"
-        PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1
-        DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
-endforeach()
+compile_shader(xbox_ssr_prepare         comp "${SHADER_SRC_DIR}/xbox_ssr_prepare.comp.hlsl"         PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u1=rgba16f u2=rgba16f u3=rgba16f DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
+compile_shader(motion_tile              comp "${SHADER_SRC_DIR}/motion_tile.comp.hlsl"              PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rg16f)
+compile_shader(ssr_depth                comp "${SHADER_SRC_DIR}/ssr_depth.comp.hlsl"                PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+compile_shader(ssr_intersect            comp "${SHADER_SRC_DIR}/ssr_intersect.comp.hlsl"            PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+compile_shader(ssr_reproject            comp "${SHADER_SRC_DIR}/ssr_reproject.comp.hlsl"            PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=rgba16f u2=r16f u3=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+compile_shader(ssr_prefilter            comp "${SHADER_SRC_DIR}/ssr_prefilter.comp.hlsl"            PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f u2=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+compile_shader(ssr_temporal             comp "${SHADER_SRC_DIR}/ssr_temporal.comp.hlsl"             PROFILE cs_6_2 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f u2=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
 
 add_custom_target(compiled_shaders DEPENDS ${COMPILED_SHADERS})
 add_dependencies(sega_gt_online compiled_shaders)

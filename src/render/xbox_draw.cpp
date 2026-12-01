@@ -433,11 +433,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         uint32_t(draw_raster.front_face) | (uint32_t(draw_raster.cull_mode) << 8) |
             (uint32_t(draw_raster.enable_depth_bias) << 16) | (uint32_t(depth_clip_enabled) << 17) | (uint32_t(packed_color) << 18) | (uint32_t(packed_normal) << 19),
         bias_bits(draw_raster.depth_bias_constant_factor), bias_bits(draw_raster.depth_bias_slope_factor)};
-    const bool texture_table = ((material.sampler_count == 1 && material.is_textured) || material.diffuse ||
+    static const bool no_table_env = SDL_getenv("SGT_NO_TABLE") != nullptr;
+    const bool texture_table = !no_table_env && ((material.sampler_count == 1 && material.is_textured) || material.diffuse ||
         (material.texture_mix && !material.edge_filter && !material.glare_sum && detail_unit == 1)) &&
         !planar_base && !points && (!projected_texture || (!packed_normal && !packed_color)) &&
         !material.preview_color && !material.negative_filter && !material.print_filter && !material.glare_extract && !gaussian_ramp;
-    const bool reflection_table = !texture_table &&
+    const bool reflection_table = !no_table_env && !texture_table &&
         (material.is_reflections || (material.masked_texture && !material.detail_reflections && !material.blended_base_cube && !material.planar_reflections && !material.planar_pair && !material.textured_three_planar && !material.textured_three_reflections && !material.triple_cube)) &&
         !planar_base && !points && !projected_texture && !check_geometry;
     std::array<uint32_t, 7> resolved_pipeline_key{};
@@ -506,10 +507,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             ? (spec_out ? "xbox_reflections_table_ao" : "xbox_reflections_table")
             : (spec_out ? "xbox_masked_reflections_table_ao" : "xbox_masked_reflections_table");
         if (baseline) fragment_name = "xbox_reflections_baseline";
+        std::string resolved_fragment = fragment_name;
+        if (velocity_out && !wheel_mask && !baseline && !spec_out) resolved_fragment += "_vel";
         const unsigned fs_samplers = table ? 16 : wheel_mask ? 0 : material.sampler_count;
         const unsigned fs_uniforms = draw_table_vs ? 0 : (relight ? 2 : 1);
         const unsigned fs_storage = (table || refl_table) ? 3 : 0;
-        auto fs = load_shader(device, fragment_name, SDL_GPU_SHADERSTAGE_FRAGMENT, fs_samplers, fs_uniforms, fs_storage);
+        auto fs = load_shader(device, resolved_fragment.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, fs_samplers, fs_uniforms, fs_storage);
         SDL_GPUColorTargetDescription color{};
         color.format = color_format;
         color.blend_state = blend;
@@ -558,7 +561,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, color)};
             attributes[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(StaticVertex, secondary)};
             attributes[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(StaticVertex, uv)};
-            attributes[5] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+            attributes[5] = {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
             num_attributes = 6u;
         }
         else
@@ -581,7 +584,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, static_packed_input ? offsetof(StaticVertex, position) : offsetof(NormalVertex, position)};
                 attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT, static_packed_input ? offsetof(StaticVertex, normal) : offsetof(NormalVertex, normal)};
                 attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_packed_input ? offsetof(StaticVertex, uv) : offsetof(NormalVertex, uv)};
-                if (draw_table_vs) attributes[3] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+                if (draw_table_vs) attributes[3] = {3, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
                 num_attributes = draw_table_vs ? 4u : 3u;
             }
             attributes[8] = {8, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
@@ -3176,7 +3179,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             caster.is_player_car = indexed_car && (scene_id == 0 || indexed_mesh.owner == 0);
             caster.car_owner = indexed_car ? indexed_mesh.owner : UINT32_MAX;
             caster.model_view = mv;
-            if (alpha_test && alpha_compare != SDL_GPU_COMPAREOP_ALWAYS && !material.diffuse && bindings[0].texture && bindings[0].sampler)
+            const bool slot0_is_2d = !material.diffuse && !material.projector_only &&
+                !(material.reflections && !material.planar_reflections && first_reflection == 0);
+            if (alpha_test && alpha_compare != SDL_GPU_COMPAREOP_ALWAYS && slot0_is_2d && bindings[0].texture && bindings[0].sampler)
             {
                 caster.alpha_tested = true;
                 caster.alpha_ref = alpha_reference / 255.f;
@@ -4051,7 +4056,7 @@ void XboxGraphics::clear_region(uint32_t mask, int aux_target)
     if (!pipeline)
     {
         auto vert = load_shader(device, "xbox_clear", SDL_GPU_SHADERSTAGE_VERTEX, 0);
-        auto frag = load_shader(device, "xbox_clear", SDL_GPU_SHADERSTAGE_FRAGMENT, 0);
+        auto frag = load_shader(device, channels ? "xbox_clear" : "xbox_shadow_depth", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, channels ? 1u : 0u);
         SDL_GPUGraphicsPipelineCreateInfo desc{};
         desc.vertex_shader = vert.get();
         desc.fragment_shader = frag.get();
@@ -4105,7 +4110,7 @@ void XboxGraphics::clear_region(uint32_t mask, int aux_target)
     SDL_SetGPUScissor(pass, &clip);
     SDL_SetGPUStencilReference(pass, uint8_t(clear_zstencil));
     SDL_PushGPUVertexUniformData(command, 0, z, sizeof(z));
-    SDL_PushGPUFragmentUniformData(command, 0, &rgba, sizeof(rgba));
+    if (channels) SDL_PushGPUFragmentUniformData(command, 0, &rgba, sizeof(rgba));
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
     if (++pending_draw_count >= max_draws_per_submission) submit_draws();

@@ -19,10 +19,12 @@ class ScreenSpaceReflections
 {
 public:
     using PassCheckpoint = std::function<SDL_GPUCommandBuffer*(const char*)>;
-    ScreenSpaceReflections(SDL_GPUDevice*, unsigned width, unsigned height, bool own_output = true);
+    ScreenSpaceReflections(SDL_GPUDevice*, unsigned width, unsigned height, bool own_output = true,
+                           SDL_GPUTextureFormat output_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     ~ScreenSpaceReflections();
     static constexpr unsigned prewarm_pipeline_count = 6;
-    static void prewarm_pipeline(SDL_GPUDevice* device, unsigned index);
+    static void prewarm_pipeline(SDL_GPUDevice* device, unsigned index,
+                                 SDL_GPUTextureFormat output_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     static void release_cached_pipelines(SDL_GPUDevice* device);
     void reset();
     // Output remains at the scene's internal resolution, before DLSS/FXAA and UI.
@@ -31,7 +33,8 @@ public:
                            SDL_GPUTexture* material, SDL_GPUTexture* baseline,
                            const ReflectionCamera&, const PassCheckpoint& checkpoint = {},
                            unsigned out_width = 0, unsigned out_height = 0,
-                           SDL_GPUTexture* external_output = nullptr);
+                           SDL_GPUTexture* external_output = nullptr,
+                           SDL_GPUTextureFormat external_output_format = SDL_GPU_TEXTUREFORMAT_INVALID);
 
 private:
     struct Impl;

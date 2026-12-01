@@ -35,7 +35,7 @@ struct CachedSsrPipelines
     SDL_GPUComputePipeline* reproject = nullptr;
     SDL_GPUComputePipeline* prefilter = nullptr;
     SDL_GPUComputePipeline* temporal = nullptr;
-    SDL_GPUGraphicsPipeline* composite = nullptr;
+    std::map<SDL_GPUTextureFormat, SDL_GPUGraphicsPipeline*> composites;
 };
 
 std::mutex ssr_pipeline_cache_mutex;
@@ -61,7 +61,7 @@ SDL_GPUComputePipeline* create_ssr_compute(SDL_GPUDevice* device, const char* na
     return p;
 }
 
-SDL_GPUGraphicsPipeline* create_ssr_composite(SDL_GPUDevice* device)
+SDL_GPUGraphicsPipeline* create_ssr_composite(SDL_GPUDevice* device, SDL_GPUTextureFormat output_format)
 {
     auto shader = [&](const char* stage, SDL_GPUShaderStage kind)
     {
@@ -83,7 +83,7 @@ SDL_GPUGraphicsPipeline* create_ssr_composite(SDL_GPUDevice* device)
     auto* vs = shader("vert", SDL_GPU_SHADERSTAGE_VERTEX);
     auto* fs = shader("frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
     SDL_GPUColorTargetDescription target{};
-    target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    target.format = output_format;
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = vs;
     info.fragment_shader = fs;
@@ -118,22 +118,23 @@ SDL_GPUComputePipeline* ensure_ssr_compute_cached(SDL_GPUDevice* device,
     return created;
 }
 
-SDL_GPUGraphicsPipeline* ensure_ssr_composite_cached(SDL_GPUDevice* device)
+SDL_GPUGraphicsPipeline* ensure_ssr_composite_cached(SDL_GPUDevice* device, SDL_GPUTextureFormat output_format)
 {
     {
         std::lock_guard<std::mutex> lock(ssr_pipeline_cache_mutex);
-        if (auto it = ssr_pipeline_cache.find(device); it != ssr_pipeline_cache.end() && it->second.composite)
-            return it->second.composite;
+        if (auto it = ssr_pipeline_cache.find(device); it != ssr_pipeline_cache.end())
+            if (auto cit = it->second.composites.find(output_format); cit != it->second.composites.end() && cit->second)
+                return cit->second;
     }
-    auto* created = create_ssr_composite(device);
+    auto* created = create_ssr_composite(device, output_format);
     std::lock_guard<std::mutex> lock(ssr_pipeline_cache_mutex);
-    auto& entry = ssr_pipeline_cache[device];
-    if (entry.composite)
+    auto& slot = ssr_pipeline_cache[device].composites[output_format];
+    if (slot)
     {
         SDL_ReleaseGPUGraphicsPipeline(device, created);
-        return entry.composite;
+        return slot;
     }
-    entry.composite = created;
+    slot = created;
     return created;
 }
 
@@ -239,7 +240,7 @@ struct ScreenSpaceReflections::Impl
 };
 
 ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, unsigned h,
-                                               bool own_output)
+                                               bool own_output, SDL_GPUTextureFormat output_format)
     : impl_(std::make_unique<Impl>(d, w, h))
 {
     auto& p = *impl_;
@@ -315,11 +316,12 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     // The stock prefilter declares a sample count UAV but does not write it.
     p.prefilter = ensure_ssr_compute_cached(d, &CachedSsrPipelines::prefilter, "prefilter", 7, 2);
     p.temporal = ensure_ssr_compute_cached(d, &CachedSsrPipelines::temporal, "temporal", 7, 2);
-    p.composite = ensure_ssr_composite_cached(d);
+    p.composite = ensure_ssr_composite_cached(d, output_format);
     SDL_Log("FidelityFX SSSR + reflection denoiser ready: %ux%u, %u depth mips", w, h, p.levels);
 }
 
-void ScreenSpaceReflections::prewarm_pipeline(SDL_GPUDevice* device, unsigned index)
+void ScreenSpaceReflections::prewarm_pipeline(SDL_GPUDevice* device, unsigned index,
+                                              SDL_GPUTextureFormat output_format)
 {
     if (!device) return;
     switch (index)
@@ -329,7 +331,7 @@ void ScreenSpaceReflections::prewarm_pipeline(SDL_GPUDevice* device, unsigned in
     case 2: ensure_ssr_compute_cached(device, &CachedSsrPipelines::prefilter, "prefilter", 7, 2); break;
     case 3: ensure_ssr_compute_cached(device, &CachedSsrPipelines::temporal, "temporal", 7, 2); break;
     case 4: ensure_ssr_compute_cached(device, &CachedSsrPipelines::reduce, "depth", 1, 1); break;
-    case 5: ensure_ssr_composite_cached(device); break;
+    case 5: ensure_ssr_composite_cached(device, output_format); break;
     default: break;
     }
 }
@@ -341,13 +343,13 @@ void ScreenSpaceReflections::release_cached_pipelines(SDL_GPUDevice* device)
         std::lock_guard<std::mutex> lock(ssr_pipeline_cache_mutex);
         auto it = ssr_pipeline_cache.find(device);
         if (it == ssr_pipeline_cache.end()) return;
-        entry = it->second;
+        entry = std::move(it->second);
         ssr_pipeline_cache.erase(it);
     }
     for (auto* p : {entry.reduce, entry.intersect, entry.reproject, entry.prefilter, entry.temporal})
         if (p) SDL_ReleaseGPUComputePipeline(device, p);
-    if (entry.composite)
-        SDL_ReleaseGPUGraphicsPipeline(device, entry.composite);
+    for (auto& [fmt, composite] : entry.composites)
+        if (composite) SDL_ReleaseGPUGraphicsPipeline(device, composite);
 }
 
 ScreenSpaceReflections::~ScreenSpaceReflections() = default;
@@ -364,7 +366,8 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
                                                const ReflectionCamera& camera,
                                                const PassCheckpoint& checkpoint,
                                                unsigned out_width, unsigned out_height,
-                                               SDL_GPUTexture* external_output)
+                                               SDL_GPUTexture* external_output,
+                                               SDL_GPUTextureFormat external_output_format)
 {
     auto mark = [&](const char* label)
     {
@@ -452,6 +455,10 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     p.copy(c, material, p.material_history, p.width, p.height);
     mark("ssr.history_copies");
     SDL_GPUTexture* composite_out = external_output ? external_output : p.output;
+    SDL_GPUGraphicsPipeline* composite_pipeline =
+        (external_output && external_output_format != SDL_GPU_TEXTUREFORMAT_INVALID)
+            ? ensure_ssr_composite_cached(p.device, external_output_format)
+            : p.composite;
     const unsigned cw = out_width ? out_width : p.width;
     const unsigned ch = out_height ? out_height : p.height;
     SDL_GPUColorTargetInfo target{};
@@ -460,7 +467,7 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     target.store_op = SDL_GPU_STOREOP_STORE;
     auto* pass = SDL_BeginGPURenderPass(c, &target, 1, nullptr);
     check(pass != nullptr);
-    SDL_BindGPUGraphicsPipeline(pass, p.composite);
+    SDL_BindGPUGraphicsPipeline(pass, composite_pipeline);
     SDL_GPUTextureSamplerBinding in[] = {{color, p.point},
                                          {material, p.point},
                                          {p.radiance_history[next], p.point},

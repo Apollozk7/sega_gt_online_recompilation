@@ -45,8 +45,11 @@ min16float3 FFX_DNSR_Reflections_LoadRadianceReprojected(int2 pixel_coordinate) 
 min16float FFX_DNSR_Reflections_LoadRoughness(int2 pixel_coordinate) { return (min16float)g_roughness.Load(int3(clamp(pixel_coordinate, 0, int2(g_buffer_dimensions)-1), 0)).a; }
 min16float FFX_DNSR_Reflections_LoadVariance(int2 pixel_coordinate) { return (min16float)g_in_variance.Load(int3(pixel_coordinate, 0)).x; }
 min16float FFX_DNSR_Reflections_LoadNumSamples(int2 pixel_coordinate) { return (min16float)g_in_sample_count.Load(int3(pixel_coordinate, 0)).x; }
+static float4 s_temporal_radiance = 0;
+
 void FFX_DNSR_Reflections_StoreTemporalAccumulation(int2 pixel_coordinate, min16float3 radiance, min16float variance) {
-    if (all(pixel_coordinate < int2(g_buffer_dimensions))) g_out_radiance[pixel_coordinate] = radiance.xyzz;
+    s_temporal_radiance = radiance.xyzz;
+    if (all(pixel_coordinate < int2(g_buffer_dimensions))) g_out_radiance[pixel_coordinate] = s_temporal_radiance;
     if (all(pixel_coordinate < int2(g_buffer_dimensions))) g_out_variance[pixel_coordinate] = variance.x;
 }
 
@@ -99,8 +102,7 @@ void main(uint lane : SV_GroupIndex, uint2 group : SV_GroupID) {
         float n = max(g_in_sample_count.Load(int3(pixel, 0)), 1.0);
         float weight = (g_history_valid != 0 && n > 1.01) ? min(1.0 - 1.0 / n, 0.92) : 0.0;
         float accConf = lerp(currConf, prevConf, weight);
-        float4 outVal = g_out_radiance[pixel];
-        outVal.w = rough < 0.8 ? accConf : 0.0;
-        g_out_radiance[pixel] = outVal;
+        s_temporal_radiance.w = rough < 0.8 ? accConf : 0.0;
+        g_out_radiance[pixel] = s_temporal_radiance;
     }
 }

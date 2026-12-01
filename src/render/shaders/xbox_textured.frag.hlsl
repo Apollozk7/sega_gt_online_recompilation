@@ -790,7 +790,7 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
     output.ssrSurface = fogColor.w != 0 ? float4(0, 0, 0, 0) : gSsrSurfaceOut;
     return output;
 }
-#else
+#elif defined(XBOX_VELOCITY_OUT)
 struct ColorVelocityOutput
 {
     float4 color : SV_Target0;
@@ -827,5 +827,35 @@ ColorVelocityOutput main(float4 position : SV_Position, float4 color : COLOR0, f
                  );
     output.velocity = computeVelocity(currUVClip, prevUVClip, eyePos);
     return output;
+}
+#else
+float4 main(float4 position : SV_Position, float4 color : COLOR0, float3 uvq : TEXCOORD0,
+            float3 env1 : TEXCOORD1, float3 env2 : TEXCOORD2, float4 secondaryColor : COLOR1,
+            float3 maskUV : TEXCOORD3, float fogFactor : TEXCOORD4
+#if defined(XBOX_TEXTURE_TABLE) || defined(XBOX_REFLECTION_TABLE)
+            , nointerpolation uint drawIndex : TEXCOORD5
+#endif
+            , float3 eyePos : TEXCOORD6, float3 eyeNormal : TEXCOORD7
+            , float4 currUVClip : TEXCOORD8, float3 prevUVClip : TEXCOORD9
+#if defined(XBOX_TEXTURE_TABLE) || defined(XBOX_REFLECTION_TABLE)
+            , bool isFrontFace : SV_IsFrontFace
+#endif
+            ) : SV_Target0
+{
+#ifdef XBOX_TEXTURE_TABLE
+    dt = drawTable[drawIndex];
+    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+#elif defined(XBOX_REFLECTION_TABLE)
+    dt = drawTable[drawIndex];
+    dt2 = drawTable[drawIndex + 1];
+    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+#endif
+    return shade(position, color, uvq, env1, env2, secondaryColor, maskUV, fogFactor,
+#ifdef XBOX_TEXTURE_TABLE
+                 1, eyePos, eyeNormal, dt.drawMeta.x
+#else
+                 cubeRadianceScale.rgb, eyePos, eyeNormal
+#endif
+                 );
 }
 #endif

@@ -4805,7 +4805,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
     const uint32_t showroom_shadow_mesh = cpu.rd32(0x572188);
     const bool is_showroom_floor = showroom_floor_mesh && mesh_ptr == showroom_floor_mesh;
     const bool is_showroom_shadow = showroom_shadow_mesh && mesh_ptr == showroom_shadow_mesh;
-    const float showroom_floor_yaw = ((is_showroom_floor || is_showroom_shadow) && input && input->qol)
+    const float showroom_floor_yaw = (cpu.rd32(0x51fc60u) < 3u && (is_showroom_floor || is_showroom_shadow) && input && input->qol)
                                          ? input->qol->active_turntable_yaw()
                                          : 0.f;
     if (std::abs(showroom_floor_yaw) >= 1e-6f)

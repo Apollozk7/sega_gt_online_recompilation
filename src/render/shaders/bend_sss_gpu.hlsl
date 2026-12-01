@@ -152,22 +152,18 @@
 										// If 'PointBorderSampler' is an Unnormalized sampler, then this value can be hard-coded to 1.
 										// The 'USE_HALF_PIXEL_OFFSET' macro might need to be defined if sampling at exact pixel coordinates isn't precise (e.g., if odd patterns appear in the shadow).
         int ArraySliceIndex;
-                                            // Both texture are changed to untyped and float4 to integrated easier in the engine compare to the original
-        Texture2D<float> DepthTexture; // Depth Buffer Texture (rasterized non-linear depth)
+        int2 DepthTextureSize;
         RWTexture2D<float> OutputTexture; // Output screen-space shadow buffer (typically single-channel, 8bit)
-
-        SamplerState PointBorderSampler; // A point sampler, with Wrap Mode set to Clamp-To-Border-Color (D3D12_TEXTURE_ADDRESS_MODE_BORDER), and Border Color set to "FarDepthValue" (typically zero), or some other far-depth value out of DepthBounds.
-										// If you have issues where invalid shadows are appearing from off-screen, it is likely that this sampler is not correctly setup
     };
 
 
 // SDL has no clamp-to-border sampler mode. Match Bend's far-depth border explicitly,
 // and map deterministically into scaled depth buffers to avoid 2x/4x/6x texel-boundary beating.
-float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2 depthSize, float2 depthStep)
+float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 basePixel, int2 outSize, int2 depthSize, float2 depthStep)
 {
     if (any(basePixel < 0) || any(basePixel >= outSize)) return p.FarDepthValue;
     int2 c = clamp(int2((float2(basePixel) + 0.5) * depthStep), int2(0, 0), depthSize - 1);
-    return p.DepthTexture.Load(int3(c, 0));
+    return depthTex.Load(int3(c, 0));
 }
 
 #if !defined(WAVE_SIZE) || !defined(SAMPLE_COUNT) || !defined(HARD_SHADOW_SAMPLES) || !defined(FADE_OUT_SAMPLES)
@@ -253,7 +249,7 @@ float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2
 	//
 	//	(int3)	inGroupID:			Compute shader group id register (SV_GroupID)
 	//	(int)	inGroupThreadId:	Compute shader group thread id register (SV_GroupThreadID)
-	void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int inGroupThreadID)
+	void WriteScreenSpaceShadow(DispatchParameters inParameters, Texture2D<float> depthTex, int3 inGroupID, int inGroupThreadID)
 	{
 		float2 xy_delta;
 		float2 pixel_xy;
@@ -271,9 +267,7 @@ float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2
 		const float direction = -inParameters.LightCoordinate.w;
 		const float z_sign = inParameters.NearDepthValue > inParameters.FarDepthValue ? -1 : +1;
 
-		uint dw, dh;
-		inParameters.DepthTexture.GetDimensions(dw, dh);
-		int2 depthSize = int2(dw, dh);
+		int2 depthSize = inParameters.DepthTextureSize;
 		int2 outSize = max(int2(round(1.0 / inParameters.InvDepthTextureSize)), int2(1, 1));
 		float2 depthStep = float2(depthSize) * inParameters.InvDepthTextureSize;
 
@@ -299,8 +293,8 @@ float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2
 			int bias = bilinear > 0 ? 1 : -1;
 			int2 offset_xy = int2(x_axis_major ? 0 : bias, x_axis_major ? bias : 0);
 
-			depths.x = ReadBendDepthFast(inParameters, read_coord, outSize, depthSize, depthStep);
-			depths.y = ReadBendDepthFast(inParameters, read_coord + offset_xy, outSize, depthSize, depthStep);
+			depths.x = ReadBendDepthFast(inParameters, depthTex, read_coord, outSize, depthSize, depthStep);
+			depths.y = ReadBendDepthFast(inParameters, depthTex, read_coord + offset_xy, outSize, depthSize, depthStep);
 
 			// Depth thresholds (bilinear/shadow thickness) are based on a fractional ratio of the difference between sampled depth and the far clip depth
 			float far_depth_delta           = abs(inParameters.FarDepthValue - depths.x);
@@ -421,13 +415,13 @@ float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2
         // Device depth is affine across a planar receiver. Reject samples on its
         // local tangent plane so long, grazing walls cannot shadow themselves.
         float center_depth = sampling_depth[0];
-        float receiver_depth = ReadBendDepthFast(inParameters, write_coord, outSize, depthSize, depthStep);
+        float receiver_depth = ReadBendDepthFast(inParameters, depthTex, write_coord, outSize, depthSize, depthStep);
         // A four-pixel baseline reduces depth-rounding error; choose the
         // smaller slope to avoid crossing silhouettes into unrelated surfaces.
-        float negX = receiver_depth - ReadBendDepthFast(inParameters, write_coord - int2(4, 0), outSize, depthSize, depthStep);
-        float posX = ReadBendDepthFast(inParameters, write_coord + int2(4, 0), outSize, depthSize, depthStep) - receiver_depth;
-        float negY = receiver_depth - ReadBendDepthFast(inParameters, write_coord - int2(0, 4), outSize, depthSize, depthStep);
-        float posY = ReadBendDepthFast(inParameters, write_coord + int2(0, 4), outSize, depthSize, depthStep) - receiver_depth;
+        float negX = receiver_depth - ReadBendDepthFast(inParameters, depthTex, write_coord - int2(4, 0), outSize, depthSize, depthStep);
+        float posX = ReadBendDepthFast(inParameters, depthTex, write_coord + int2(4, 0), outSize, depthSize, depthStep) - receiver_depth;
+        float negY = receiver_depth - ReadBendDepthFast(inParameters, depthTex, write_coord - int2(0, 4), outSize, depthSize, depthStep);
+        float posY = ReadBendDepthFast(inParameters, depthTex, write_coord + int2(0, 4), outSize, depthSize, depthStep) - receiver_depth;
         float2 gradient = float2(
             (abs(negX) < abs(posX) ? negX : posX) * 0.25,
             (abs(negY) < abs(posY) ? negY : posY) * 0.25);

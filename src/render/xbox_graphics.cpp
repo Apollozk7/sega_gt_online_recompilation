@@ -1,4 +1,5 @@
 #include "render/xbox_graphics.h"
+#include "render/xbox_shaders.h"
 #include "qol/xbox_qol.h"
 #include "render/road_markings.h"
 #include "render/controller_icons.h"
@@ -165,6 +166,8 @@ void XboxGraphics::end_mesh_pass()
     mesh_sampler_count = 0;
     mesh_blend_alpha = -1.0f;
     mesh_lighting_constants_current = false;
+    mesh_vertex_constants_size = 0;
+    mesh_fragment_constants_size = 0;
     mesh_draw_table_mode = 0;
     mesh_texture_slots_bound = false;
     mesh_color = mesh_depth = mesh_baseline = mesh_velocity = mesh_ssr_surface = nullptr;
@@ -686,13 +689,35 @@ std::vector<uint32_t> XboxGraphics::read_target(SDL_GPUTexture* texture, int wid
         const auto release = [this](SDL_GPUTexture* p) { SDL_ReleaseGPUTexture(device, p); };
         std::unique_ptr<SDL_GPUTexture, decltype(release)> snapshot(SDL_CreateGPUTexture(device, &desc), release);
         if (!snapshot) throw std::runtime_error(SDL_GetError());
+        if (!copy_pipeline)
+        {
+            auto vs = sgt::render::load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+            auto fs = sgt::render::load_shader(device, "xbox_copy", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+            SDL_GPUColorTargetDescription target{};
+            target.format = desc.format;
+            SDL_GPUGraphicsPipelineCreateInfo info{};
+            info.vertex_shader = vs.get();
+            info.fragment_shader = fs.get();
+            info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            info.target_info.color_target_descriptions = &target;
+            info.target_info.num_color_targets = 1;
+            copy_pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+            if (!copy_pipeline) throw std::runtime_error(SDL_GetError());
+        }
         auto* command = draw_commands();
-        SDL_GPUBlitInfo blit{};
-        blit.source = {texture, 0, 0, x * scale, y * scale, desc.width * scale, desc.height * scale};
-        blit.destination = {snapshot.get(), 0, 0, 0, 0, desc.width, desc.height};
-        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-        blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(command, &blit);
+        SDL_GPUColorTargetInfo target{};
+        target.texture = snapshot.get();
+        target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        target.store_op = SDL_GPU_STOREOP_STORE;
+        auto* pass = SDL_BeginGPURenderPass(command, &target, 1, nullptr);
+        if (!pass) throw std::runtime_error(SDL_GetError());
+        SDL_BindGPUGraphicsPipeline(pass, copy_pipeline);
+        const SDL_GPUTextureSamplerBinding binding{texture, point_sampler()};
+        SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+        const float rect[4]{float(x * scale), float(y * scale), float(desc.width * scale), float(desc.height * scale)};
+        SDL_PushGPUFragmentUniformData(command, 0, rect, sizeof(rect));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
         // Record the conversion and its download on the same ordered GPU list.
         return read_target(snapshot.get(), width, height);
     }
@@ -1460,7 +1485,8 @@ XboxGraphics::~XboxGraphics()
     for (auto* texture : temporal_textures)
         if (texture) SDL_ReleaseGPUTexture(device, texture);
     if (temporal_prepare) SDL_ReleaseGPUGraphicsPipeline(device, temporal_prepare);
-    if (histogram) SDL_ReleaseGPUTexture(device, histogram);
+    if (copy_pipeline) SDL_ReleaseGPUGraphicsPipeline(device, copy_pipeline);
+    if (histogram) SDL_ReleaseGPUBuffer(device, histogram);
     if (previous_exposure) SDL_ReleaseGPUTexture(device, previous_exposure);
     if (contact_pipeline) SDL_ReleaseGPUComputePipeline(device, contact_pipeline);
     if (contact_mask) SDL_ReleaseGPUTexture(device, contact_mask);
