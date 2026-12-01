@@ -1201,6 +1201,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     }
     ++guest_frame;
     scene_depths.clear();
+    filtered_scene_source = nullptr;
+    filtered_scene_output = nullptr;
     shadow_casters.clear();
     shadow_casters_target = nullptr;
     // Wrap dynamic vertex/index ring buffers cleanly between frames before they cross

@@ -703,6 +703,12 @@ class XboxGraphics
     uint64_t* bound_color_revision = nullptr;
     void cache_color_binding();
     std::set<SDL_GPUTexture*> scene_images;
+    SDL_GPUTexture* filtered_scene_source = nullptr;
+    SDL_GPUTexture* filtered_scene_output = nullptr;
+    uint64_t filtered_scene_revision = 0;
+    uint64_t filtered_scene_frame = 0;
+    unsigned filtered_scene_width = 0, filtered_scene_height = 0;
+    static bool is_course_scene(uint32_t scene) { return scene >= 3u && scene <= 5u; }
     std::map<std::array<uint32_t, 3>, SDL_GPUTexture*> feedback_copies;
     struct SceneFilter
     {

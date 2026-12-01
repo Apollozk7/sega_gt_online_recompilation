@@ -11,7 +11,15 @@ cbuffer Factors : register(b0, space3) { float4 factor[5]; }
 float2 depthBytes(int2 pixel, int2 dimensions)
 {
     float z = depth.Load(int3(clamp(pixel, int2(0, 0), dimensions - 1), 0));
-    if (factor[4].z > 0.5) z = 1.0 - z;
+    if (factor[4].w > 0.0)
+    {
+        float zRev = factor[4].z > 0.5 ? z : (1.0 - z);
+        z = (factor[4].w * (1.0 - zRev)) / max(factor[4].w + zRev, 1e-12);
+    }
+    else if (factor[4].z > 0.5)
+    {
+        z = 1.0 - z;
+    }
     uint d = uint(round(saturate(z) * 16777215.0));
     return float2((d >> 8) & 255, d >> 16) / 255.0;
 }

@@ -271,7 +271,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool course_light_surface = (use_track_lighting || check_pbr) && original_material && fixed && lighting && light_mask &&
         !count_visibility && course_renderer_entered && (vertex_formats[0] & 255) == 0x32 &&
         (material.is_textured || material.diffuse) &&
-        cpu.rd32(0x51fc60) == 3;
+        is_course_scene(cpu.rd32(0x51fc60));
     const bool track_lighting = course_light_surface && use_track_lighting;
     if (check_pbr && course_light_surface && !track_lighting && verified_track_lighting)
     {
@@ -280,7 +280,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     const PaintStrip* paint = nullptr;
     if ((use_road_paint || check_road_paint) && primitive == 6 && fixed && !lighting && !count_visibility && original_material &&
-        !indexed_car && cpu.rd32(0x51fc60) == 3 && cpu.rd32(indexed_material + 0x8c) &&
+        !indexed_car && is_course_scene(cpu.rd32(0x51fc60)) && cpu.rd32(indexed_material + 0x8c) &&
         (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000)
     {
         const auto key = cpu.rd32(indexed_material + 0x90);
@@ -1100,7 +1100,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             std::copy_n(shader_lights.begin(), active_lights, constants.lights.begin());
         const bool additive_blend = blend.enable_blend &&
             blend.dst_color_blendfactor == SDL_GPU_BLENDFACTOR_ONE;
-        const bool skip_sky_pbr = !indexed_car && cpu.rd32(0x51fc60) == 3 &&
+        const bool skip_sky_pbr = !indexed_car && is_course_scene(cpu.rd32(0x51fc60)) &&
                                   (!fog_enabled || !draw_depth.enable_depth_write);
         const bool skip_particle_pbr = emissive_only_material || additive_blend || translucent_particle;
         if (use_pbr && original_material && active_lights && !skip_sky_pbr && !skip_particle_pbr)
@@ -1157,7 +1157,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     else if (use_pbr && fixed && !lighting && fog_enabled && original_material && !indexed_car && texture_table && !material.diffuse &&
              !count_visibility && !mirror_active && !preview && !projected_texture && !paint &&
-             cpu.rd32(0x51fc60) == 3 && cpu.rd32(indexed_material + 0x8c) &&
+             is_course_scene(cpu.rd32(0x51fc60)) && cpu.rd32(indexed_material + 0x8c) &&
              (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000)
     {
         const uint32_t tex_key = cpu.rd32(indexed_material + 0x90);
@@ -1282,7 +1282,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // draw of the frame so every 3D vertex shares the same subpixel offset and
     // per-pixel velocity history.
     const auto active_scene = cpu.rd32(0x51fc60);
-    const bool race_3d = active_scene == 3 && course_renderer_entered && !cpu.rd32(0x4e42f4);
+    const bool race_3d = is_course_scene(active_scene) && course_renderer_entered && !cpu.rd32(0x4e42f4);
     const bool full_3d = fixed && depth_target && !mirror_active && !count_visibility &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         color_format == rgba_target_format;
@@ -1736,7 +1736,21 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         log << "Xbox course texture readback matched all " << verified_mip_chain << " mip levels.\n" << std::flush;
         reported_mip_chain = true;
     }
-    const bool feedback = texture == color_target;
+    const bool filterable_scene_read = material.sampler_count == 1 || material.four_tap || material.edge_filter || material.glare_sum;
+    const bool filter_source_eligible = texture && filterable_scene_read && !fixed && !preview && !projected_texture &&
+        (sampled_target || (pitched && unit.texture));
+    bool feedback = texture == color_target;
+    if (feedback && filter_source_eligible && scene_images.find(texture) != scene_images.end())
+    {
+        const unsigned width = pitched ? unit.width : 1u << ((unit.format >> 20) & 15);
+        const unsigned height = pitched ? unit.height : 1u << ((unit.format >> 24) & 15);
+        auto* filtered = filter_scene(texture, width, height, log);
+        if (filtered != color_target)
+        {
+            texture = filtered;
+            feedback = false;
+        }
+    }
     SDL_GPUTextureCreateInfo snapshot{};
     if (feedback)
     {
@@ -1753,7 +1767,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (!copy) throw std::runtime_error(SDL_GetError());
         texture = copy;
     }
-    if (texture && material.sampler_count == 1 && !fixed && !preview && !projected_texture && (sampled_target || (pitched && unit.texture)))
+    if (!feedback && filter_source_eligible)
     {
         const unsigned width = pitched ? unit.width : 1u << ((unit.format >> 20) & 15);
         const unsigned height = pitched ? unit.height : 1u << ((unit.format >> 24) & 15);
@@ -1807,6 +1821,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             const auto& t = texture_units[i];
             auto* source = t.texture ? t.texture : upload_guest_texture(cpu, t);
             if (source == color_target) cpu.stop(cpu.eip, "Xbox four-tap framebuffer feedback");
+            if (!fixed && t.texture && scene_images.find(source) != scene_images.end())
+                source = filter_scene(source, t.width, t.height, log);
             bindings[i] = {source, sampler_for(t, false)};
         }
     if (second_uv)
@@ -2105,7 +2121,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !blend.enable_blend && (mask & 7) == 7 && !mirror_active && !count_visibility && !feedback &&
         !surface_clip.x && !surface_clip.y && color_format == rgba_target_format;
     const uint32_t ssr_scene = cpu.rd32(0x51fc60);
-    const bool ssr_scene_ok = (course_renderer_entered && ssr_scene == 3 && !cpu.rd32(0x4e42f4)) || ssr_scene == 0;
+    const bool ssr_scene_ok = (course_renderer_entered && is_course_scene(ssr_scene) && !cpu.rd32(0x4e42f4)) || ssr_scene == 0;
     const bool capture_baseline = use_ssr && (!use_pbr || check_geometry) && opaque_car_reflection &&
         depth_target && draw_depth.enable_depth_write && !draw_raster.enable_depth_bias && surface_clip.w >= 640 &&
         ssr_scene_ok;
@@ -3086,8 +3102,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 && (!blend.enable_blend || alpha_test))
     {
         const uint32_t scene_id = cpu.rd32(0x51fc60);
-        const bool is_sky = !indexed_car && scene_id == 3 && !fog_enabled;
-        const bool baked_static_course = !indexed_car && scene_id == 3 && course_shadow_cache.valid &&
+        const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
+        const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
             indexed_material && course_shadow_cache.baked_materials.count(indexed_material) != 0;
         const auto& mv = model_view[0];
         const float det3 = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9]) -
@@ -3590,7 +3606,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (image == scene_depths.end())
         {
             const auto scene = cpu.rd32(0x51fc60);
-            const bool race = scene == 3 && course_renderer_entered && !cpu.rd32(0x4e42f4);
+            const bool race = is_course_scene(scene) && course_renderer_entered && !cpu.rd32(0x4e42f4);
             const bool parked_car = scene < 3u && ((use_mirror && temporal_provider != "off") || use_shadows || use_ssgi || use_gtao || use_ssr || showroom_ao_probe || garage_capture) &&
                 indexed_car && original_material && lighting;
             // D3DDevice_GetTransform(1) reads the SDK projection after 0x16f650

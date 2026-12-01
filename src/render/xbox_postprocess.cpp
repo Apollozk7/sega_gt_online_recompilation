@@ -603,7 +603,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
 {
     if (current_camera.valid) return;
     const auto actor = race ? cpu.rd32(0x4aad78) : 0;
-    if (race && !actor) return;
+    if (race && !actor && cpu.rd32(0x51fc60) == 3u) return;
     // D3DDevice_GetTransform reads adjacent row-vector VIEW and PROJECTION slots.
     const auto dev = cpu.rd32(0x214f88);
     const auto view = dev + 0xc60;
@@ -2799,6 +2799,12 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
 SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned width, unsigned height, std::ostream& log)
 {
     if (scene_images.find(source) == scene_images.end()) return source;
+    const uint64_t source_rev = texture_revisions[source];
+    if (filtered_scene_output && filtered_scene_source == source &&
+        filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
+        filtered_scene_width == width && filtered_scene_height == height)
+        return filtered_scene_output;
+    const unsigned orig_w = width, orig_h = height;
     const int selection = int(use_fxaa) | (int(use_cas) << 1) | (int(use_tonemap) << 2) | (int(use_bloom) << 3) | (int(use_exposure) << 4);
     if (selection != last_verified_filters && check_geometry)
     {
@@ -4107,6 +4113,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             log << "=== END GPU PASS PROFILE ===\n" << std::flush;
         }
     }
+    filtered_scene_source = source;
+    filtered_scene_output = input;
+    filtered_scene_revision = source_rev;
+    filtered_scene_frame = guest_frame;
+    filtered_scene_width = orig_w;
+    filtered_scene_height = orig_h;
     return input;
 }
 

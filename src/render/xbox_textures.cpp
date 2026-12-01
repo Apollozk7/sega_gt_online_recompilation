@@ -235,6 +235,8 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
     std::memcpy(quad.scale_bias.data(), vertex_constants[0].data(), 8);
     std::memcpy(quad.scale_bias.data() + 2, vertex_constants[1].data(), 8);
     auto* scene = focus ? unit.texture : filter_scene(unit.texture, unit.width, unit.height, log);
+    auto* sharp_scene = focus ? filter_scene(texture_units[2].texture, texture_units[2].width, texture_units[2].height, log)
+                              : texture_units[2].texture;
     // UV normalization uses Xbox coordinates, but the PAL display filter operates on the rendered image.
     const auto source_scale = target_scale(unit.texture);
     const float settings[] = {quad.target[2] / source_scale, quad.target[3] / source_scale, (stage.factor0 >> 24) / 255.f, specular ? 1.f : 0.f};
@@ -263,7 +265,7 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
     }
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
     const SDL_GPUTextureSamplerBinding bindings[]{{scene, focus ? point_sampler() : screen_sampler},
-        {texture_units[1].texture, screen_sampler}, {texture_units[2].texture, screen_sampler}};
+        {texture_units[1].texture, screen_sampler}, {sharp_scene, screen_sampler}};
     SDL_BindGPUFragmentSamplers(pass, 0, bindings, focus ? 3 : 1);
     if (focus)
     {
@@ -275,6 +277,30 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
         }
         factors[3][2] = float(1u << (combiners[3].rgb_outputs >> 16));
         factors[4][2] = display_reversed_depth() ? 1.f : 0.f;
+        // 0x17e510 computes DoF focus depths in linear W-buffer space (dist - near) / (far - near)
+        // when D3DZB_USEW (rd32(0x49871c) == 2) is active, whereas our PC depth target stores
+        // hyperbolic Z (reversed on D32_FLOAT_S8_UINT). Pass k = near / (far - near) = m10 / m11 - 1
+        // so xbox_replay_depth converts hyperbolic Z back to the exact Xbox W-buffer value.
+        float w_buffer_k = 0.f;
+        if (cpu.rd32(0x49871c) == 2u)
+        {
+            const auto dev = cpu.rd32(0x214f88);
+            const auto proj = dev ? dev + 0xca0 : 0u;
+            const float m10 = proj ? cpu.rdf32(proj + 40) : 0.f;
+            const float m11 = proj ? cpu.rdf32(proj + 44) : 0.f;
+            const float m15 = proj ? cpu.rdf32(proj + 60) : 1.f;
+            if (m11 != 0.f && m15 == 0.f && std::isfinite(m10) && std::isfinite(m11))
+            {
+                const float k = m10 / m11 - 1.f;
+                if (k > 0.f && std::isfinite(k)) w_buffer_k = k;
+            }
+            else if (current_camera.valid && current_camera.projection[11] != 0.f && current_camera.projection[15] == 0.f)
+            {
+                const float k = current_camera.projection[10] / current_camera.projection[11] - 1.f;
+                if (k > 0.f && std::isfinite(k)) w_buffer_k = k;
+            }
+        }
+        factors[4][3] = w_buffer_k;
         SDL_PushGPUFragmentUniformData(command, 0, factors.data(), sizeof(factors));
     }
     else SDL_PushGPUFragmentUniformData(command, 0, settings, sizeof(settings));
