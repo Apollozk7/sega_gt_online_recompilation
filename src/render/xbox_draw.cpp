@@ -818,8 +818,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     if (hi_phys > (64u << 20)) { can_cache = false; break; }
                     const uint32_t span_bytes = uint32_t(hi_phys - lo_phys);
                     uint32_t dma_remaining = 0;
-                    const uint32_t guest_addr = guest_memory->dma_address(cpu, uint32_t(lo_phys), sz, &dma_remaining);
-                    if (dma_remaining < span_bytes) { can_cache = false; break; }
+                    uint32_t guest_addr = 0;
+                    if (!guest_memory->try_dma_address(uint32_t(lo_phys), sz, guest_addr, &dma_remaining) ||
+                        dma_remaining < span_bytes)
+                    {
+                        can_cache = false;
+                        break;
+                    }
                     uint32_t fp = 0, lp = 0;
                     if (!arm_write_barrier(cpu, guest_addr, span_bytes, fp, lp)) { can_cache = false; break; }
                     bool merged = false;

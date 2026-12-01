@@ -928,7 +928,15 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
 {
     const auto readable = [&](uint32_t addr, uint32_t bytes) -> bool
     {
-        return addr >= 0x10000u && addr < 0xf0000000u && uint64_t(addr) + bytes <= 0xf0000000ull;
+        if (addr < 0x10000u || addr >= 0xf0000000u || uint64_t(addr) + bytes > 0xf0000000ull)
+            return false;
+        if (addr >= 0x80000000u && addr < 0x84000000u)
+        {
+            uint32_t checked = 0;
+            return uint64_t(addr) + bytes <= 0x84000000ull &&
+                   guest_memory->try_dma_address(addr - 0x80000000u, bytes, checked);
+        }
+        return true;
     };
     const uint32_t obj = cpu.r[1];
     if (!readable(obj + 0x34u, 4u)) return;

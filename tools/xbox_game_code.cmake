@@ -119,6 +119,16 @@ add_custom_command(OUTPUT "${generated}/translation.stamp"
         --callback-table 0x2b6a18:0x2b6a28
         # Car Information overlay interfaces (installed parts, event eligibility and coordinator, including vtordisp thunk 0x5fe80 -> 0x5f4e0).
         --callback-table 0x2b2708:0x2b2720 --callback-table 0x2b2738:0x2b2768
+        # Race pause dialog switch tables in 0x11e9f0 (including Restart Race case 6 at 0x11ec17, previously blocked by .data weak seed 0x11ec40).
+        --callback-table 0x11ee00:0x11ee54
+        # Other switch jump tables in .text whose case targets collided with bogus 16-byte-aligned .data weak seeds.
+        --callback-table 0x9f730:0x9f760 --callback-table 0xd1318:0xd1328
+        --callback-table 0xdf840:0xdf854 --callback-table 0xe07f4:0xe0818
+        --callback-table 0xe90e4:0xe90fc --callback-table 0xeb8f4:0xeb924
+        --callback-table 0xf0830:0xf0844 --callback-table 0xf2d80:0xf2e08
+        --callback-table 0xf55bc:0xf55d8 --callback-table 0xf9cdc:0xf9d0c
+        --callback-table 0x113fac:0x113ff0 --callback-table 0x125290:0x1252b0
+        --callback-table 0x12ba50:0x12ba60 --callback-table 0x16378c:0x1637b0
         --code-sections .text,D3D,D3DX,XGRPH,DSOUND,WMADEC,PSFD00,PSFD_I,PSFD_B,PSFD_P,XONLINE,XNET,XPP --out "${generated}"
     COMMAND "${CMAKE_COMMAND}" -E touch "${generated}/translation.stamp"
     DEPENDS "${xbe}" ${seed_file} src/xbox/native_services.cpp "${CMAKE_CURRENT_LIST_FILE}" "${x86}/translate.py" ${observed_seeds} VERBATIM)

@@ -3444,8 +3444,9 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
     if (vb_end > (64u << 20)) return false;
     const uint32_t vb_bytes = uint32_t(vb_end - vb_begin);
     uint32_t dma_remaining = 0;
-    const uint32_t vb_guest_addr = guest_memory->dma_address(cpu, uint32_t(vb_begin), stride, &dma_remaining);
-    if (vb_bytes > dma_remaining) return false;
+    uint32_t vb_guest_addr = 0;
+    if (!guest_memory->try_dma_address(uint32_t(vb_begin), stride, vb_guest_addr, &dma_remaining) || vb_bytes > dma_remaining)
+        return false;
     uint32_t vb_fp = 0, vb_lp = 0;
     if (!arm_write_barrier(cpu, vb_guest_addr, vb_bytes, vb_fp, vb_lp)) return false;
 
@@ -3678,8 +3679,9 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
 
     const uint32_t vb_bytes = uint32_t(vb_end - vb_begin);
     uint32_t dma_remaining = 0;
-    const uint32_t vb_guest_addr = guest_memory->dma_address(cpu, uint32_t(vb_begin), stride, &dma_remaining);
-    if (vb_bytes > dma_remaining) return false;
+    uint32_t vb_guest_addr = 0;
+    if (!guest_memory->try_dma_address(uint32_t(vb_begin), stride, vb_guest_addr, &dma_remaining) || vb_bytes > dma_remaining)
+        return false;
     uint32_t vb_fp = 0, vb_lp = 0;
     if (!arm_write_barrier(cpu, vb_guest_addr, vb_bytes, vb_fp, vb_lp)) return false;
 
