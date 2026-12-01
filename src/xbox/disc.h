@@ -18,7 +18,8 @@ struct DiscEntry
 class XboxDisc
 {
     std::ifstream input;
-    uint64_t length;
+    uint64_t length = 0;
+    uint64_t partition_offset = 0;
 public:
     explicit XboxDisc(const std::filesystem::path& path);
     DiscEntry root;

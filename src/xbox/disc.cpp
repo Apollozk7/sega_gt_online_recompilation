@@ -45,18 +45,46 @@ XboxDisc::XboxDisc(const std::filesystem::path& path) : input(path, std::ios::bi
 {
     if (!input || input.tellg() < 0) throw std::runtime_error("Cannot open the selected disc image");
     length = uint64_t(input.tellg());
-    std::array<uint8_t, 2048> descriptor;
-    read_at(input, 65536, descriptor.data(), descriptor.size());
-    if (std::memcmp(descriptor.data(), "MICROSOFT*XBOX*MEDIA", 20) ||
-        std::memcmp(descriptor.data() + 2028, "MICROSOFT*XBOX*MEDIA", 20))
-        throw std::runtime_error("Expected an Xbox XISO with a sector-zero partition");
+    constexpr uint64_t descriptor_offset = 32ull * 2048;
+    // Sector-zero XISO, full Redump Original Xbox (XGD1), and XGD2/XGD3 partition offsets.
+    constexpr std::array<uint64_t, 4> partition_offsets{0ull, 0x18300000ull, 0x0FD90000ull, 0x02080000ull};
+    std::array<uint8_t, 2048> descriptor{};
+    bool found = false;
+    for (const uint64_t offset : partition_offsets)
+    {
+        if (offset + descriptor_offset + descriptor.size() > length) continue;
+        read_at(input, offset + descriptor_offset, descriptor.data(), descriptor.size());
+        if (!std::memcmp(descriptor.data(), "MICROSOFT*XBOX*MEDIA", 20) &&
+            !std::memcmp(descriptor.data() + 2028, "MICROSOFT*XBOX*MEDIA", 20))
+        {
+            partition_offset = offset;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+    {
+        if (length >= 4)
+        {
+            std::array<uint8_t, 4> magic{};
+            read_at(input, 0, magic.data(), magic.size());
+            if (!std::memcmp(magic.data(), "CISO", 4))
+                throw std::runtime_error("Compressed Xbox images (.cci/.cso) are not supported. Decompress to an .iso or .xiso.iso first.");
+            if (!std::memcmp(magic.data(), "XBEH", 4))
+                throw std::runtime_error("Select the Xbox disc image (.iso), not an extracted default.xbe file.");
+            if (!std::memcmp(magic.data(), "PK\x03\x04", 4) || !std::memcmp(magic.data(), "7z\xBC\xAF", 4) ||
+                !std::memcmp(magic.data(), "Rar!", 4))
+                throw std::runtime_error("The selected file is a compressed archive. Extract the Xbox .iso first.");
+        }
+        throw std::runtime_error("Unrecognized Xbox disc image (no Xbox game partition found). Select a standard Xbox .iso or .xiso.iso image.");
+    }
     std::memcpy(&timestamp, descriptor.data() + 28, sizeof(timestamp));
     root = {"", word(descriptor.data() + 20), word(descriptor.data() + 24), 16};
 }
 
 void XboxDisc::read(const DiscEntry& file, uint32_t offset, void* out, uint32_t bytes)
 {
-    const uint64_t base = uint64_t(file.sector) * 2048;
+    const uint64_t base = partition_offset + uint64_t(file.sector) * 2048;
     if (uint64_t(offset) + bytes > file.size || base + file.size > length)
         throw std::runtime_error("Xbox disc entry out of bounds");
     if (bytes) read_at(input, base + offset, out, bytes);
