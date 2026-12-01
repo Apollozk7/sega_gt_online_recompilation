@@ -5,6 +5,7 @@
 #include "render/temporal_upscaler.h"
 #include "render/contact_shadows.h"
 #include "render/screen_space_reflections.h"
+#include "render/xbox_interpolation.h"
 #include "render/xbox_stage_lighting.h"
 #include <SDL3/SDL.h>
 #include <array>
@@ -779,7 +780,7 @@ class XboxGraphics
     std::map<SDL_GPUTexture*, SceneDepth> scene_depths;
     struct RaceCamera
     {
-        std::array<float, 16> view, projection;
+        std::array<float, 16> view, projection, proj980;
         uint32_t actor, mode, slot;
         int width, height;
         unsigned tick_rate;
@@ -846,7 +847,10 @@ class XboxGraphics
         uint64_t epoch = 0;
         std::array<float, 4> uv_row0{}, uv_row1{}, w_row{};
         std::array<float, 3> world_pos{};
+        std::array<float, 16> model_view{};
+        std::array<float, 16> composite{};
         bool has_world_pos = false;
+        bool has_mv = false;
     };
     static constexpr size_t draw_motion_slots = 8192;
     std::vector<SavedDrawTransform> prev_draw_transforms = std::vector<SavedDrawTransform>(draw_motion_slots);
@@ -971,6 +975,7 @@ class XboxGraphics
     std::array<float, sun_cascade_count> stable_cascade_radius{};
     float stable_player_radius = 0.f;
     FrameHeadlights sampled_headlights{};
+    FrameHeadlights previous_headlights{};
     FrameHeadlights frame_headlights{};
     struct CourseShadowChunk
     {
@@ -1567,6 +1572,33 @@ public:
         map_mapped_draw = reinterpret_cast<MapDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.map_draw_buffer", nullptr));
         start_pipeline_warmup();
     }
+    XboxInterpolationState interp{};
+    float interp_blur_scale = 1.0f;
+    bool interp_recording_active() const { return interp.enabled && interp.scene_active && !interp.replaying && interp.current != nullptr; }
+    bool is_interp_active() const { return interp.enabled && interp.scene_active && !interp.ready.empty(); }
+    bool is_guest_surface_recordable(SDL_GPUTexture* target) const;
+    void update_interpolation_policy(bool from_main_thread, std::ostream* log = nullptr);
+    void begin_interp_recording();
+    void finish_interp_recording(SDL_GPUTexture* present_surface, std::ostream& log, bool keep_active);
+    void defer_or_release_texture(SDL_GPUTexture* texture);
+    void flush_deferred_textures(bool force);
+    void invalidate_interpolation();
+    void release_interpolation_resources();
+    void note_guest_vblank(uint64_t now_ns, uint64_t period_ns);
+    uint64_t next_interp_present_ns() const;
+    void poll_interpolation(std::ostream& log, bool idle_wait = false);
+    void sleep_until_ns(uint64_t target_ns);
+    SDL_GPUTexture* replay_target_for(SDL_GPUTexture* guest_tex, bool is_depth, SDL_GPUTextureFormat fmt, unsigned w, unsigned h, unsigned scale);
+    void ensure_interp_display_surface(SDL_GPUTexture* guest_present);
+    void ensure_interp_depth_surface(SDL_GPUTexture* guest_depth);
+    void replay_recording(XboxFrameRecording& rec, float t, std::ostream& log);
+    void present_interp_display(bool blank, std::ostream& log);
+    void record_interp_clear(const XboxInterpClearOp& op);
+    void record_interp_mirror_begin(const XboxInterpMirrorBeginOp& op);
+    void record_interp_mirror_end(const XboxInterpMirrorEndOp& op);
+    void record_interp_filter(const XboxInterpFilterOp& op);
+    void record_interp_quad_strip(const XboxInterpQuadStripOp& op, const void* quads_data, uint32_t quad_count);
+
     XboxQol* qol = nullptr;
     bool draw_unused_catalog_name = false;
     std::string backup_hint;

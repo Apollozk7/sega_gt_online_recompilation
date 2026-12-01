@@ -240,6 +240,92 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
     // UV normalization uses Xbox coordinates, but the PAL display filter operates on the rendered image.
     const auto source_scale = target_scale(unit.texture);
     const float settings[] = {quad.target[2] / source_scale, quad.target[3] / source_scale, (stage.factor0 >> 24) / 255.f, specular ? 1.f : 0.f};
+    if (interp_recording_active() && is_guest_surface_recordable(color_target))
+    {
+        XboxInterpQuadStripOp qop{};
+        qop.color_target = color_target;
+        qop.pipeline = pipeline;
+        qop.focus = focus;
+        qop.scene_is_filtered = !focus && interp.current->recorded_filter_source == unit.texture &&
+                                interp.current->recorded_filter_rev == texture_revisions[unit.texture];
+        qop.sharp_is_filtered = focus && interp.current->recorded_filter_source == texture_units[2].texture &&
+                                interp.current->recorded_filter_rev == texture_revisions[texture_units[2].texture];
+        qop.samplers = {
+            SDL_GPUTextureSamplerBinding{scene, focus ? point_sampler() : screen_sampler},
+            SDL_GPUTextureSamplerBinding{texture_units[1].texture, screen_sampler},
+            SDL_GPUTextureSamplerBinding{sharp_scene, screen_sampler}};
+        if (focus)
+        {
+            std::array<std::array<float, 4>, 5> factors{};
+            for (unsigned i = 0; i < factors.size(); ++i)
+            {
+                const auto c = combiners[i].factor0;
+                factors[i] = {(c & 255) / 255.f, (c >> 24) / 255.f, 0, 0};
+            }
+            factors[3][2] = float(1u << (combiners[3].rgb_outputs >> 16));
+            factors[4][2] = display_reversed_depth() ? 1.f : 0.f;
+            float w_buffer_k = 0.f;
+            if (cpu.rd32(0x49871c) == 2u)
+            {
+                const auto dev = cpu.rd32(0x214f88);
+                const auto proj = dev ? dev + 0xca0 : 0u;
+                const float m10 = proj ? cpu.rdf32(proj + 40) : 0.f;
+                const float m11 = proj ? cpu.rdf32(proj + 44) : 0.f;
+                const float m15 = proj ? cpu.rdf32(proj + 60) : 1.f;
+                if (m11 != 0.f && m15 == 0.f && std::isfinite(m10) && std::isfinite(m11))
+                {
+                    const float k = m10 / m11 - 1.f;
+                    if (k > 0.f && std::isfinite(k)) w_buffer_k = k;
+                }
+                else if (current_camera.valid && current_camera.projection[11] != 0.f && current_camera.projection[15] == 0.f)
+                {
+                    const float k = current_camera.projection[10] / current_camera.projection[11] - 1.f;
+                    if (k > 0.f && std::isfinite(k)) w_buffer_k = k;
+                }
+            }
+            factors[4][3] = w_buffer_k;
+            std::memcpy(qop.fragment_data.data(), factors.data(), sizeof(factors));
+            qop.fragment_bytes = sizeof(factors);
+        }
+        else
+        {
+            std::memcpy(qop.fragment_data.data(), settings, sizeof(settings));
+            qop.fragment_bytes = sizeof(settings);
+        }
+        qop.bounds = raster_rect(surface_clip, color_target);
+        SDL_Rect sc{};
+        if (SDL_GetRectIntersection(&surface_clip, &window_clip, &sc))
+        {
+            qop.scissor = raster_rect(sc, color_target);
+            std::vector<XboxInterpQuad> quads;
+            for (size_t first = 0; first + 3 < vertices.size(); first += 2)
+            {
+                XboxInterpQuad q{};
+                q.target = quad.target;
+                q.scale_bias = quad.scale_bias;
+                for (size_t i = 0; i < 4; ++i)
+                {
+                    q.positions[i] = vertices[first + i][0];
+                    q.texcoords[i] = vertices[first + i][9];
+                    if (focus)
+                    {
+                        const auto& blur = vertices[first + i][10];
+                        const auto& sharp = vertices[first + i][11];
+                        q.secondary[i] = {blur[0] / texture_units[1].width, blur[1] / texture_units[1].height,
+                                          sharp[0] / texture_units[2].width, sharp[1] / texture_units[2].height};
+                    }
+                    else q.secondary[i] = vertices[first + i][4];
+                }
+                quads.push_back(q);
+            }
+            if (!quads.empty())
+                record_interp_quad_strip(qop, quads.data(), uint32_t(quads.size()));
+        }
+        scene_images.erase(color_target);
+        if (color_target == cached_color_target) cached_color_target_scene = false;
+        ++texture_revisions[color_target];
+        return;
+    }
     std::vector<uint32_t> before_focus;
     if (focus && check_purchase && !verified_replay_focus)
         before_focus = read_target(color_target, surface_clip.w, surface_clip.h);
@@ -542,7 +628,7 @@ SDL_GPUTexture* XboxGraphics::hd_sprite_texture(SampledTexture& image, unsigned 
     if (image.hd_sprite && image.hd_sprite_id == id && image.hd_sprite_greek == use_greek) return image.hd_sprite;
     if (image.hd_sprite)
     {
-        SDL_ReleaseGPUTexture(device, image.hd_sprite);
+        defer_or_release_texture(image.hd_sprite);
         image.hd_sprite = nullptr;
         image.hd_sprite_id = 0;
         image.hd_sprite_greek = false;
@@ -816,12 +902,12 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     // The preceding group has now recorded any draws sampling the old glyph.
     if (image.glyph)
     {
-        SDL_ReleaseGPUTexture(device, image.glyph);
+        defer_or_release_texture(image.glyph);
         image.glyph = nullptr;
     }
     if (image.hd_sprite)
     {
-        SDL_ReleaseGPUTexture(device, image.hd_sprite);
+        defer_or_release_texture(image.hd_sprite);
         image.hd_sprite = nullptr;
         image.hd_sprite_id = 0;
         image.hd_sprite_greek = false;

@@ -872,7 +872,28 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         cpu.stop(cpu.eip, "Unknown Xbox scanout surface");
     programmed_scanout = display_textures[slot];
     const bool previous_motion_blur = use_motion_blur;
+    const bool frame_is_3d = current_camera.valid && !scanout_blanked;
+    const bool was_interp_recording = interp_recording_active();
+    const bool skip_invalidated_frame = !was_interp_recording && interp.enabled && interp.skip_until_present;
     bool presented = false;
+    if (was_interp_recording)
+    {
+        finish_interp_recording(surfaces[slot], log, frame_is_3d);
+        draw_unused_catalog_name = false;
+        refresh_sprite_offsets(cpu);
+        presented = true;
+    }
+    else if (skip_invalidated_frame)
+    {
+        interp.skip_until_present = false;
+        interp.scene_active = frame_is_3d;
+        if (interp.scene_active)
+            begin_interp_recording();
+        draw_unused_catalog_name = false;
+        refresh_sprite_offsets(cpu);
+        presented = true;
+    }
+    else
     {
     struct Frame
     {
@@ -963,6 +984,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                 f.next_present = 0;
                 f.previous_limit = limit;
             }
+            f.graphics.update_interpolation_policy(true, &f.log);
         }
         if (f.graphics.prompt_asset_id)
         {
@@ -1178,6 +1200,11 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     refresh_sprite_offsets(cpu);
     if (!frame.error.empty()) throw std::runtime_error("Presenting Xbox scanout: " + frame.error);
     presented = frame.presented;
+    if (interp.enabled && frame_is_3d && presented)
+    {
+        interp.scene_active = true;
+        begin_interp_recording();
+    }
     if (local_grid_players && presented)
     {
         if (scanout_blanked) throw std::runtime_error("Split-screen race scanout is blanked");
@@ -1264,8 +1291,10 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     ++curr_motion_epoch;
     prev_car_worlds = curr_car_worlds;
     curr_car_worlds = {};
+    previous_headlights = sampled_headlights;
     sampled_headlights = {};
     frame_headlights = {};
+    flush_deferred_textures(false);
     const char* preview_capture = nullptr;
     if (verified_reflections && preview_scanouts < 16 && ++preview_scanouts == 16)
         preview_capture = SDL_getenv("SGT_CAPTURE_PREVIEW_PPM");
@@ -1544,6 +1573,7 @@ XboxGraphics::~XboxGraphics()
     for (const auto& entry : feedback_copies) if (entry.second) SDL_ReleaseGPUTexture(device, entry.second);
     for (auto* surface : surfaces) if (surface) SDL_ReleaseGPUTexture(device, surface);
     for (const auto& entry : offscreen_surfaces) SDL_ReleaseGPUTexture(device, entry.second);
+    release_interpolation_resources();
 }
 
 void XboxGraphics::reserve_push_buffer(Cpu& cpu, XboxVirtualMemory& memory)
@@ -2636,7 +2666,7 @@ void XboxGraphics::clear_surface(Cpu& cpu, uint32_t mask, std::ostream& log)
     {
         if ((clear_baseline_color && full(0x1a04)) || (clear_baseline_depth && full(0x1a08)))
             baseline_source = baseline_depth = nullptr;
-        else clear_region(0xf0, 1);
+        else if (!interp_recording_active()) clear_region(0xf0, 1);
     }
     const bool clear_pbr_spec_color = pbr_spec_source && pbr_spec_source == color_target && (channels & 0x70);
     const bool clear_pbr_spec_depth = pbr_spec_depth && pbr_spec_depth == depth_target && (mask & 1);
@@ -2651,7 +2681,7 @@ void XboxGraphics::clear_surface(Cpu& cpu, uint32_t mask, std::ostream& log)
     {
         if ((clear_ssr_surface_color && full(0x1a04)) || (clear_ssr_surface_depth && full(0x1a08)))
             ssr_surface_source = ssr_surface_depth = nullptr;
-        else clear_region(0xf0, 4);
+        else if (!interp_recording_active()) clear_region(0xf0, 4);
     }
     const bool clear_velocity_color = velocity_source && velocity_source == color_target && (channels & 0x70);
     const bool clear_velocity_depth = velocity_depth && velocity_depth == depth_target && (mask & 1);
@@ -2659,7 +2689,7 @@ void XboxGraphics::clear_surface(Cpu& cpu, uint32_t mask, std::ostream& log)
     {
         if ((clear_velocity_color && full(0x1a04)) || (clear_velocity_depth && full(0x1a08)))
             velocity_source = velocity_depth = nullptr;
-        else clear_region(0xf0, 3);
+        else if (!interp_recording_active()) clear_region(0xf0, 3);
     }
     if ((channels && (channels != 0xf0 || !full(0x1a04))) || ((mask & 3) && !full(0x1a08)))
     {
@@ -2669,6 +2699,27 @@ void XboxGraphics::clear_surface(Cpu& cpu, uint32_t mask, std::ostream& log)
             begin_mirror(mask);
         if (channels) last_cleared_color = nullptr;
         return;
+    }
+    if (interp_recording_active() && is_guest_surface_recordable(channels ? color_target : depth_target))
+    {
+        XboxInterpClearOp cop{};
+        cop.color_target = channels ? color_target : nullptr;
+        cop.depth_target = (mask & 3) ? depth_target : nullptr;
+        cop.color_format = color_format;
+        cop.depth_format = depth_format;
+        cop.mask = mask;
+        if (channels) cop.clear_color = unpack_clear_color();
+        if (mask & 3)
+        {
+            cop.clear_depth = unpack_clear_depth();
+            cop.clear_stencil = uint8_t(clear_zstencil);
+        }
+        cop.partial = false;
+        cop.clears_scene = clear_baseline_color || clear_baseline_depth || clear_pbr_spec_color || clear_pbr_spec_depth ||
+                           clear_ssr_surface_color || clear_ssr_surface_depth || clear_velocity_color || clear_velocity_depth ||
+                           (channels && (color_target == surfaces[0] || color_target == surfaces[1] || color_target == surfaces[2])) ||
+                           ((mask & 1) && depth_target == surfaces[3]);
+        record_interp_clear(cop);
     }
     if (channels)
     {
@@ -3346,6 +3397,7 @@ void XboxGraphics::ensure_static_buffers()
 
 void XboxGraphics::reset_static_cache()
 {
+    invalidate_interpolation();
     submit_draws();
     static_packed_cursor = static_expanded_cursor = static_ib_cursor = 0;
     ++static_cache_generation;

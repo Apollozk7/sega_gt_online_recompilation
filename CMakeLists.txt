@@ -58,6 +58,7 @@ add_executable(sega_gt_online
     src/render/xbox_textures.cpp
     src/render/xbox_draw.cpp
     src/render/inferred_materials.cpp
+    src/render/xbox_interpolation.cpp
     src/render/contact_shadows.cpp
     src/render/screen_space_reflections.cpp
     src/render/dlss.cpp

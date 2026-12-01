@@ -643,6 +643,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
     }
     if (!camera.projection[11] || camera.projection[15]) return;
     camera.tick_rate = cpu.rd32(0x4e4320);
+    camera.proj980 = proj980;
     camera.actor = actor;
     camera.mode = actor ? cpu.rd32(actor + 0x770) : 0;
     camera.slot = actor ? cpu.rd32(actor + 0x774) : 0;
@@ -738,7 +739,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         if (race) exposure_cut_pending = true;
         return;
     }
-    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off") return;
+    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off" && !interp_recording_active()) return;
     const auto transform = XMMatrixInverse(nullptr, projection) * view_to_old * proj_for_depth(old.projection);
     if (XMMatrixIsNaN(transform) || XMMatrixIsInfinite(transform)) return;
     XMFLOAT4X4 values;
@@ -1510,6 +1511,7 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
 
 void XboxGraphics::release_course_shadow_cache()
 {
+    invalidate_interpolation();
     if (course_shadow_cache.opaque_vb) SDL_ReleaseGPUBuffer(device, course_shadow_cache.opaque_vb);
     if (course_shadow_cache.opaque_ib) SDL_ReleaseGPUBuffer(device, course_shadow_cache.opaque_ib);
     if (course_shadow_cache.alpha_vb) SDL_ReleaseGPUBuffer(device, course_shadow_cache.alpha_vb);
@@ -3521,8 +3523,35 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
 
 SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned width, unsigned height, std::ostream& log)
 {
-    if (scene_images.find(source) == scene_images.end()) return source;
+    if (!interp.replaying && scene_images.find(source) == scene_images.end()) return source;
     const uint64_t source_rev = texture_revisions[source];
+    if (interp_recording_active())
+    {
+        if (interp.current->recorded_filter_source == source &&
+            interp.current->recorded_filter_rev == source_rev)
+            return source;
+        XboxInterpFilterOp fop{};
+        fop.source = source;
+        fop.width = width;
+        fop.height = height;
+        const auto depth_it = scene_depths.find(source);
+        if (depth_it != scene_depths.end())
+        {
+            fop.has_depth = true;
+            fop.depth_texture = depth_it->second.texture;
+            fop.depth_projection = depth_it->second.projection;
+            fop.parked = depth_it->second.parked;
+            fop.sun_radiance = depth_it->second.sun_radiance;
+            fop.key_light = depth_it->second.key_light;
+        }
+        fop.frame_mirror_view = frame_mirror_view;
+        fop.exposure_cut = exposure_cut_pending;
+        exposure_cut_pending = false;
+        fop.shadow_caster_count = uint32_t(interp.current->shadow_casters.size());
+        fop.shadow_casters_target = shadow_casters_target;
+        record_interp_filter(fop);
+        return source;
+    }
     if (filtered_scene_output && filtered_scene_source == source &&
         filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
         filtered_scene_width == width && filtered_scene_height == height)
@@ -3912,7 +3941,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float tick_rate = current_camera.tick_rate ? float(current_camera.tick_rate) : 60.f;
             const std::array<float, 4> settings[]{
                 {float(blur_vel_w), float(blur_vel_h), float(width), float(height)},
-                {tick_rate / 240.f, 32.f, 0, float(hdr_output)}, jitter_uv, depth_image->second.projection};
+                {(tick_rate / 240.f) * interp_blur_scale, 32.f, 0, float(hdr_output)}, jitter_uv, depth_image->second.projection};
             auto* cmd = draw_commands();
             const SDL_GPUStorageTextureReadWriteBinding out_binding{filter->output, 0, 0, false};
             auto* cpass = SDL_BeginGPUComputePass(cmd, &out_binding, 1, nullptr, 0);
@@ -4555,7 +4584,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float tick_rate = current_camera.tick_rate ? float(current_camera.tick_rate) : 60.f;
             const std::array<float, 4> settings[]{
                 {float(blur_vel_w), float(blur_vel_h), float(width), float(height)},
-                {tick_rate / 240.f, 32.f, 0, float(hdr_output)}, jitter_uv, depth_image->second.projection,
+                {(tick_rate / 240.f) * interp_blur_scale, 32.f, 0, float(hdr_output)}, jitter_uv, depth_image->second.projection,
                 frame_mirror_rect};
             SDL_PushGPUFragmentUniformData(cmd, 0, settings, sizeof(settings[0]) * (filter == &camera_blur ? 5 : 4));
         }

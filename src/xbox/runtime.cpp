@@ -12,6 +12,7 @@
 #include "xbox/files.h"
 #include "xbox/crypto.h"
 #include "xbox/threads.h"
+#include "app/crash_report.h"
 #include "app/package_paths.h"
 #include "audio/xbox_audio.h"
 #include "input/xbox_input.h"
@@ -2739,15 +2740,37 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 << sha256({c.host(pixels), c.host(pixels) + 128 * 64 * 2}) << "\n" << std::flush;
             recorded_atlas = true;
         }
+        if (c.eip == 0x18baf2) // XapiBootToDash(reason, param1, param2); surface boot abort details directly.
+        {
+            const auto sp = c.r[4];
+            const auto caller = c.rd32(sp);
+            const auto reason = c.rd32(sp + 4), param1 = c.rd32(sp + 8), param2 = c.rd32(sp + 12);
+            auto detail = std::format("Xbox XAPI aborted to dashboard: XapiBootToDash({}, 0x{:x}, 0x{:x}) from 0x{:08x}", reason, param1, param2, caller);
+            if (!files.last_storage_error().empty())
+                detail += " (last storage error: " + files.last_storage_error() + ")";
+            log << detail << '\n' << std::flush;
+            sgt::host::crash_context(detail.c_str());
+            throw std::runtime_error(detail);
+        }
         if (c.eip == 0x189bee) // XAPI launch request; retain the originating stack for boot diagnostics.
         {
-            for (auto bp = c.r[5]; bp >= 0x3eff0000 && bp <= 0x3efffff8;)
+            const auto stack_top = c.fs_base ? c.rd32(c.fs_base + 4) : 0x40000000u;
+            const auto stack_bottom = c.fs_base ? c.rd32(c.fs_base + 8) : 0x3eff0000u;
+            std::string callers;
+            for (auto bp = c.r[5]; bp >= stack_bottom && bp + 8 <= stack_top;)
             {
-                log << std::format("XAPI launch caller 0x{:08x}\n", c.rd32(bp + 4));
+                const auto ret = c.rd32(bp + 4);
+                log << std::format("XAPI launch caller 0x{:08x}\n", ret);
+                if (!callers.empty()) callers += " <- ";
+                callers += std::format("0x{:08x}", ret);
                 const auto previous = c.rd32(bp);
                 if (previous <= bp) break;
                 bp = previous;
             }
+            auto detail = "XAPI launch (0x00189bee) callers: " + (callers.empty() ? std::string("none") : callers);
+            if (!files.last_storage_error().empty())
+                detail += " (last storage error: " + files.last_storage_error() + ")";
+            sgt::host::crash_context(detail.c_str());
         }
         // 0x32910 submits a car. 0x3efd0 either draws immediately or queues its
         // body/wheel model; 0x3f0c0 later draws the sorted queue on its own stack.
@@ -3100,7 +3123,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x97ca0u, 0x9852bu,
         0xa46c0u, 0xa9c60u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
-        0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x189beeu
+        0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||
         check_mirror || check_career_storage || check_career_reload || check_legacy_import || check_local_owned ||
@@ -3139,7 +3162,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     }
     for (;;)
     {
-        const auto dispatch_time = xbox_uptime_100ns();
+        auto dispatch_time = xbox_uptime_100ns();
         if (dispatch_profile_end)
         {
             if (++dispatch_count % 509 == 0) ++dispatch_edges[{preceding_pc, c.eip}];
@@ -3203,6 +3226,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             field_parity = unsigned(tick_vblank) & 1;
             vblank_count = (std::max)(vblank_count + 1, tick_vblank + 1);
             next_vblank = int64_t(tick_vblank + 1) * vblank_period;
+            if (graphics) graphics->note_guest_vblank(SDL_GetTicksNS(), uint64_t(vblank_period) * 100ull);
             audio.refresh_pcm(c, log);
             const auto event = device + 0x1dbc;
             c.wr32(event + 4, 1);
@@ -3294,16 +3318,43 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         {
             if (idle_yield || !threads.has_ready())
             {
-                int64_t wake = dispatch_time + (ethernet_interrupt ? 10000 : idle_yield ? 50000 : 200000);
-                if (device == 0x214f90 && next_vblank > dispatch_time)
+                int64_t idle_now = dispatch_time;
+                if (graphics && graphics->is_interp_active())
+                {
+                    graphics->poll_interpolation(log, true);
+                    idle_now = xbox_uptime_100ns();
+                }
+                int64_t wake = idle_now + (ethernet_interrupt ? 10000 : idle_yield ? 50000 : 200000);
+                if (device == 0x214f90 && next_vblank > idle_now)
                     wake = (std::min)(wake, next_vblank);
                 wake = (std::min)(wake, threads.next_timeout_100ns());
                 if (!timers.empty())
                     wake = (std::min)(wake, timers.begin()->first);
-                const int64_t remaining = wake - dispatch_time;
+                uint64_t next_interp_ns = UINT64_MAX;
+                bool wake_for_interp = false;
+                if (graphics && graphics->is_interp_active())
+                {
+                    next_interp_ns = graphics->next_interp_present_ns();
+                    if (next_interp_ns != UINT64_MAX)
+                    {
+                        const uint64_t now_ns = SDL_GetTicksNS();
+                        const int64_t rem_interp = next_interp_ns > now_ns ? int64_t((next_interp_ns - now_ns) / 100ull) : 0;
+                        const int64_t interp_wake = idle_now + rem_interp;
+                        if (interp_wake <= wake)
+                        {
+                            wake = interp_wake;
+                            wake_for_interp = true;
+                        }
+                    }
+                }
+                const int64_t remaining = wake - idle_now;
                 if (remaining > 0 && !audio.has_stream_completion())
                 {
-                    if (idle_timer)
+                    if (wake_for_interp && graphics)
+                    {
+                        graphics->sleep_until_ns(next_interp_ns);
+                    }
+                    else if (idle_timer)
                     {
                         const int64_t spin_margin = (device == 0x214f90 && wake == next_vblank) ? 1500 : 0;
                         if (remaining > spin_margin)
