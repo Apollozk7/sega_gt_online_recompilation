@@ -256,13 +256,13 @@ float2 encodeOctNormal(float3 n)
 }
 
 // Gently expand near-clipped 8-bit SDR highlights (sun disk, overhead lamps) into
-// linear HDR without blowing up ordinary daytime skies into chrome-like mirror slabs.
-float3 expandSdrEnv(float3 sdrRgb)
+// linear HDR without blowing up ordinary daytime skies or night scenes into mirror slabs.
+float3 expandSdrEnv(float3 sdrRgb, float boost)
 {
     float3 lin = decodeSRGB(max(sdrRgb, 0));
     float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
     float hot = smoothstep(0.60, 1.0, luma);
-    return lin * (1.0 + 0.65 * hot * hot);
+    return lin * (1.0 + boost * hot * hot);
 }
 
 // Karis / Lazarov analytic split-sum specular environment BRDF approximation.
@@ -356,16 +356,39 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     // Metallic-flake automotive paint basecoat tint for clearcoated car bodies.
     float3 paintFlakeF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.35);
 
-    float3 envLin = hasEnv ? expandSdrEnv(envCube) : 0;
-    float envLuma = hasEnv ? dot(decodeSRGB(max(envCube, 0)), float3(0.2126, 0.7152, 0.0722))
-                           : dot(baseAmb, float3(0.2126, 0.7152, 0.0722));
-    float3 directDiffuse = 0, directSpec = 0, indirectAmb = 0;
 #ifdef XBOX_STAGE_IBL_BOUND
     StageIblData stageIblData = loadStageIbl(stageIbl);
     bool hasStageIbl = stageIblValid(stageIblData);
+    bool isCourseStage = hasStageIbl && stageIblIsCourse(stageIblData);
+    bool isNightCourse = isCourseStage && stageIblIsNight(stageIblData);
 #else
     bool hasStageIbl = false;
+    bool isCourseStage = false;
+    bool isNightCourse = false;
 #endif
+    // 8-bit SDR night cubemaps and track buffers stay artificially bright for visibility
+    // while car diffuse drops 5-10x at night; scale course environment & SSR reflections
+    // with daylight energy so night cars keep natural dark lacquer instead of chrome mirrors.
+#ifdef XBOX_STAGE_IBL_BOUND
+    float courseEnvScale = isCourseStage
+        ? (isNightCourse ? 0.24 : lerp(0.45, 1.0, pow(stageIblData.sunStrength, 0.75)))
+        : 1.0;
+    float envHotBoost = isCourseStage
+        ? (isNightCourse ? 0.0 : lerp(0.15, 0.65, stageIblData.sunStrength))
+        : 0.65;
+    float hiEnvScale = isCourseStage
+        ? (isNightCourse ? 0.14 : lerp(0.35, 1.0, stageIblData.sunStrength))
+        : 1.0;
+#else
+    float courseEnvScale = 1.0;
+    float envHotBoost = 0.65;
+    float hiEnvScale = 1.0;
+#endif
+
+    float3 envLin = hasEnv ? expandSdrEnv(envCube, envHotBoost) : 0;
+    float envLuma = hasEnv ? dot(decodeSRGB(max(envCube, 0)), float3(0.2126, 0.7152, 0.0722))
+                           : dot(baseAmb, float3(0.2126, 0.7152, 0.0722));
+    float3 directDiffuse = 0, directSpec = 0, indirectAmb = 0;
 
     for (uint i = 0; i < lightingOptions.w; ++i)
     {
@@ -442,9 +465,9 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         }
     }
 
-    // Split-sum environment BRDF for basecoat/metal and automotive clearcoat.
+    // Split-sum environment BRDF for basecoat/metal and automotive clearcoat (physical polyurethane IOR ~1.5 => F0 = 0.04).
     float3 baseBrdf = envBrdfApprox(NoV, rough, paintFlakeF0);
-    float coatF0 = lerp(0.04, 0.08, clearCoat);
+    float coatF0 = 0.04;
     float coatBrdf = clearCoat * envBrdfApprox(NoV, coatRough, float3(coatF0, coatF0, coatF0)).r;
     float coatTrans_v = 1.0 - coatBrdf;
 
@@ -493,28 +516,31 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         bool coatedPaint = clearCoat > 0.05 && metallic < 0.5 && !isGlass;
         if (coatedPaint)
         {
-            // Automotive clearcoat: single sharp reflection (clearCoat already carries envMask),
+            // Automotive clearcoat: physical dielectric Fresnel curve scaled by stage illumination,
             // plus soft tinted metallic-flake sheen from smooth hemisphere IBL underneath.
-            float sharpCoatW = saturate(coatBrdf * 1.65);
+            float sharpCoatW = saturate(coatBrdf * 1.15 * courseEnvScale);
             float3 coatRefl = envLin * sharpCoatW;
             float3 softBaseIbl = hasStageIbl ? hemiSpecIbl : hemiSpecIbl * max(envLuma * 1.4, 0.25);
-            float3 baseRefl = softBaseIbl * baseBrdf * coatTrans_v * lerp(0.32, 0.10, rough) * envMask;
+            float3 baseRefl = softBaseIbl * baseBrdf * coatTrans_v * lerp(0.32, 0.10, rough) * envMask * lerp(0.35, 1.0, courseEnvScale);
             // Specular highlight cubemap accent for studio lamps / sky glints on lacquer.
-            float3 hiRefl = hiLin * (sharpCoatW * 0.75 + clearCoat * 0.14);
+            float3 hiRefl = hiLin * (sharpCoatW * 0.55 + clearCoat * 0.04 * hiEnvScale) * hiEnvScale;
             envRefl = baseRefl + coatRefl + hiRefl;
             ssrWeightRgb = float3(sharpCoatW, sharpCoatW, sharpCoatW);
         }
         else
         {
             // Bare metal / chrome / glass / trim: sharp cubemap fades smoothly into hemisphere IBL with roughness.
+            float nonPaintScale = isCourseStage
+                ? (isNightCourse ? (metallic > 0.5 ? 0.36 : 0.28) : lerp(0.50, 1.0, courseEnvScale))
+                : 1.0;
             float roughBlend = saturate(rough * rough * 1.4);
             float3 baseIbl = lerp(envLin, hemiSpecIbl * max(envLuma * 1.5, hasStageIbl ? 0.25 : 0.35), roughBlend);
-            float baseEnvStrength = lerp(1.0, 0.35, rough * rough) * envMask * (isGlass ? 1.45 : 1.0);
+            float baseEnvStrength = lerp(1.0, 0.35, rough * rough) * envMask * (isGlass ? 1.25 : 1.0) * nonPaintScale;
             float3 baseRefl = baseIbl * baseBrdf * coatTrans_v * baseEnvStrength;
-            float3 coatRefl = envLin * coatBrdf;
-            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.50 + coatBrdf * 0.55) * (isGlass ? 0.95 : 0.65);
+            float3 coatRefl = envLin * coatBrdf * nonPaintScale;
+            float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * baseEnvStrength * 0.45 + coatBrdf * 0.45 * nonPaintScale) * (isGlass ? 0.85 : 0.55) * hiEnvScale;
             envRefl = baseRefl + coatRefl + hiRefl;
-            ssrWeightRgb = saturate(baseBrdf * coatTrans_v * baseEnvStrength * (1.0 - roughBlend) + coatBrdf);
+            ssrWeightRgb = saturate(baseBrdf * coatTrans_v * baseEnvStrength * (1.0 - roughBlend) + coatBrdf * nonPaintScale);
         }
     }
     else
@@ -522,7 +548,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         // Energy-conserving outdoor sky-ground hemisphere IBL for non-cubemapped parts:
         // rough matte rubber/asphalt/concrete stay rich matte while alloy rims and chrome gleam.
         float roughAtten = pow(1.0 - saturate(rough), isScenery ? 2.2 : 1.8);
-        float iblScale = hasStageIbl ? 1.0 : sceneLightScale;
+        float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.30 : 1.0) : sceneLightScale;
         if (isScenery && !isGlass && !isWater)
         {
             float localLit = dot(baseAmb * texLin + indirectAmb + directDiffuse, float3(0.2126, 0.7152, 0.0722));

@@ -453,7 +453,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     {
 #ifdef XBOX_REFLECTION_MASK
         bool hasTexAlbedo = true;
-        float authoredStrength = saturate(max((dotFactor.a + dotFactor.b) * 2.5, 0.65));
+        float authoredStrength = saturate(max((dotFactor.a + dotFactor.b) * 2.0, 0.35));
         float envMask = saturate(reflectionMask.Sample(maskSampler, maskUV.xy / maskUV.z).r) * authoredStrength;
 #else
         bool hasTexAlbedo = (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
@@ -462,8 +462,8 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
                             alphaTest.w == 14 || alphaTest.w == 25 || alphaTest.w == 36;
         float envMask = additiveCube
             ? 1.0
-            : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 2.4, 0.55))
-                           : saturate(max((dotFactor.a + dotFactor.b) * 2.8, 0.65));
+            : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 1.9, 0.35))
+                           : saturate(max((dotFactor.a + dotFactor.b) * 2.1, 0.40));
 #endif
         float litAlpha = 1;
         float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, hasTexAlbedo,
@@ -515,9 +515,15 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         float cubeWeight = textured ? saturate(max(reflectionBlend.x, reflectionBlend.y)) : saturate(max(weight, dotFactor.a));
         if (alphaTest.w == 14 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 6)
             cubeWeight = saturate(dotFactor.a + 0.15);
+        float unlitSsrScale = 1.0;
+#ifdef XBOX_STAGE_IBL_BOUND
+        StageIblData unlitReflIbl = loadStageIbl(stageIbl);
+        if (stageIblValid(unlitReflIbl) && stageIblIsCourse(unlitReflIbl) && stageIblIsNight(unlitReflIbl))
+            unlitSsrScale = 0.28;
+#endif
         float3 envApprox = decodeSRGB(max(firstCube.rgb, 0)) * cubeWeight + decodeSRGB(max(secondCube.rgb, 0)) * 0.5;
-        gPbrSpecOut = float4(envApprox, 0.10);
-        gSsrSurfaceOut = float4(encodeOctNormal(N_unlit), saturate(cubeWeight), 0.10);
+        gPbrSpecOut = float4(envApprox * unlitSsrScale, 0.10);
+        gSsrSurfaceOut = float4(encodeOctNormal(N_unlit), saturate(cubeWeight * unlitSsrScale), 0.10);
 #endif
     }
 #else

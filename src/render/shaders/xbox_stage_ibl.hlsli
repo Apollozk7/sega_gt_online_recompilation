@@ -27,7 +27,7 @@
 //     [4] stageSunEyeDir   : xyz = eye-space dir TOWARD sun,    w = sunStrength (0..1; ~0.02 at night)
 //     [5] stageSunDiffuse  : rgb = un-premultiplied linear sun, a = directShare (0..1)
 //     [6] stageSunSpecular : rgb = un-premultiplied linear spec,a = shadowStrength (0.5..0.8)
-//     [7] stageViewUp      : xyz = eye-space world-up (0,1,0),  w = bitflags (1=valid, 2=enhancedAtmo, 4=night)
+//     [7] stageViewUp      : xyz = eye-space world-up (0,1,0),  w = bitflags (1=valid, 2=enhancedAtmo, 4=night, 8=course)
 // ============================================================================
 
 struct StageIblData
@@ -83,6 +83,7 @@ StageIblData loadStageIbl(StructuredBuffer<float4> buf)
 bool stageIblValid(StageIblData d) { return (d.flags & 1u) != 0u; }
 bool stageIblEnhancedAtmosphere(StageIblData d) { return (d.flags & 2u) != 0u; }
 bool stageIblIsNight(StageIblData d) { return (d.flags & 4u) != 0u; }
+bool stageIblIsCourse(StageIblData d) { return (d.flags & 8u) != 0u; }
 
 // Smoothly evaluates the live 3-band sky/horizon/ground hemisphere IBL along an
 // eye-space direction vector using the stage's true eye-space world-up axis.

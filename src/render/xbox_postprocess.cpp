@@ -525,7 +525,8 @@ void XboxGraphics::upload_stage_lighting(bool seed_sky)
     end_mesh_pass();
     const uint32_t flags = (stage_lighting.valid ? 1u : 0u) |
                            ((use_mirror && stage_lighting.from_course_table) ? 2u : 0u) |
-                           (stage_lighting.is_night ? 4u : 0u);
+                           (stage_lighting.is_night ? 4u : 0u) |
+                           (stage_lighting.from_course_table ? 8u : 0u);
     std::array<std::array<float, 4>, 8> payload{};
     if (seed_sky)
     {
@@ -3351,8 +3352,9 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
         return {cam.view[col] * sign, cam.view[col + 4] * sign, cam.view[col + 8] * sign, 0.f};
     };
     sgt::host::ReflectionCamera ssr_cam{};
-    // Mode 2 = extended sRGB HDR; Mode 3 = extended sRGB SDR (matches expandSdrEnv highlight energy).
-    ssr_cam.projection = {focal[0], focal[1], kNearZ, hdr_output ? 2.f : 3.f};
+    const bool night_course_ssr = stage_lighting.valid && stage_lighting.from_course_table && stage_lighting.is_night;
+    // Mode 2 = extended sRGB HDR (or night SDR without highlight boost); Mode 3 = extended sRGB SDR (matches expandSdrEnv highlight energy).
+    ssr_cam.projection = {focal[0], focal[1], kNearZ, (hdr_output || night_course_ssr) ? 2.f : 3.f};
     ssr_cam.eye = {current_inv_view[12], current_inv_view[13], current_inv_view[14], 1.f};
     ssr_cam.right = axis(current_camera, 0);
     ssr_cam.up = axis(current_camera, 1);
