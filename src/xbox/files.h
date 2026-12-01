@@ -22,7 +22,8 @@ class XboxFiles
     using File = std::unique_ptr<void, decltype(&CloseHandle)>;
     std::map<uint32_t, File> files;
     uint32_t storage_name(const std::string& path, uint32_t parent, bool config, std::wstring& name,
-                          UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs);
+                          UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs,
+                          std::filesystem::path* resolved_path = nullptr);
     std::set<uint32_t> disk_config_handles;
     std::set<uint32_t> overlapped_files;
     XboxDisc& disc;
@@ -61,6 +62,7 @@ class XboxFiles
     uint32_t link_handle = 0x40000000;
     std::map<std::string, std::string> symbolic_links;
     std::set<std::filesystem::path> created_volumes;
+    std::map<uint32_t, std::filesystem::path> file_paths;
 public:
     explicit XboxFiles(XboxDisc& disc) : disc(disc) {}
     std::string storage_screen(Cpu& cpu, bool enabled, bool select_backup);

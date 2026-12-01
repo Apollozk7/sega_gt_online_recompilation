@@ -41,6 +41,23 @@ bool matches_disc_name(std::string_view pattern, std::string_view name)
     return p == pattern.size();
 }
 
+bool has_redirected_cache_ancestor(const std::filesystem::path& volume)
+{
+    const auto& cache = sgt::host::cache_directory();
+    if (sgt::host::is_redirected_entry(cache))
+        return true;
+    std::filesystem::path current = cache;
+    for (const auto& part : volume.lexically_relative(cache))
+    {
+        if (part.empty() || part == L".")
+            continue;
+        current /= part;
+        if (sgt::host::is_redirected_entry(current))
+            return true;
+    }
+    return false;
+}
+
 }
 
 void XboxFiles::mount_utility(bool clear)
@@ -92,15 +109,18 @@ std::optional<uint32_t> XboxFiles::open_disc(Cpu& cpu, const std::string& path, 
 }
 
 uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool config, std::wstring& native_name,
-                                 UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs)
+                                 UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs, std::filesystem::path* resolved_path)
 {
     std::string_view name = path;
     HANDLE root = nullptr;
+    std::filesystem::path host_path;
     if (parent)
     {
         auto file = files.find(parent);
         if (file == files.end()) throw std::runtime_error("Unknown Xbox parent handle for " + path);
         root = file->second.get();
+        if (auto parent_path = file_paths.find(parent); parent_path != file_paths.end())
+            host_path = parent_path->second;
     }
     else
     {
@@ -124,8 +144,11 @@ uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool 
             volume = utility_directory();
         }
         else throw std::runtime_error("Xbox file device has no native implementation yet: " + path);
+        if (has_redirected_cache_ancestor(volume))
+            return 0xc000050b;
         if (created_volumes.insert(volume).second)
             std::filesystem::create_directories(volume);
+        host_path = volume;
         native_name = L"\\??\\" + volume.wstring();
     }
     while (!name.empty())
@@ -135,15 +158,29 @@ uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool 
         if (part.empty() || part == "." || part == ".." || part.back() == ' ' || part.back() == '.' ||
             part.find_first_of("/:*?\"<>|") != part.npos || part.find('\0') != part.npos)
             throw std::runtime_error("Invalid Xbox storage path");
+        std::wstring wide_part;
+        wide_part.reserve(part.size());
+        for (unsigned char ch : part) wide_part.push_back(wchar_t(ch));
         if (!native_name.empty()) native_name += L'\\';
-        for (unsigned char ch : part) native_name.push_back(wchar_t(ch));
+        native_name += wide_part;
+        if (!host_path.empty())
+        {
+            host_path /= wide_part;
+            if (sgt::host::is_redirected_entry(host_path))
+                return 0xc000050b;
+        }
         if (end == name.npos) break;
         name.remove_prefix(end + 1);
     }
     if (native_name.size() > 32766) return 0xc0000106;
+    if (resolved_path) *resolved_path = std::move(host_path);
     unicode.Buffer = native_name.data();
     unicode.Length = unicode.MaximumLength = static_cast<USHORT>(native_name.size() * sizeof(wchar_t));
-    InitializeObjectAttributes(&attrs, &unicode, OBJ_CASE_INSENSITIVE | 0x1000 /* OBJ_DONT_REPARSE */, root, nullptr);
+    // Do not set OBJ_DONT_REPARSE: NT rejects any reparse point anywhere in the
+    // full path, breaking installs under junctions/OneDrive Desktop as well as
+    // OneDrive Cloud Files or WOF-compressed files inside cache. Symlinks and
+    // junctions inside cache are already rejected via is_redirected_entry above.
+    InitializeObjectAttributes(&attrs, &unicode, OBJ_CASE_INSENSITIVE, root, nullptr);
     return 0;
 }
 
@@ -164,12 +201,22 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
     std::wstring native_name;
     UNICODE_STRING unicode{};
     OBJECT_ATTRIBUTES attrs{};
+    std::filesystem::path resolved_path;
     if (const auto rc = storage_name(path, parent, disk_config && open_only && disposition == FILE_OPEN,
-                                     native_name, unicode, attrs)) return rc;
+                                     native_name, unicode, attrs, &resolved_path)) return rc;
     std::filesystem::path temporary;
     if (!parent && (backup_enabled || backup_view))
     {
         if (const auto rc = career_path(native_name, cpu.rd32(sp + 8), temporary)) return rc;
+        if (native_name.starts_with(L"\\??\\"))
+        {
+            resolved_path = native_name.substr(4);
+            if (sgt::host::is_redirected_entry(resolved_path))
+            {
+                if (!temporary.empty()) DeleteFileW(temporary.c_str());
+                return 0xc000050b;
+            }
+        }
         unicode.Buffer = native_name.data();
         unicode.Length = unicode.MaximumLength = static_cast<USHORT>(native_name.size() * sizeof(wchar_t));
     }
@@ -211,6 +258,8 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
             cpu.wr32(iosb + 4, 1); // The guest opened an existing disk device.
         }
         files.emplace(next_handle, std::move(file));
+        if (!resolved_path.empty())
+            file_paths.emplace(next_handle, std::move(resolved_path));
         cpu.wr32(cpu.rd32(sp + 4), next_handle++);
     }
     return rc;
@@ -462,6 +511,7 @@ bool XboxFiles::close(uint32_t handle)
     storage_scans.erase(handle);
     overlapped_files.erase(handle);
     disk_config_handles.erase(handle);
+    file_paths.erase(handle);
     if (handle == disc_handle && disc_open) { disc_open = false; return true; }
     if (handle == save_volume_handle && save_volume_open) { save_volume_open = false; return true; }
     return open_links.erase(handle) || disc_files.erase(handle) || files.erase(handle);
