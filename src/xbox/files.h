@@ -63,8 +63,10 @@ class XboxFiles
     std::map<std::string, std::string> symbolic_links;
     std::set<std::filesystem::path> created_volumes;
     std::map<uint32_t, std::filesystem::path> file_paths;
+    std::string last_storage_failure;
 public:
     explicit XboxFiles(XboxDisc& disc) : disc(disc) {}
+    const std::string& last_storage_error() const { return last_storage_failure; }
     std::string storage_screen(Cpu& cpu, bool enabled, bool select_backup);
     void set_backup_keys(const uint8_t* title, const uint8_t* disk);
     void mount_utility(bool clear);

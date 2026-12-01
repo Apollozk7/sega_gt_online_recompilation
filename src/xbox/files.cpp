@@ -202,19 +202,25 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
     UNICODE_STRING unicode{};
     OBJECT_ATTRIBUTES attrs{};
     std::filesystem::path resolved_path;
+    const auto record_error = [&](uint32_t code)
+    {
+        if (int32_t(code) < 0)
+            last_storage_failure = std::format("{} {} -> 0x{:08x}", open_only ? "NtOpenFile" : "NtCreateFile", path, code);
+        return code;
+    };
     if (const auto rc = storage_name(path, parent, disk_config && open_only && disposition == FILE_OPEN,
-                                     native_name, unicode, attrs, &resolved_path)) return rc;
+                                     native_name, unicode, attrs, &resolved_path)) return record_error(rc);
     std::filesystem::path temporary;
     if (!parent && (backup_enabled || backup_view))
     {
-        if (const auto rc = career_path(native_name, cpu.rd32(sp + 8), temporary)) return rc;
+        if (const auto rc = career_path(native_name, cpu.rd32(sp + 8), temporary)) return record_error(rc);
         if (native_name.starts_with(L"\\??\\"))
         {
             resolved_path = native_name.substr(4);
             if (sgt::host::is_redirected_entry(resolved_path))
             {
                 if (!temporary.empty()) DeleteFileW(temporary.c_str());
-                return 0xc000050b;
+                return record_error(0xc000050b);
             }
         }
         unicode.Buffer = native_name.data();
@@ -262,7 +268,7 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
             file_paths.emplace(next_handle, std::move(resolved_path));
         cpu.wr32(cpu.rd32(sp + 4), next_handle++);
     }
-    return rc;
+    return record_error(static_cast<uint32_t>(rc));
 }
 
 uint32_t XboxFiles::query(Cpu& cpu)
