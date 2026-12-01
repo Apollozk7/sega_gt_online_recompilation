@@ -69,16 +69,18 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     float3 oldCol = oldSum / total;
     oldCount /= total;
-    float3 m1 = 0, m2 = 0;
-    float cnt = 0;
+    float3 m1 = now.rgb, m2 = now.rgb * now.rgb;
+    float cnt = 1.0;
+    float curZTol = max(0.08, zNow * 0.045);
     [unroll] for (int y = -1; y <= 1; ++y)
     [unroll] for (int x = -1; x <= 1; ++x)
     {
+        if (x == 0 && y == 0) continue;
         int2 q = clamp(pixel + int2(x, y), 0, size - 1);
         float4 gq = geometry.Load(int3(q, 0));
         if (gq.w >= 0.999999) continue;
         float zq = 1.0 / max(1.0 - gq.w, 1e-7);
-        if (abs(zq - zNow) > max(0.08, zNow * 0.045) || dot(n, safeNormal(gq.xyz)) < 0.84) continue;
+        if (abs(zq - zNow) > curZTol || dot(n, safeNormal(gq.xyz)) < 0.84) continue;
         float4 tap = current.Load(int3(q, 0));
         if (tap.a <= 0.001) continue;
         m1 += tap.rgb;

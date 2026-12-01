@@ -61,12 +61,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     uint2 hp = uint2(position.xy);
     uint2 block = hp * 2u;
     uint2 pixel = block;
+    uint subIdx = 0u;
     float bestDepth = 1.0;
     [unroll] for (uint y = 0u; y < 2u; ++y) [unroll] for (uint x = 0u; x < 2u; ++x)
     {
         uint2 q = min(block + uint2(x, y), fullSize - 1u);
         float d = geometry.Load(int3(q, 0)).w;
-        if (d < bestDepth) { bestDepth = d; pixel = q; }
+        if (d < bestDepth) { bestDepth = d; pixel = q; subIdx = x | (y << 1u); }
     }
     if (bestDepth >= 0.999999) return 0;
 
@@ -204,5 +205,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
 
     float farFade = 1.0 - smoothstep(28.0, 58.0, z);
-    return float4(irradiance * farFade, 1.0);
+    // Encode chosen 2x2 subpixel index in alpha [1..4] so ssgi_resolve reads geometry once per tap.
+    return float4(irradiance * farFade, 1.0 + float(subIdx));
 }

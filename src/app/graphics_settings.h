@@ -18,9 +18,9 @@ struct OcclusionSettings
     float screen_space_shadows_surface_thickness = .005f;
     float screen_space_shadows_bilinear_threshold = .04f;
     float screen_space_shadows_contrast = 4.f;
-    unsigned screen_space_shadows_samples = 256;
+    unsigned screen_space_shadows_samples = 60;
     unsigned screen_space_shadows_hard_samples = 0;
-    unsigned screen_space_shadows_fade_samples = 64;
+    unsigned screen_space_shadows_fade_samples = 12;
     bool screen_space_shadows_ignore_edge_pixels = true;
     bool screen_space_shadows_bilinear_sampling_offset = true;
     bool screen_space_shadows_precision_offset = false;

@@ -8,6 +8,9 @@ Texture2D<float> sunShadow : register(t4, space2);
 Texture2D<float> playerShadow : register(t5, space2);
 Texture2D<float4> pbrSpec : register(t6, space2);
 Texture2D<float> pointShadow : register(t7, space2);
+Texture2D<float4> aoVisibility : register(t8, space2);
+Texture2D<float4> ssgiBounce : register(t9, space2);
+StructuredBuffer<float4> stageIbl : register(t10, space2);
 SamplerState colorSampler : register(s0, space2);
 SamplerState aoSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
@@ -16,19 +19,23 @@ SamplerComparisonState sunSampler : register(s4, space2);
 SamplerComparisonState playerShadowSampler : register(s5, space2);
 SamplerState specSampler : register(s6, space2);
 SamplerComparisonState pointShadowSampler : register(s7, space2);
+SamplerState aoVisSampler : register(s8, space2);
+SamplerState ssgiSampler : register(s9, space2);
 #else
 Texture2D<float4> visibility : register(t1, space2);
 Texture2D<float> sceneDepth : register(t2, space2);
 Texture2D<float4> surfaces : register(t3, space2);
 Texture2D<float4> pbrSpec : register(t4, space2);
-StructuredBuffer<float4> stageIbl : register(t5, space2);
+Texture2D<float4> ssgiBounce : register(t5, space2);
+StructuredBuffer<float4> stageIbl : register(t6, space2);
 SamplerState colorSampler : register(s0, space2);
 SamplerState aoSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
 SamplerState surfaceSampler : register(s3, space2);
 SamplerState specSampler : register(s4, space2);
-#include "xbox_stage_ibl.hlsli"
+SamplerState ssgiSampler : register(s5, space2);
 #endif
+#include "xbox_stage_ibl.hlsli"
 cbuffer Settings : register(b0, space3)
 {
     float4 options, clipZW, focalOffset;
@@ -50,10 +57,14 @@ cbuffer Settings : register(b0, space3)
     float4 pointLightColor;   // xyz = linear diffuse, w = shadow weight (0 = inactive)
     float4 pointLightAtten;   // x = att0, y = att1, z = att2, w = 1 / pointTileSize
     float4 pointShadowProj;   // x = zNear, y = zFar, z = physical light radius (m), w = dir shadow weight
+    float4 aoParams;          // x = aoIntensity (0=disabled), y = ssgiIntensity (0=disabled), z = bentNormals (0/1), w = sunShare
+    float4 aoViewUp;          // xyz = world up in view space, w = sunShare
+    float4 aoSunLight;        // xyz = eye-space sun direction, w = unused
 #else
     float4 viewUp;     // xyz = world up in view space, w = direct sun share
     float4 sunLight;   // xyz = eye-space sun direction, w = bit0 bentNormals, bit1 pbrSpecValid
     float4 mirrorRect; // normalized UV rect (x0, y0, x1, y1) of rear-view mirror to exclude
+    float4 ssgiParams; // x = fused SSGI bounce intensity (0 = disabled)
 #endif
 };
 
@@ -99,12 +110,62 @@ float3 reconstructDepthNormal(float2 uv, float3 fallback)
 }
 
 #ifdef XBOX_CONTACT_SHADOWS
+static const float2 kVogel8[8] = {
+    float2( 0.250000,  0.000000),
+    float2(-0.319323,  0.292323),
+    float2( 0.048844, -0.556862),
+    float2( 0.371216,  0.546941),
+    float2(-0.742900, -0.106614),
+    float2( 0.673093, -0.531331),
+    float2(-0.181841,  0.903227),
+    float2(-0.569820, -0.793111)
+};
+
+static const float2 kVogel12[12] = {
+    float2( 0.204124,  0.000000),
+    float2(-0.260726,  0.238681),
+    float2( 0.039881, -0.454676),
+    float2( 0.303097,  0.446575),
+    float2(-0.606575, -0.087050),
+    float2( 0.549578, -0.433830),
+    float2(-0.148473,  0.737482),
+    float2(-0.465256, -0.647572),
+    float2( 0.840446,  0.118054),
+    float2(-0.734376,  0.530527),
+    float2( 0.232391, -0.892412),
+    float2( 0.568173,  0.779837)
+};
+
+static const float2 kVogel16[16] = {
+    float2( 0.176777,  0.000000),
+    float2(-0.225795,  0.206704),
+    float2( 0.034538, -0.393761),
+    float2( 0.262490,  0.386745),
+    float2(-0.525309, -0.075387),
+    float2( 0.475948, -0.375708),
+    float2(-0.128581,  0.638678),
+    float2(-0.402924, -0.560814),
+    float2( 0.727848,  0.102238),
+    float2(-0.635988,  0.459450),
+    float2( 0.201256, -0.772851),
+    float2( 0.492053,  0.675359),
+    float2(-0.880814, -0.070671),
+    float2( 0.761614, -0.517726),
+    float2(-0.263307,  0.880970),
+    float2(-0.564642, -0.765421)
+};
+
 float shadowIGN(float2 p)
 {
     return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
-float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, float rotAngle)
+float2 rotVogel(float2 v, float ca, float sa)
+{
+    return float2(v.x * ca - v.y * sa, v.x * sa + v.y * ca);
+}
+
+float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, float ca, float sa)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
@@ -123,15 +184,17 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
 
     uint width, height;
     sunShadow.GetDimensions(width, height);
+    float2 atlasDim = float2(width, height);
+    int2 atlasMax = int2(width - 1, height - 1);
     float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.12, texel * 1.5, 18.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
+    float halfTexel = 0.5 * texel;
+    float maxTexel = 1.0 - halfTexel;
     [unroll] for (int i = 0; i < 8; ++i)
     {
-        float angle = rotAngle + i * 2.39996323;
-        float r = sqrt((i + 0.5) / 8.0) * searchRadius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
-        int2 px = min(int2(float2((q.x + cascade) / 3.0, q.y) * float2(width, height)), int2(width - 1, height - 1));
+        float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        int2 px = min(int2(float2((q.x + cascade) * (1.0 / 3.0), q.y) * atlasDim), atlasMax);
         float tap = sunShadow.Load(int3(px, 0));
         if (tap < reference)
         {
@@ -142,21 +205,19 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     if (blockers <= 0.0) return 1.0;
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.30, blockers / 8.0);
+    float blockerRamp = smoothstep(0.0, 0.30, blockers * 0.125);
     float separation = max(0.0, (depth - avgBlocker) / depthRange.y);
     float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 18.0 * texel);
     float vis = 0.0;
     [unroll] for (int j = 0; j < 16; ++j)
     {
-        float angle = rotAngle + j * 2.39996323;
-        float r = sqrt((j + 0.5) / 16.0) * radius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
-        vis += sunShadow.SampleCmpLevelZero(sunSampler, float2((q.x + cascade) / 3.0, q.y), reference);
+        float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * radius, halfTexel, maxTexel);
+        vis += sunShadow.SampleCmpLevelZero(sunSampler, float2((q.x + cascade) * (1.0 / 3.0), q.y), reference);
     }
-    return vis / 16.0;
+    return vis * 0.0625;
 }
 
-float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float rotAngle)
+float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float ca, float sa)
 {
     if (playerDepthRange.w <= 0.0) return 1.0;
     float texel = playerDepthRange.z;
@@ -174,15 +235,17 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
 
     uint width, height;
     playerShadow.GetDimensions(width, height);
+    float2 mapDim = float2(width, height);
+    int2 mapMax = int2(width - 1, height - 1);
     float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.18, texel * 1.5, 24.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
-    [unroll] for (int i = 0; i < 12; ++i)
+    float halfTexel = 0.5 * texel;
+    float maxTexel = 1.0 - halfTexel;
+    [unroll] for (int i = 0; i < 8; ++i)
     {
-        float angle = rotAngle + i * 2.39996323;
-        float r = sqrt((i + 0.5) / 12.0) * searchRadius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
-        int2 px = min(int2(q * float2(width, height)), int2(width - 1, height - 1));
+        float2 q = clamp(uv + rotVogel(kVogel8[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        int2 px = min(int2(q * mapDim), mapMax);
         float tap = playerShadow.Load(int3(px, 0));
         if (tap < reference)
         {
@@ -193,18 +256,16 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     if (blockers <= 0.0) return 1.0;
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.25, blockers / 12.0);
+    float blockerRamp = smoothstep(0.0, 0.25, blockers * 0.125);
     float separation = max(0.0, (depth - avgBlocker) / playerDepthRange.y);
     float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 24.0 * texel);
     float vis = 0.0;
-    [unroll] for (int j = 0; j < 24; ++j)
+    [unroll] for (int j = 0; j < 16; ++j)
     {
-        float angle = rotAngle + j * 2.39996323;
-        float r = sqrt((j + 0.5) / 24.0) * radius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
+        float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * radius, halfTexel, maxTexel);
         vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, reference);
     }
-    vis /= 24.0;
+    vis *= 0.0625;
     float2 edge = min(uv, 1.0 - uv);
     float borderFade = smoothstep(0.0, 0.03, min(edge.x, edge.y));
     return lerp(1.0, vis, borderFade);
@@ -248,7 +309,7 @@ void pointCubeFaceBasis(float3 delta, out int face, out float3 right, out float3
     }
 }
 
-float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, float rotAngle)
+float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, float ca, float sa)
 {
     float3 delta0 = worldPos - pointLightPos.xyz;
     float dist0 = length(delta0);
@@ -287,7 +348,7 @@ float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, 
     float row = floor((float)face / 3.0);
     uint width, height;
     pointShadow.GetDimensions(width, height);
-    float2 tileSize = float2((float)width / 3.0, (float)height * 0.5);
+    float2 tileSize = float2((float)width * (1.0 / 3.0), (float)height * 0.5);
     int2 tileMin = int2((int)col * (int)tileSize.x, (int)row * (int)tileSize.y);
     int2 tileMax = tileMin + int2((int)tileSize.x - 1, (int)tileSize.y - 1);
 
@@ -296,11 +357,11 @@ float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, 
     float searchRadius = clamp(lightRadius * max(lz - zNear, 0.0) / max(lz * lz, 0.05) * 0.5, 1.5 * texel, 18.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
+    float halfTexel = 0.5 * texel;
+    float maxTexel = 1.0 - halfTexel;
     [unroll] for (int i = 0; i < 12; ++i)
     {
-        float angle = rotAngle + i * 2.39996323;
-        float r = sqrt((i + 0.5) / 12.0) * searchRadius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
+        float2 q = clamp(uv + rotVogel(kVogel12[i], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = clamp(tileMin + int2(q * tileSize), tileMin, tileMax);
         float tap = pointShadow.Load(int3(px, 0));
         if (tap < reference)
@@ -312,7 +373,7 @@ float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, 
     if (blockers <= 0.0) return 1.0;
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.30, blockers / 12.0);
+    float blockerRamp = smoothstep(0.0, 0.30, blockers * (1.0 / 12.0));
     float blockerZ = (zNear * zFar) / max(zFar - avgBlocker * (zFar - zNear), 1e-4);
     float penumbraWorld = max(0.0, (lz - blockerZ) / max(blockerZ, 0.12)) * lightRadius * blockerRamp;
     float filterRadius = clamp((penumbraWorld * 0.5) / max(lz, 0.2), 0.70 * texel, 18.0 * texel);
@@ -320,17 +381,14 @@ float samplePointShadowPCSS(float3 worldPos, float3 worldNormal, float ptNdotL, 
     float vis = 0.0;
     [unroll] for (int j = 0; j < 16; ++j)
     {
-        float angle = rotAngle + j * 2.39996323;
-        float r = sqrt((j + 0.5) / 16.0) * filterRadius;
-        float2 q = clamp(uv + float2(cos(angle), sin(angle)) * r, 0.5 * texel, 1.0 - 0.5 * texel);
-        float2 atlasUV = float2((col + q.x) / 3.0, (row + q.y) * 0.5);
+        float2 q = clamp(uv + rotVogel(kVogel16[j], ca, sa) * filterRadius, halfTexel, maxTexel);
+        float2 atlasUV = float2((col + q.x) * (1.0 / 3.0), (row + q.y) * 0.5);
         vis += pointShadow.SampleCmpLevelZero(pointShadowSampler, atlasUV, reference);
     }
-    return vis / 16.0;
+    return vis * 0.0625;
 }
 #endif
 
-#ifndef XBOX_CONTACT_SHADOWS
 // Jimenez et al. (SIGGRAPH 2016) multi-bounce colored AO approximation:
 // keeps cavities on painted cars and warm concrete saturated instead of muddy grey.
 float3 gtaoMultiBounce(float vis, float3 albedo)
@@ -340,7 +398,6 @@ float3 gtaoMultiBounce(float vis, float3 albedo)
     float3 c =  2.7552 * albedo + 0.6903;
     return max(float3(vis, vis, vis), ((vis * a + b) * vis + c) * vis);
 }
-#endif
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
@@ -351,26 +408,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float depth = sceneDepth.SampleLevel(depthSampler, uv, 0);
     if (depth <= 0.0 || depth >= 1.0) return color;
     float eyeZ = abs((clipZW.z - depth * clipZW.w) / (depth * clipZW.y - clipZW.x));
-    if (eyeZ <= 0.01 || eyeZ > sunForward.w) return color;
+
+    bool fuseAo = aoParams.x > 0.001;
+    float aoDistFade = fuseAo ? (1.0 - smoothstep(100.0, 180.0, eyeZ)) : 0.0;
+    bool doAo = fuseAo && aoDistFade > 0.001;
+    bool doSsgi = aoParams.y > 0.001 && eyeZ < 58.0;
+    float ssgiFarFade = doSsgi ? (1.0 - smoothstep(28.0, 58.0, eyeZ)) : 0.0;
+    doSsgi = doSsgi && ssgiFarFade > 0.001;
+    bool inShadowRange = eyeZ <= sunForward.w;
+    if (eyeZ <= 0.01 || (!inShadowRange && !doAo && !doSsgi)) return color;
 
     float3 p = float3((uv * float2(2, -2) + float2(-1, 1) - focalOffset.zw) * eyeZ / focalOffset.xy, eyeZ);
     float3 V = normalize(-p);
 
     uint flags = uint(viewSign.w + 0.5);
-    bool hasCSM = (flags & 1u) != 0u;
-    bool hasPlayer = (flags & 2u) != 0u;
-    bool hasSSS = (flags & 4u) != 0u;
+    bool hasCSM = inShadowRange && (flags & 1u) != 0u;
+    bool hasPlayer = inShadowRange && (flags & 2u) != 0u;
+    bool hasSSS = inShadowRange && (flags & 4u) != 0u;
     bool hasPbrSpec = (flags & 8u) != 0u;
     bool isParked = (flags & 16u) != 0u;
-    bool hasPoint = (flags & 32u) != 0u && pointLightColor.w > 0.001;
+    bool hasPoint = inShadowRange && (flags & 32u) != 0u && pointLightColor.w > 0.001;
     bool hasDir = (hasCSM || hasPlayer || hasSSS) && options.x > 0.001;
 
-    // Use smooth bilateral-filtered ao_geometry normals on interior surfaces (free of
-    // 1-texel D24 depth-quantization bands on walls/mountains), and fall back to
-    // depth-derived normals at silhouettes (e.g. tires on a garage floor) so low-res
-    // foreground normals never bleed onto the adjacent ground.
     float sssVis = 1.0;
-    float3 N = V;
     if (hasSSS)
     {
         uint sw = 1u, sh = 1u;
@@ -378,20 +438,41 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         int2 sssPx = clamp(int2(uv * float2(sw, sh)), int2(0, 0), int2(sw, sh) - 1);
         sssVis = visibility.Load(int3(sssPx, 0));
     }
+
+    float3 N = V;
+    float ao = 1.0;
+    float3 B = 0.0;
+    float3 ssgiIncident = 0.0;
+    float ssgiWeight = 0.0;
+    bool aoValid = false;
     if (abs(options.w - 1.0) < 0.05)
     {
         float4 surf = surfaces.Load(int3(pixel, 0));
-        if (surf.w < 1.0 && dot(surf.xyz, surf.xyz) > 1e-4)
+        bool surfGood = surf.w < 1.0 && dot(surf.xyz, surf.xyz) > 1e-4;
+        if (surfGood)
         {
             float surfZ = 1.0 / (1.0 - surf.w);
-            if (abs(surfZ - eyeZ) <= max(0.25, eyeZ * 0.02))
-                N = surf.xyz;
-            else
-                N = reconstructDepthNormal(uv, V);
+            N = (abs(surfZ - eyeZ) <= max(0.25, eyeZ * 0.02)) ? surf.xyz : reconstructDepthNormal(uv, V);
         }
         else
         {
             N = reconstructDepthNormal(uv, V);
+        }
+        if (doAo)
+        {
+            float4 vis = aoVisibility.Load(int3(pixel, 0));
+            ao = vis.x;
+            B = vis.yzw;
+            aoValid = surfGood;
+        }
+        if (doSsgi && surf.w < 0.999999 && dot(surf.xyz, surf.xyz) >= 0.5)
+        {
+            float4 light = ssgiBounce.Load(int3(pixel, 0));
+            if (light.a > 0.001)
+            {
+                ssgiIncident = light.rgb;
+                ssgiWeight = 1.0;
+            }
         }
     }
     else
@@ -399,8 +480,19 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float2 coord = uv * options.yz - 0.5;
         int2 base = int2(floor(coord));
         float2 f = frac(coord);
-        float weight = 0.0;
-        float3 normSum = 0.0;
+        float2 invGrid = 1.0 / options.yz;
+        float2 invFocal = 1.0 / focalOffset.xy;
+        float invPlaneDen = 1.0 / max(0.012, eyeZ * 0.003);
+        float invDepthDen = 1.0 / max(0.5, eyeZ * 0.025);
+        float invSsgiPlaneDen = 1.0 / max(0.015, eyeZ * 0.003);
+        float invSsgiDepthDen = 1.0 / max(0.35, eyeZ * 0.025);
+        float weight = 0.0, aoSum = 0.0;
+        float3 normSum = 0.0, bentSum = 0.0;
+        float bestDepthDiff = 1e20;
+        float bestAo = 1.0;
+        float3 bestBent = 0.0;
+        float bestSsgiDepthDiff = 1e20;
+        float3 bestSsgiLight = 0.0;
         [unroll] for (int y = 0; y < 2; ++y) [unroll] for (int x = 0; x < 2; ++x)
         {
             int2 q = base + int2(x, y);
@@ -408,148 +500,330 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float4 surface = surfaces.Load(int3(q, 0));
             if (surface.w >= 1.0) continue;
             float z = 1.0 / (1.0 - surface.w);
-            float2 tapUV = (float2(q) + 0.5) / options.yz;
-            float3 tap = float3((tapUV * float2(2, -2) + float2(-1, 1) - focalOffset.zw) * z / focalOffset.xy, z);
-            float w = (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
-            w *= saturate(1.0 - abs(dot(tap - p, surface.xyz)) / max(0.012, eyeZ * 0.003));
-            w *= saturate(1.0 - abs(z - eyeZ) / max(0.5, eyeZ * 0.025));
+            float dz = abs(z - eyeZ);
+            float2 tapUV = (float2(q) + 0.5) * invGrid;
+            float3 tap = float3((tapUV * float2(2, -2) + float2(-1, 1) - focalOffset.zw) * z * invFocal, z);
+            float planeDist = abs(dot(tap - p, surface.xyz));
+            float bil = (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
+            float w = bil * saturate(1.0 - planeDist * invPlaneDen) * saturate(1.0 - dz * invDepthDen);
             normSum += w * surface.xyz;
             weight += w;
+            if (doAo)
+            {
+                float4 vis = aoVisibility.Load(int3(q, 0));
+                float bentLen = length(vis.yzw);
+                float3 tapBent = (all(isfinite(vis.yzw)) && bentLen > 0.5) ? (vis.yzw / bentLen) : surface.xyz;
+                if (dz < bestDepthDiff)
+                {
+                    bestDepthDiff = dz;
+                    bestAo = vis.x;
+                    bestBent = tapBent;
+                }
+                aoSum += w * vis.x;
+                if (all(isfinite(vis.yzw)) && bentLen > 0.5) bentSum += w * tapBent;
+            }
+            if (doSsgi && surface.w < 0.999999 && dot(surface.xyz, surface.xyz) >= 0.5)
+            {
+                float4 light = ssgiBounce.Load(int3(q, 0));
+                if (light.a > 0.001)
+                {
+                    if (dz < bestSsgiDepthDiff)
+                    {
+                        bestSsgiDepthDiff = dz;
+                        bestSsgiLight = light.rgb;
+                    }
+                    float ws = bil * saturate(1.0 - planeDist * invSsgiPlaneDen) * saturate(1.0 - dz * invSsgiDepthDen);
+                    ssgiIncident += ws * light.rgb;
+                    ssgiWeight += ws;
+                }
+            }
         }
         if (weight > 0.001 && dot(normSum, normSum) > 1e-4)
+        {
             N = normSum;
+            if (doAo) { ao = aoSum / weight; B = bentSum; aoValid = true; }
+        }
         else
+        {
             N = reconstructDepthNormal(uv, V);
+            if (doAo && bestDepthDiff < 1e19) { ao = bestAo; B = bestBent; aoValid = true; }
+        }
+        if (doSsgi && ssgiWeight <= 0.001 && bestSsgiDepthDiff < max(0.45, eyeZ * 0.05))
+        {
+            ssgiIncident = bestSsgiLight;
+            ssgiWeight = 1.0;
+        }
     }
     N = normalize(N);
     if (dot(N, V) < 0.0) N = -N;
 
-    float4 eyePos = float4(p * viewSign.xyz, 1.0);
-    float3 worldPos = float3(dot(eyePos, invViewRow0), dot(eyePos, invViewRow1), dot(eyePos, invViewRow2));
-    float3 N_eye = N * viewSign.xyz;
-    float3 worldNormal = normalize(float3(dot(N_eye, invViewRow0.xyz), dot(N_eye, invViewRow1.xyz), dot(N_eye, invViewRow2.xyz)));
-
-    float3 L_view = dot(sunLightView.xyz, sunLightView.xyz) > 1e-4 ? normalize(sunLightView.xyz) : float3(0, 1, 0);
-    float NdotL = dot(N, L_view);
-    float dirFacing = hasDir ? smoothstep(0.0, 0.16, NdotL) : 0.0;
-
-    float3 toPoint = pointLightPos.xyz - worldPos;
-    float ptDist = length(toPoint);
-    float3 L_pt = ptDist > 1e-4 ? (toPoint / ptDist) : float3(0, 1, 0);
-    float ptNdotL = dot(worldNormal, L_pt);
-    float ptRangeFade = hasPoint ? saturate(1.0 - pow(saturate(ptDist / max(pointLightPos.w, 1.0)), 4.0)) : 0.0;
-    float ptFacing = (hasPoint && ptRangeFade > 0.001) ? smoothstep(0.0, 0.16, ptNdotL) : 0.0;
-
-    if (dirFacing <= 0.001 && ptFacing <= 0.001) return color;
-
-    float rotAngle = shadowIGN(position.xy) * 6.2831853;
-
-    // 1. Directional shadows (CSM + 4096x4096 player car + Bend SSS).
-    float dirVis = 1.0;
-    if (dirFacing > 0.001)
+    if (doAo && aoValid)
     {
-        float slope = saturate(1.0 - max(NdotL, 0.0));
-        float csmVis = 1.0;
-        if (hasCSM)
+        B = (all(isfinite(B)) && dot(B, B) > 1e-4) ? normalize(B) : N;
+        if (dot(B, N) <= 0.0) B = N;
+        ao = lerp(1.0, saturate(ao), aoDistFade);
+        B = normalize(lerp(N, B, aoDistFade));
+    }
+    else
+    {
+        ao = 1.0;
+        B = N;
+    }
+
+    float3 indirectIrr = (doSsgi && ssgiWeight > 0.001) ? ((ssgiIncident / ssgiWeight) * ssgiFarFade) : float3(0, 0, 0);
+    bool hasSsgi = doSsgi && any(indirectIrr > 0) && dot(indirectIrr, float3(0.2126, 0.7152, 0.0722)) > 1e-5;
+    bool hasAo = doAo && aoValid && ao < 0.999;
+
+    // Evaluate shadows first (without decoding sRGB or fetching pbrSpec until needed).
+    float3 diffShadow = float3(1.0, 1.0, 1.0);
+    float specShadow = 1.0;
+    bool hasShadow = false;
+    if (hasDir || hasPoint)
+    {
+        float4 eyePos = float4(p * viewSign.xyz, 1.0);
+        float3 worldPos = float3(dot(eyePos, invViewRow0), dot(eyePos, invViewRow1), dot(eyePos, invViewRow2));
+        float3 N_eye = N * viewSign.xyz;
+        float3 worldNormal = normalize(float3(dot(N_eye, invViewRow0.xyz), dot(N_eye, invViewRow1.xyz), dot(N_eye, invViewRow2.xyz)));
+
+        float3 L_view = dot(sunLightView.xyz, sunLightView.xyz) > 1e-4 ? normalize(sunLightView.xyz) : float3(0, 1, 0);
+        float NdotL = dot(N, L_view);
+        float dirFacing = hasDir ? smoothstep(0.0, 0.16, NdotL) : 0.0;
+
+        float3 toPoint = pointLightPos.xyz - worldPos;
+        float ptDist = length(toPoint);
+        float3 L_pt = ptDist > 1e-4 ? (toPoint / ptDist) : float3(0, 1, 0);
+        float ptNdotL = dot(worldNormal, L_pt);
+        float ptRangeFade = hasPoint ? saturate(1.0 - pow(saturate(ptDist / max(pointLightPos.w, 1.0)), 4.0)) : 0.0;
+        float ptFacing = (hasPoint && ptRangeFade > 0.001) ? smoothstep(0.0, 0.16, ptNdotL) : 0.0;
+
+        if (dirFacing > 0.001 || ptFacing > 0.001)
         {
-            if (eyeZ <= sunDepthRanges[0].w)
+            float rotAngle = shadowIGN(position.xy) * 6.2831853;
+            float sa, ca;
+            sincos(rotAngle, sa, ca);
+
+            float dirVis = 1.0;
+            if (dirFacing > 0.001)
             {
-                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 0, rotAngle);
-                if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ > sunDepthRanges[1].z)
+                if (hasSSS)
                 {
-                    float blend = saturate((eyeZ - sunDepthRanges[1].z) / max(sunDepthRanges[0].w - sunDepthRanges[1].z, 0.01));
-                    float v1 = sampleSunCascade(worldPos, worldNormal, slope, 1, rotAngle);
-                    csmVis = lerp(csmVis, v1, blend);
+                    float sssFade = smoothstep(100.0, 45.0, eyeZ) * saturate(sunLightView.w);
+                    sssVis = lerp(1.0, saturate(sssVis), sssFade);
+                }
+                else
+                {
+                    sssVis = 1.0;
+                }
+                if (sssVis <= 0.001)
+                {
+                    dirVis = 0.0;
+                }
+                else
+                {
+                    float slope = saturate(1.0 - max(NdotL, 0.0));
+                    float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, slope, ca, sa) : 1.0;
+                    if (playerVis <= 0.001)
+                    {
+                        dirVis = 0.0;
+                    }
+                    else
+                    {
+                        float csmVis = 1.0;
+                        if (hasCSM)
+                        {
+                            if (eyeZ <= sunDepthRanges[0].w)
+                            {
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 0, ca, sa);
+                                if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ > sunDepthRanges[1].z)
+                                {
+                                    float blend = saturate((eyeZ - sunDepthRanges[1].z) / max(sunDepthRanges[0].w - sunDepthRanges[1].z, 0.01));
+                                    float v1 = sampleSunCascade(worldPos, worldNormal, slope, 1, ca, sa);
+                                    csmVis = lerp(csmVis, v1, blend);
+                                }
+                            }
+                            else if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ <= sunDepthRanges[1].w)
+                            {
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 1, ca, sa);
+                                if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ > sunDepthRanges[2].z)
+                                {
+                                    float blend = saturate((eyeZ - sunDepthRanges[2].z) / max(sunDepthRanges[1].w - sunDepthRanges[2].z, 0.01));
+                                    float v2 = sampleSunCascade(worldPos, worldNormal, slope, 2, ca, sa);
+                                    csmVis = lerp(csmVis, v2, blend);
+                                }
+                            }
+                            else if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ <= sunDepthRanges[2].w)
+                            {
+                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 2, ca, sa);
+                            }
+                            float farFade = smoothstep(sunForward.w, sunForward.w * 0.82, eyeZ);
+                            csmVis = lerp(1.0, csmVis, farFade);
+                        }
+                        dirVis = min(min(csmVis, playerVis), sssVis);
+                    }
                 }
             }
-            else if (sunDepthRanges[1].w > sunDepthRanges[1].z && eyeZ <= sunDepthRanges[1].w)
+
+            float ptVis = 1.0;
+            if (ptFacing > 0.001)
+                ptVis = samplePointShadowPCSS(worldPos, worldNormal, ptNdotL, ca, sa);
+
+            if (hasPoint)
             {
-                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 1, rotAngle);
-                if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ > sunDepthRanges[2].z)
+                float ptAtt = 1.0 / max(pointLightAtten.x + ptDist * (pointLightAtten.y + ptDist * pointLightAtten.z), 0.15);
+                float dirE = hasDir ? max(pointShadowProj.w, options.x) * max(NdotL, 0.05) * dirFacing : 0.0;
+                float ptE = pointLightColor.w * ptAtt * ptRangeFade * max(ptNdotL, 0.05) * ptFacing;
+                float ambFloor = isParked ? 0.22 : 0.28;
+                float unshadowed = ambFloor + dirE + ptE;
+                float shadowed = ambFloor + dirE * dirVis + ptE * ptVis;
+                float lightRatio = saturate(shadowed / max(unshadowed, 1e-4));
+                float shadowFactor = saturate(1.0 - lightRatio);
+                if (shadowFactor > 0.0005)
                 {
-                    float blend = saturate((eyeZ - sunDepthRanges[2].z) / max(sunDepthRanges[1].w - sunDepthRanges[2].z, 0.01));
-                    float v2 = sampleSunCascade(worldPos, worldNormal, slope, 2, rotAngle);
-                    csmVis = lerp(csmVis, v2, blend);
+                    float3 shadowTint = isParked ? float3(0.96, 0.97, 1.0) : float3(0.88, 0.94, 1.06);
+                    diffShadow = lerp(float3(1.0, 1.0, 1.0), shadowTint, shadowFactor) * lightRatio;
+                    specShadow = lerp(1.0, isParked ? 0.42 : 0.68, shadowFactor);
+                    hasShadow = true;
                 }
             }
-            else if (sunDepthRanges[2].w > sunDepthRanges[2].z && eyeZ <= sunDepthRanges[2].w)
+            else
             {
-                csmVis = sampleSunCascade(worldPos, worldNormal, slope, 2, rotAngle);
+                float shadowFactor = (1.0 - dirVis) * dirFacing;
+                if (shadowFactor > 0.0005)
+                {
+                    float directDarken = isParked
+                        ? clamp(options.x * 1.15, 0.48, 0.72)
+                        : clamp(options.x * 1.45, 0.58, 0.85);
+                    float3 skyTint = isParked ? float3(1.0, 1.0, 1.0) : float3(0.88, 0.94, 1.06);
+                    diffShadow = lerp(float3(1.0, 1.0, 1.0), (1.0 - directDarken) * skyTint, shadowFactor);
+                    specShadow = lerp(1.0, 0.72, shadowFactor);
+                    hasShadow = true;
+                }
             }
-            float farFade = smoothstep(sunForward.w, sunForward.w * 0.82, eyeZ);
-            csmVis = lerp(1.0, csmVis, farFade);
         }
+    }
 
-        float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, slope, rotAngle) : 1.0;
+    if (!hasShadow && !hasAo && !hasSsgi) return color;
 
-        if (hasSSS)
+    float3 linColor = decodeSRGBFast(color.rgb);
+    float4 specBuf = hasPbrSpec ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
+    float rough = specBuf.a;
+
+    // Apply shadows.
+    if (hasShadow)
+    {
+        if (hasPbrSpec && rough > 0.001)
         {
-            float sssFade = smoothstep(100.0, 45.0, eyeZ) * saturate(sunLightView.w);
-            sssVis = lerp(1.0, saturate(sssVis), sssFade);
+            float3 specIbl0 = min(max(specBuf.rgb, 0.0), linColor);
+            float3 diff0 = max(linColor - specIbl0, 0.0);
+            linColor = min(diff0 * diffShadow + specIbl0 * specShadow, linColor);
         }
         else
         {
-            sssVis = 1.0;
+            linColor = min(linColor * diffShadow, linColor);
         }
-        dirVis = min(min(csmVis, playerVis), sssVis);
     }
 
-    // 2. Local omni-directional point light shadows (6-face 1536x1536 PCSS cubemap).
-    float ptVis = 1.0;
-    if (ptFacing > 0.001)
+    // Apply fused AO + SSGI.
+    if (hasAo || hasSsgi)
     {
-        ptVis = samplePointShadowPCSS(worldPos, worldNormal, ptNdotL, rotAngle);
+        float3 preAoLin = max(linColor, 0.0);
+        float3 specIbl = (hasPbrSpec && rough > 0.001) ? min(max(specBuf.rgb, 0.0), preAoLin) : float3(0, 0, 0);
+        float3 diffusePart = max(preAoLin - specIbl, 0.0);
+        float3 skyUp = dot(aoViewUp.xyz, aoViewUp.xyz) > 0.25 ? normalize(aoViewUp.xyz) : float3(0, 1, 0);
+        float3 aoLin = preAoLin;
+
+        if (hasAo)
+        {
+            bool bentEnabled = aoParams.z > 0.5;
+            float aoVis = pow(ao, aoParams.x);
+            float occAmount = saturate(1.0 - aoVis);
+            float NoV = max(dot(N, V), 0.001);
+            float3 R = reflect(-V, N);
+
+            StageIblData ibl = loadStageIbl(stageIbl);
+            float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
+            float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
+            float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
+            float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
+            float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
+            float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
+
+            if (hasPbrSpec && rough > 0.001)
+            {
+                float sunProtect = 0;
+                float sunShare = saturate(aoViewUp.w);
+                if (sunShare > 0.01 && dot(aoSunLight.xyz, aoSunLight.xyz) > 0.25)
+                {
+                    float3 L = normalize(aoSunLight.xyz);
+                    float NoL = saturate(dot(N, L));
+                    float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
+                    sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+                }
+
+                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
+                float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
+
+                float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
+                float specOcc = specOccBase;
+                if (bentEnabled)
+                {
+                    float cosAperture = sqrt(saturate(1.0 - aoVis));
+                    float lobeWidth = lerp(0.05, 0.42, rough * rough);
+                    float coneAlign = saturate((dot(R, B) - cosAperture + lobeWidth) / max(1.0 - cosAperture + lobeWidth, 0.08));
+                    float bentWeight = smoothstep(0.02, 0.28, occAmount);
+                    specOcc = lerp(specOccBase, specOccBase * lerp(0.05, 1.0, coneAlign), bentWeight);
+                }
+                aoLin = min(diffusePart * diffFactor + specIbl * specOcc, preAoLin);
+            }
+            else
+            {
+                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
+                float bentFactor = bentDiffShift;
+                if (bentEnabled)
+                {
+                    float cosAperture = sqrt(saturate(1.0 - aoVis));
+                    float coneAlign = saturate((dot(R, B) - cosAperture + 0.16) / max(1.0 - cosAperture + 0.16, 0.1));
+                    float bentWeight = smoothstep(0.04, 0.32, occAmount);
+                    float u = 1.0 - NoV;
+                    float grazing = (u * u * u) * 0.45;
+                    bentFactor *= lerp(1.0, lerp(0.42, 1.0, coneAlign), bentWeight * (0.35 + grazing));
+                }
+                aoLin = min(preAoLin * multiBounce * bentFactor, preAoLin);
+            }
+        }
+
+        linColor = aoLin;
+        if (hasSsgi)
+        {
+            float hemi = lerp(0.32, 0.78, saturate(dot(N, skyUp) * 0.5 + 0.5));
+            float sunTerm = 0.0;
+            float sunShare = saturate(aoViewUp.w);
+            if (sunShare > 0.01 && dot(aoSunLight.xyz, aoSunLight.xyz) > 0.25)
+            {
+                float3 L = normalize(aoSunLight.xyz);
+                sunTerm = sunShare * saturate(dot(N, L)) * 0.55;
+            }
+            float estIrr = max(hemi + sunTerm, 0.26);
+            float3 estAlbedo = clamp(diffusePart / estIrr, 0.0, 0.85);
+            float diffLum = dot(diffusePart, float3(0.2126, 0.7152, 0.0722));
+            estAlbedo *= smoothstep(0.003, 0.025, diffLum);
+
+            float diffuseShare = 1.0;
+            if (hasPbrSpec && rough > 0.001)
+            {
+                float specLum = dot(specIbl, float3(0.2126, 0.7152, 0.0722));
+                float specFrac = specLum / max(specLum + diffLum, 1e-4);
+                diffuseShare = lerp(1.0, 0.25, saturate(specFrac * 1.15)) * smoothstep(0.05, 0.25, rough);
+            }
+
+            float linLum = dot(aoLin, float3(0.2126, 0.7152, 0.0722));
+            float shoulder = 1.0 / (1.0 + linLum * 0.55);
+            float3 diffuseBounce = estAlbedo * indirectIrr * (aoParams.y * diffuseShare * shoulder);
+            linColor = max(aoLin + max(diffuseBounce, 0.0), aoLin);
+        }
     }
 
-    float3 linColor = decodeSRGB(max(color.rgb, 0.0));
-    float4 specBuf = hasPbrSpec ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
-    float3 diffShadow = float3(1.0, 1.0, 1.0);
-    float specShadow = 1.0;
-
-    if (hasPoint)
-    {
-        // Physically-based multi-light transmittance ratio: each active light (directional +
-        // overhead/local point light) modulates its own share of the surface irradiance so
-        // overlapping lights produce natural penumbrae, warm/cool fill, and deep umbra where
-        // all lights are blocked (e.g. directly beneath a parked car and its tires).
-        float ptAtt = 1.0 / max(pointLightAtten.x + ptDist * (pointLightAtten.y + ptDist * pointLightAtten.z), 0.15);
-        float dirE = hasDir ? max(pointShadowProj.w, options.x) * max(NdotL, 0.05) * dirFacing : 0.0;
-        float ptE = pointLightColor.w * ptAtt * ptRangeFade * max(ptNdotL, 0.05) * ptFacing;
-        float ambFloor = isParked ? 0.22 : 0.28;
-        float unshadowed = ambFloor + dirE + ptE;
-        float shadowed = ambFloor + dirE * dirVis + ptE * ptVis;
-        float lightRatio = saturate(shadowed / max(unshadowed, 1e-4));
-        float shadowFactor = saturate(1.0 - lightRatio);
-        if (shadowFactor <= 0.0005) return color;
-
-        float3 shadowTint = isParked ? float3(0.96, 0.97, 1.0) : float3(0.88, 0.94, 1.06);
-        diffShadow = lerp(float3(1.0, 1.0, 1.0), shadowTint, shadowFactor) * lightRatio;
-        specShadow = lerp(1.0, isParked ? 0.42 : 0.68, shadowFactor);
-    }
-    else
-    {
-        float shadowFactor = (1.0 - dirVis) * dirFacing;
-        if (shadowFactor <= 0.0005) return color;
-
-        float directDarken = isParked
-            ? clamp(options.x * 1.15, 0.48, 0.72)
-            : clamp(options.x * 1.45, 0.58, 0.85);
-        float3 skyTint = isParked ? float3(1.0, 1.0, 1.0) : float3(0.88, 0.94, 1.06);
-        diffShadow = lerp(float3(1.0, 1.0, 1.0), (1.0 - directDarken) * skyTint, shadowFactor);
-        specShadow = lerp(1.0, 0.72, shadowFactor);
-    }
-
-    if (hasPbrSpec && specBuf.a > 0.001)
-    {
-        float3 specIbl = min(max(specBuf.rgb, 0.0), linColor);
-        float3 diffusePart = max(linColor - specIbl, 0.0);
-        float3 finalLin = min(diffusePart * diffShadow + specIbl * specShadow, linColor);
-        color.rgb = encodeSRGB(max(finalLin, 0.0));
-    }
-    else
-    {
-        color.rgb = encodeSRGB(max(min(linColor * diffShadow, linColor), 0.0));
-    }
+    color.rgb = encodeSRGBFast(max(linColor, 0.0));
     return color;
 #else
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw)) return color;
@@ -562,9 +836,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 p = float3((uv * float2(2,-2) + float2(-1,1) - focalOffset.zw) * eyeZ / focalOffset.xy, eyeZ);
     float3 V = normalize(-p);
 
+    bool doSsgi = ssgiParams.x > 0.001 && eyeZ < 58.0;
+    float ssgiFarFade = doSsgi ? (1.0 - smoothstep(28.0, 58.0, eyeZ)) : 0.0;
+    doSsgi = doSsgi && ssgiFarFade > 0.001;
+
     float ao = 1;
     float3 B = 0;
     float3 N = 0;
+    float3 ssgiIncident = 0;
+    float ssgiWeight = 0;
     if (abs(options.w - 1.0) < 0.05)
     {
         float4 vis = visibility.Load(int3(pixel, 0));
@@ -572,19 +852,36 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         ao = vis.x;
         B = vis.yzw;
         N = surf.xyz;
+        if (doSsgi && surf.w < 0.999999 && dot(surf.xyz, surf.xyz) >= 0.5)
+        {
+            float4 light = ssgiBounce.Load(int3(pixel, 0));
+            if (light.a > 0.001)
+            {
+                ssgiIncident = light.rgb;
+                ssgiWeight = 1.0;
+            }
+        }
     }
     else
     {
-        // Joint plane/depth bilateral upsample for both AO visibility and view-space bent normal,
+        // Joint plane/depth bilateral upsample for AO visibility, bent normal, and fused SSGI,
         // with closest-depth fallback so tire/silhouette boundaries never flash to unoccluded 1.0.
         float2 coord = uv * options.yz - .5;
         int2 base = int2(floor(coord));
         float2 f = frac(coord);
+        float2 invGrid = 1.0 / options.yz;
+        float2 invFocal = 1.0 / focalOffset.xy;
+        float invPlaneDen = 1.0 / max(.012, eyeZ * .003);
+        float invDepthDen = 1.0 / max(.5, eyeZ * .025);
+        float invSsgiPlaneDen = 1.0 / max(.015, eyeZ * .003);
+        float invSsgiDepthDen = 1.0 / max(.35, eyeZ * .025);
         float weight = 0, aoSum = 0;
         float3 bentSum = 0, normSum = 0;
         float bestDepthDiff = 1e20;
         float bestAo = 1.0;
         float3 bestBent = 0;
+        float bestSsgiDepthDiff = 1e20;
+        float3 bestSsgiLight = 0;
         [unroll] for (int y = 0; y < 2; ++y) [unroll] for (int x = 0; x < 2; ++x)
         {
             int2 q = base + int2(x, y);
@@ -602,15 +899,30 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 bestAo = vis.x;
                 bestBent = tapBent;
             }
-            float2 tapUV = (float2(q) + 0.5) / options.yz;
-            float3 tap = float3((tapUV * float2(2,-2) + float2(-1,1) - focalOffset.zw) * z / focalOffset.xy, z);
-            float w = (x ? f.x : 1 - f.x) * (y ? f.y : 1 - f.y);
-            w *= saturate(1 - abs(dot(tap - p, surface.xyz)) / max(.012, eyeZ * .003));
-            w *= saturate(1 - dz / max(.5, eyeZ * .025));
+            float2 tapUV = (float2(q) + 0.5) * invGrid;
+            float3 tap = float3((tapUV * float2(2,-2) + float2(-1,1) - focalOffset.zw) * z * invFocal, z);
+            float planeDist = abs(dot(tap - p, surface.xyz));
+            float bil = (x ? f.x : 1 - f.x) * (y ? f.y : 1 - f.y);
+            float w = bil * saturate(1 - planeDist * invPlaneDen) * saturate(1 - dz * invDepthDen);
             aoSum += w * vis.x;
             if (all(isfinite(vis.yzw)) && bentLen > 0.5) bentSum += w * tapBent;
             normSum += w * surface.xyz;
             weight += w;
+            if (doSsgi && surface.w < 0.999999 && dot(surface.xyz, surface.xyz) >= 0.5)
+            {
+                float4 light = ssgiBounce.Load(int3(q, 0));
+                if (light.a > 0.001)
+                {
+                    if (dz < bestSsgiDepthDiff)
+                    {
+                        bestSsgiDepthDiff = dz;
+                        bestSsgiLight = light.rgb;
+                    }
+                    float ws = bil * saturate(1 - planeDist * invSsgiPlaneDen) * saturate(1 - dz * invSsgiDepthDen);
+                    ssgiIncident += ws * light.rgb;
+                    ssgiWeight += ws;
+                }
+            }
         }
         if (weight > .001)
         {
@@ -628,6 +940,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         {
             return color;
         }
+        if (doSsgi && ssgiWeight <= 0.001 && bestSsgiDepthDiff < max(0.45, eyeZ * 0.05))
+        {
+            ssgiIncident = bestSsgiLight;
+            ssgiWeight = 1.0;
+        }
     }
 
     if (dot(N, N) < 1e-4) return color;
@@ -638,86 +955,113 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     ao = lerp(1.0, saturate(ao), distFade);
     B = normalize(lerp(N, B, distFade));
-    if (ao >= 0.999) return color;
 
-    float aoVis = pow(ao, options.x);
-    float occAmount = saturate(1.0 - aoVis);
+    float3 indirectIrr = (doSsgi && ssgiWeight > 0.001) ? ((ssgiIncident / ssgiWeight) * ssgiFarFade) : float3(0, 0, 0);
+    bool hasSsgi = doSsgi && any(indirectIrr > 0) && dot(indirectIrr, float3(0.2126, 0.7152, 0.0722)) > 1e-5;
+    if (ao >= 0.999 && !hasSsgi) return color;
+
     uint flags = uint(sunLight.w + 0.5);
     bool bentEnabled = (flags & 1u) != 0u;
     bool hasSpecBuf = (flags & 2u) != 0u;
-
-    float NoV = max(dot(N, V), 0.001);
-    float3 R = reflect(-V, N);
-
-    // Bent-normal sky/hemisphere directional diffuse IBL modulation:
-    // uses live GPU stageIbl sky-to-ground luminance ratio so sunny blue-sky stages
-    // cast deeper sky-occlusion contrast under overhangs than dark overcast/night stages.
-    StageIblData ibl = loadStageIbl(stageIbl);
     float3 skyUp = dot(viewUp.xyz, viewUp.xyz) > 0.25 ? normalize(viewUp.xyz) : float3(0, 1, 0);
-    float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
-    float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
-    float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
-    float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
-    float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
-    float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
-
-    float3 linColor = decodeSRGB(max(color.rgb, 0));
+    float3 preAoLin = decodeSRGBFast(color.rgb);
     float4 specBuf = hasSpecBuf ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
+    float3 specIbl = (rough > 0.001) ? min(max(specBuf.rgb, 0), preAoLin) : float3(0, 0, 0);
+    float3 diffusePart = max(preAoLin - specIbl, 0);
 
-    if (rough > 0.001)
+    float3 aoLin = preAoLin;
+    if (ao < 0.999)
     {
-        // Exact PBR+IBL separation: modulate diffuse with multi-bounce AO + bent-normal sky shift,
-        // and crush false specular/IBL reflections with bent-normal cone-intersection specular occlusion.
-        float3 specIbl = min(max(specBuf.rgb, 0), linColor);
-        float3 diffusePart = max(linColor - specIbl, 0);
+        float aoVis = pow(ao, options.x);
+        float occAmount = saturate(1.0 - aoVis);
+        float NoV = max(dot(N, V), 0.001);
+        float3 R = reflect(-V, N);
 
-        float sunProtect = 0;
+        StageIblData ibl = loadStageIbl(stageIbl);
+        float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
+        float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
+        float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
+        float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
+        float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
+        float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
+
+        if (rough > 0.001)
+        {
+            float sunProtect = 0;
+            float sunShare = saturate(viewUp.w);
+            if (sunShare > 0.01 && dot(sunLight.xyz, sunLight.xyz) > 0.25)
+            {
+                float3 L = normalize(sunLight.xyz);
+                float NoL = saturate(dot(N, L));
+                float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
+                sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+            }
+
+            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
+            float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
+
+            float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
+            float specOcc = specOccBase;
+            if (bentEnabled)
+            {
+                float cosAperture = sqrt(saturate(1.0 - aoVis));
+                float lobeWidth = lerp(0.05, 0.42, rough * rough);
+                float coneAlign = saturate((dot(R, B) - cosAperture + lobeWidth) / max(1.0 - cosAperture + lobeWidth, 0.08));
+                float bentWeight = smoothstep(0.02, 0.28, occAmount);
+                specOcc = lerp(specOccBase, specOccBase * lerp(0.05, 1.0, coneAlign), bentWeight);
+            }
+
+            aoLin = min(diffusePart * diffFactor + specIbl * specOcc, preAoLin);
+        }
+        else
+        {
+            float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
+            float bentFactor = bentDiffShift;
+            if (bentEnabled)
+            {
+                float cosAperture = sqrt(saturate(1.0 - aoVis));
+                float coneAlign = saturate((dot(R, B) - cosAperture + 0.16) / max(1.0 - cosAperture + 0.16, 0.1));
+                float bentWeight = smoothstep(0.04, 0.32, occAmount);
+                float u = 1.0 - NoV;
+                float grazing = (u * u * u) * 0.45;
+                bentFactor *= lerp(1.0, lerp(0.42, 1.0, coneAlign), bentWeight * (0.35 + grazing));
+            }
+            aoLin = min(preAoLin * multiBounce * bentFactor, preAoLin);
+        }
+    }
+
+    float3 finalLin = aoLin;
+    if (hasSsgi)
+    {
+        float hemi = lerp(0.32, 0.78, saturate(dot(N, skyUp) * 0.5 + 0.5));
+        float sunTerm = 0.0;
         float sunShare = saturate(viewUp.w);
         if (sunShare > 0.01 && dot(sunLight.xyz, sunLight.xyz) > 0.25)
         {
             float3 L = normalize(sunLight.xyz);
-            float NoL = saturate(dot(N, L));
-            float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
-            // Preserve open sunlit diffuse, but let deep contact occlusion under cars and tires stay dark.
-            sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+            sunTerm = sunShare * saturate(dot(N, L)) * 0.55;
         }
+        float estIrr = max(hemi + sunTerm, 0.26);
+        float3 estAlbedo = clamp(diffusePart / estIrr, 0.0, 0.85);
+        float diffLum = dot(diffusePart, float3(0.2126, 0.7152, 0.0722));
+        estAlbedo *= smoothstep(0.003, 0.025, diffLum);
 
-        float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
-        float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
-
-        // Lagarde specular occlusion baseline + Jimenez/Gotanda bent-normal reflection cone intersection.
-        float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
-        float specOcc = specOccBase;
-        if (bentEnabled)
+        float diffuseShare = 1.0;
+        if (rough > 0.001)
         {
-            float cosAperture = sqrt(saturate(1.0 - aoVis));
-            float lobeWidth = lerp(0.05, 0.42, rough * rough);
-            float coneAlign = saturate((dot(R, B) - cosAperture + lobeWidth) / max(1.0 - cosAperture + lobeWidth, 0.08));
-            float bentWeight = smoothstep(0.02, 0.28, occAmount);
-            specOcc = lerp(specOccBase, specOccBase * lerp(0.05, 1.0, coneAlign), bentWeight);
+            float specLum = dot(specIbl, float3(0.2126, 0.7152, 0.0722));
+            float specFrac = specLum / max(specLum + diffLum, 1e-4);
+            diffuseShare = lerp(1.0, 0.25, saturate(specFrac * 1.15)) * smoothstep(0.05, 0.25, rough);
         }
 
-        float3 finalLin = min(diffusePart * diffFactor + specIbl * specOcc, linColor);
-        color.rgb = encodeSRGB(max(finalLin, 0));
+        float linLum = dot(aoLin, float3(0.2126, 0.7152, 0.0722));
+        float shoulder = 1.0 / (1.0 + linLum * 0.55);
+        float3 diffuseBounce = estAlbedo * indirectIrr * (ssgiParams.x * diffuseShare * shoulder);
+        finalLin = max(aoLin + max(diffuseBounce, 0), aoLin);
     }
-    else
-    {
-        // Non-PBR or non-table meshes (e.g. pbr=false, or non-table reflective wheels):
-        // multi-bounce colored AO + bent-normal sky shift + grazing Fresnel specular cone occlusion.
-        float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(linColor * 1.25)), 0.50);
-        float bentFactor = bentDiffShift;
-        if (bentEnabled)
-        {
-            float cosAperture = sqrt(saturate(1.0 - aoVis));
-            float coneAlign = saturate((dot(R, B) - cosAperture + 0.16) / max(1.0 - cosAperture + 0.16, 0.1));
-            float bentWeight = smoothstep(0.04, 0.32, occAmount);
-            float grazing = pow(1.0 - NoV, 3.0) * 0.45;
-            bentFactor *= lerp(1.0, lerp(0.42, 1.0, coneAlign), bentWeight * (0.35 + grazing));
-        }
-        float3 finalLin = min(linColor * multiBounce * bentFactor, linColor);
-        color.rgb = encodeSRGB(max(finalLin, 0));
-    }
+
+    color.rgb = encodeSRGBFast(max(finalLin, 0));
     return color;
 #endif
 }

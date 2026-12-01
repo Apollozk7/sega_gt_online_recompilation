@@ -19,12 +19,12 @@ SamplerState wheelSampler : register(s4, space2);
 
 float3 linearColor(float3 color)
 {
-    return exposure.w != 0 ? color : decodeSRGB(color);
+    return exposure.w != 0 ? color : decodeSRGBFast(color);
 }
 
 float3 outputColor(float3 color)
 {
-    return exposure.w != 0 ? color : encodeSRGB(color);
+    return exposure.w != 0 ? color : encodeSRGBFast(color);
 }
 
 float linearDepth(float2 uv)
@@ -173,32 +173,44 @@ float4 main(Input input) : SV_Target0
     if (wheel.w >= 1 && wheel.w <= 64 && abs(wheel.z) > 0.00001)
         return blurWheel(uv, center, wheel);
 #endif
+    int2 sceneSize = int2(dimensions.zw);
+    float2 invSceneSize = 1.0 / dimensions.zw;
+    float2 invMotionSize = 1.0 / dimensions.xy;
     int2 tile = clamp(int2((uv + jitterUV.xy) * dimensions.xy) / 16,
                       0, (int2(dimensions.xy) + 15) / 16 - 1);
     float2 dominant = neighbors.Load(int3(tile, 0));
-    float radius = length(dominant * dimensions.zw / dimensions.xy);
+    float2 scaleRatio = dimensions.zw * invMotionSize;
+    float radius = length(dominant * scaleRatio);
     if (radius < 0.75)
         return center;
     float4 centerMotion = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
     float2 local = halfMotion(centerMotion);
-    float centerRadius = length(local * dimensions.zw / dimensions.xy);
+    float centerRadius = length(local * scaleRatio);
     float centerDepth = linearDepth(uv);
-    int pairs = int(clamp(ceil(radius), 4, 16)); // Adaptive, at most 32 symmetric taps.
+    // Scale stratified tap count with perceptual screen-fraction motion rather than raw
+    // 4x/5x supersample pixel count, keeping 7..17 stratified samples smooth and fast.
+    float perceptualRadius = length(dominant) * (1080.0 * invMotionSize.y);
+    int pairs = int(clamp(ceil(perceptualRadius * 0.5), 3, 8));
     float weight = float(pairs) / max(centerRadius, 1);
     float3 sum = linearColor(center.rgb) * weight;
     // Spatially stable stratification avoids coherent bands without temporal noise.
     float phase = frac(dot(floor(uv * dimensions.zw), float2(0.754877666, 0.569840296)));
+    float invPairs = 1.0 / float(pairs);
     [loop] for (int i = 0; i < pairs; ++i)
     {
-        float t = (i + 0.25 + phase * 0.5) / pairs;
-        float2 path = (i % 4 == 0 && centerRadius > 0.75) ? local : dominant;
+        float t = (i + 0.25 + phase * 0.5) * invPairs;
+        float2 path = ((i & 3) == 0 && centerRadius > 0.75) ? local : dominant;
         [unroll] for (int side = -1; side <= 1; side += 2)
         {
             float2 delta = path * (t * side);
-            float2 tapUV = uv + delta / dimensions.xy;
+            float2 rawTapUV = uv + delta * invMotionSize;
+            int2 tapTexel = int2(floor(rawTapUV * dimensions.zw));
             // No clamp-to-edge duplication/stretching at screen boundaries.
-            if (any(tapUV < 0.5 / dimensions.zw) || any(tapUV > 1 - 0.5 / dimensions.zw))
+            if (any(tapTexel < 0) || any(tapTexel >= sceneSize))
                 continue;
+            // Snap to exact texel center so depth, velocity, and scene.Load all validate
+            // the same single texel with zero bilinear silhouette bleeding.
+            float2 tapUV = (float2(tapTexel) + 0.5) * invSceneSize;
 #ifdef XBOX_CAMERA_MOTION
             if (mirrorRect.z > mirrorRect.x && all(tapUV >= mirrorRect.xy) && all(tapUV <= mirrorRect.zw))
                 continue;
@@ -213,8 +225,9 @@ float4 main(Input input) : SV_Target0
                 continue;
 #endif
             float tolerance = 0.02 * min(centerDepth, tapDepth) + 0.01;
-            float foreground = saturate(1 - (tapDepth - centerDepth) / tolerance);
-            float background = saturate(1 - (centerDepth - tapDepth) / tolerance);
+            float invTolerance = 1.0 / tolerance;
+            float foreground = saturate(1 - (tapDepth - centerDepth) * invTolerance);
+            float background = saturate(1 - (centerDepth - tapDepth) * invTolerance);
             float4 tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
             // Depth tolerance is for samples on one surface, not permission for
             // fast road motion to replace a nearly stationary car attachment.
@@ -228,9 +241,8 @@ float4 main(Input input) : SV_Target0
                                  2 * tapCoverage * centerCoverage;
             if (contribution <= 0)
                 continue;
-            float4 sample = surfaceColor(tapUV, tapDepth, tapVector.w, 0);
-            sum += sample.rgb * contribution;
-            weight += sample.a * contribution;
+            sum += linearColor(scene.Load(int3(tapTexel, 0)).rgb) * contribution;
+            weight += contribution;
         }
     }
     // HDR radiance stays linear; UI and isolated transparent previews never enter this pass.

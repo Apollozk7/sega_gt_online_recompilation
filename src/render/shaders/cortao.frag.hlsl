@@ -78,9 +78,16 @@ uint cortao_samplePackedData(float2 uv, float lod)
     // 2^mip block corners without a mipmap shifts depth on grazing walls/roads,
     // creating 8-pixel periodic self-occlusion stripes).
     uint2 pixel = min(uint2(uv * size), size - 1u);
+#ifdef XBOX_AO
+    float4 geom = sceneDepth.Load(int3(pixel, 0));
+    float d = geom.w;
+    if (d >= 1) return 0;
+    float3 n = geom.xyz;
+#else
     float d = SURFACE_DEPTH(pixel);
     if (d >= 1) return 0;
     float3 n = sceneNormals.Load(int3(pixel, 0)).xyz;
+#endif
     if (dot(n, n) < .5) return 0;
     const uint normalMask = (1u << CORTAO_PACKED_NORMAL_BITS) - 1u;
     // Deterministic spatial-only normal quantization dither prevents random

@@ -159,14 +159,16 @@ gt7_curve gt7_make_curve(float peak_intensity, float mid_point, float toe_streng
     const float alpha          = 0.25f;
     const float linear_section = 0.444f;
 
-    float k = (linear_section - 1.0f) / (alpha - 1.0f);
+    const float k = (linear_section - 1.0f) / (alpha - 1.0f);
+    // exp(0.444 / 0.74133333) is a fixed constant of the GT7 S-curve.
+    const float exp_linear_over_k = 1.8201441f;
 
     gt7_curve c;
     c.peak_intensity     = peak_intensity;
     c.mid_point          = mid_point;
     c.toe_strength       = toe_strength;
     c.ka                 = peak_intensity * linear_section + peak_intensity * k;
-    c.kb                 = -peak_intensity * k * exp(linear_section / k);
+    c.kb                 = -peak_intensity * k * exp_linear_over_k;
     c.kc                 = -1.0f / (k * peak_intensity);
     c.shoulder_threshold = linear_section * peak_intensity;
     return c;
@@ -210,10 +212,8 @@ float3 gran_turismo_7(float3 rgb, float max_display_nits, bool is_hdr)
     const float fade_start  = 0.98f;
     const float fade_end    = 1.16f;
 
-    // pre-compute target luminance in ucs space
-    float3 target_ucs;
-    gt7_rgb_to_ictcp(float3(fb_target, fb_target, fb_target), target_ucs);
-    float ucs_target_lum = target_ucs.x;
+    // For neutral grey (fb_target, fb_target, fb_target), LMS == fb_target so I == inverse_eotf(fb_target).
+    float ucs_target_lum = gt7_inverse_eotf(fb_target);
 
     // analyze brightness using ictcp
     float3 ucs;
@@ -225,12 +225,14 @@ float3 gran_turismo_7(float3 rgb, float max_display_nits, bool is_hdr)
         gt7_evaluate_curve(rgb_rec2020.y, curve),
         gt7_evaluate_curve(rgb_rec2020.z, curve));
 
-    float3 skewed_ucs;
-    gt7_rgb_to_ictcp(skewed_rgb, skewed_ucs);
+    // Only intensity I (0.5 * (lpq + mpq)) is needed for skewed_ucs.x; skip the unused S cone PQ.
+    float skewed_l = (skewed_rgb.r * 1688.0f + skewed_rgb.g * 2146.0f + skewed_rgb.b * 262.0f) * (1.0f / 4096.0f);
+    float skewed_m = (skewed_rgb.r * 683.0f + skewed_rgb.g * 2951.0f + skewed_rgb.b * 462.0f) * (1.0f / 4096.0f);
+    float skewed_i = 0.5f * (gt7_inverse_eotf(skewed_l) + gt7_inverse_eotf(skewed_m));
 
     // path 2, luminance mapping, preserves hue but desaturates highlights
     float chroma_scale = 1.0f - gt7_smooth_step(ucs.x / ucs_target_lum, fade_start, fade_end);
-    float3 scaled_ucs  = float3(skewed_ucs.x, ucs.y * chroma_scale, ucs.z * chroma_scale);
+    float3 scaled_ucs  = float3(skewed_i, ucs.y * chroma_scale, ucs.z * chroma_scale);
     float3 scaled_rgb;
     gt7_ictcp_to_rgb(scaled_ucs, scaled_rgb);
 

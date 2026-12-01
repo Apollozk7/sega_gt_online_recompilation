@@ -55,9 +55,17 @@ float4 main(Input input) : SV_Target0
     float3 bestBent = n;
     // Sloping surfaces can legitimately change depth across the filter. Measure
     // separation along the receiver's plane, rather than rejecting road slopes.
-    float3 p = float3((input.uv * float2(2, -2) + float2(-1, 1) - cameraJitter.xy) * z / projection.xy, z);
+    float2 invFocal = 1.0 / projection.xy;
+    float3 p = float3((input.uv * float2(2, -2) + float2(-1, 1) - cameraJitter.xy) * z * invFocal, z);
+    float footprint = z * max(options.x * invFocal.x, options.y * invFocal.y);
+    float invPlaneDenom = 1.0 / max(footprint, max(0.008, min(projection.w * 0.05, z * 0.002)));
+    float invDepthDenom = 1.0 / max(projection.w * 0.5, z * 0.02);
+    float invScoreZ = 1.0 / max(z, 0.25);
+    bool useBent = options.z != 0;
     [unroll] for (int y = -2; y <= 2; ++y)[unroll] for (int x = -2; x <= 2; ++x)
     {
+        if (abs(x) + abs(y) > 2)
+            continue;
         int2 q = center + int2(x, y);
         if (any(q < 0) || any(q >= size))
             continue;
@@ -66,39 +74,39 @@ float4 main(Input input) : SV_Target0
             continue;
         float3 tapNormal = unpackNormal(tap.zw);
         float normalDot = saturate(dot(n, tapNormal));
-        float normalWeight = pow(normalDot, 8);
+        float nd2 = normalDot * normalDot;
+        float nd4 = nd2 * nd2;
+        float normalWeight = nd4 * nd4;
         // The selected texel lies within half a pixel of the block center.
         // Account for that footprint in the plane threshold, avoiding four
         // extra full-resolution depth reads per tap.
         float2 uv = (q * 2 + 1.0) * options.xy;
         float3 sampleP =
-            float3((uv * float2(2, -2) + float2(-1, 1) - cameraJitter.xy) * tap.y / projection.xy, tap.y);
+            float3((uv * float2(2, -2) + float2(-1, 1) - cameraJitter.xy) * tap.y * invFocal, tap.y);
         float planeDistance = abs(dot(sampleP - p, n));
-        float footprint = z * max(options.x / projection.x, options.y / projection.y);
-        float depthWeight =
-            exp(-planeDistance / max(footprint, max(0.008, min(projection.w * 0.05, z * 0.002))));
-        // Also reject large depth discontinuities on perpendicular silhouettes.
         float depthDiff = abs(tap.y - z);
-        depthWeight *= exp(-depthDiff / max(projection.w * 0.5, z * 0.02));
         float2 offset = (q * 2 + 1.0 - input.position.xy) * 0.5;
-        float spatialWeight = exp(-dot(offset, offset) * 0.18);
-        float weight = normalWeight * depthWeight * spatialWeight;
-        float score = depthDiff / max(z, 0.25) + (1.0 - normalDot) * 0.5 + dot(offset, offset) * 0.02;
+        float offsetSq = dot(offset, offset);
+        float weight = normalWeight * exp(-(planeDistance * invPlaneDenom + depthDiff * invDepthDenom + offsetSq * 0.18));
+        float score = depthDiff * invScoreZ + (1.0 - normalDot) * 0.5 + offsetSq * 0.02;
+        float3 tapBent = n;
+        bool tapBentValid = false;
+        if (useBent)
+        {
+            float3 tb = bentDirections.Load(int3(q, 0)).xyz;
+            tapBentValid = all(isfinite(tb)) && dot(tb, tb) > 0.25;
+            if (tapBentValid)
+            {
+                tapBent = tb;
+                bent += tb * weight;
+            }
+        }
         if (score < bestScore)
         {
             bestScore = score;
             bestAo = tap.x;
-            [branch] if (options.z != 0)
-            {
-                float3 tb = bentDirections.Load(int3(q, 0)).xyz;
-                bestBent = (all(isfinite(tb)) && dot(tb, tb) > 0.25) ? tb : n;
-            }
-        }
-        [branch] if (options.z != 0)
-        {
-            float3 tapBent = bentDirections.Load(int3(q, 0)).xyz;
-            if (all(isfinite(tapBent)) && dot(tapBent, tapBent) > 0.25)
-                bent += tapBent * weight;
+            if (useBent)
+                bestBent = tapBent;
         }
         weighted += tap.x * weight;
         weights += weight;

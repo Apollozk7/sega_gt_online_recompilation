@@ -81,9 +81,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 camWorld = float3(invViewRow0.w, invViewRow1.w, invViewRow2.w);
     float3 rayDirWorld = rayWorldStep / rayLenPerZ;
 
-    // Non-uniform 32-step raymarch: finer spacing near bridges/cars/walls, wider in the distance.
-    // Uses Interleaved Gradient Noise (IGN) denoised by the 5x5 bilateral composite pass.
-    const int steps = 32;
+    // Non-uniform 24-step raymarch: finer spacing near bridges/cars/walls, wider in the distance.
+    // Uses Interleaved Gradient Noise (IGN) denoised by the bilateral composite pass.
+    const int steps = 24;
+    const float invSteps = 1.0 / float(steps);
     float jitter = frac(52.9829189 * frac(dot(position.xy, float2(0.06711056, 0.00583715))));
     float zMin = min(1.0, zEnd * 0.08);
     float zSpan = max(zEnd - zMin, 0.0);
@@ -99,9 +100,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     [loop] for (int i = 0; i < steps; ++i)
     {
-        float u0 = float(i) / float(steps);
-        float u1 = float(i + 1) / float(steps);
-        float uMid = (float(i) + jitter) / float(steps);
+        float u0 = float(i) * invSteps;
+        float u1 = float(i + 1) * invSteps;
+        float uMid = (float(i) + jitter) * invSteps;
 
         float t0 = u0 * (0.28 + 0.72 * u0);
         float t1 = u1 * (0.28 + 0.72 * u1);
@@ -126,18 +127,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
 
         float hRel = max(0.0, worldPos.y - baseHeight);
-        float density = exp(-hRel * heightFalloff);
-        float transmittance = exp(-0.0026 * distMeters);
+        float weight = exp(-(hRel * heightFalloff + 0.0026 * distMeters)) * ds;
 
         blocked += (1.0 - visibility);
         // Keep the road immediately ahead of the car crystal clear; directional sunbeams
         // build smoothly past the foreground and only scatter in directly sunlit air.
         float mieRamp = smoothstep(5.0, 28.0, distMeters);
-        mieAccum += visibility * mieRamp * density * transmittance * ds;
+        mieAccum += visibility * mieRamp * weight;
         // Skylight aerial haze ramps in past the foreground so nearby cars and shadow
         // canyons stay crisp and contrasty while mid/far distances gain subtle depth.
         float skyRamp = smoothstep(14.0, 64.0, distMeters);
-        skyAccum += (0.18 + 0.82 * visibility) * skyRamp * density * transmittance * ds;
+        skyAccum += (0.18 + 0.82 * visibility) * skyRamp * weight;
     }
 
     // Two-lobe Henyey-Greenstein phase function in true world space:

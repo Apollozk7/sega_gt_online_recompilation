@@ -715,7 +715,7 @@ class XboxGraphics
     std::array<SDL_GPUTexture*, 6> bloom_down{};
     std::array<SDL_GPUTexture*, 5> bloom_up{};
     unsigned bloom_width = 0, bloom_height = 0;
-    SDL_GPUTexture* build_bloom_pyramid(SDL_GPUTexture* source, unsigned width, unsigned height);
+    SDL_GPUTexture* build_bloom_pyramid(SDL_GPUTexture* source, unsigned width, unsigned height, SDL_GPUTexture* exposure = nullptr);
     std::string temporal_provider, temporal_mode;
     std::unique_ptr<sgt::host::TemporalUpscaler> temporal;
     std::array<SDL_GPUTexture*, 5> temporal_textures{};

@@ -1,3 +1,4 @@
+#include "srgb.hlsli"
 Texture2D<float4> scene : register(t0, space2);
 SamplerState sceneSampler : register(s0, space2);
 cbuffer Settings : register(b0, space3) { float4 settings; }
@@ -16,22 +17,32 @@ uint4 CasSelect(uint4 a, uint4 b, bool4 condition)
 #define select CasSelect
 #include "../../../third_party/fidelityfx/ffx_a.h"
 #undef select
+static float gInvWhite;
+static int2 gMaxCoord;
+static int2 gCenterCoord;
+static float gCenterAlpha;
 AF3 CasLoad(ASU2 p)
 {
-    int2 q = clamp(int2(p), 0, int2(settings.xy) - 1);
-    float3 color = scene.Load(int3(q, 0)).rgb;
-    if (settings.z == 0) color = lerp(color/12.92, pow(max((color+.055)/1.055,0),2.4), step(.04045,color));
-    return saturate(color / settings.w);
+    int2 q = clamp(int2(p), 0, gMaxCoord);
+    float4 sampleVal = scene.Load(int3(q, 0));
+    if (all(q == gCenterCoord)) gCenterAlpha = sampleVal.a;
+    float3 color = sampleVal.rgb;
+    if (settings.z == 0) color = decodeSRGBFast(color);
+    return saturate(color * gInvWhite);
 }
 void CasInput(inout AF1 r, inout AF1 g, inout AF1 b) {}
 #include "../../../third_party/fidelityfx/ffx_cas.h"
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
+    gInvWhite = 1.0 / settings.w;
+    gMaxCoord = int2(settings.xy) - 1;
+    gCenterCoord = clamp(int2(position.xy), 0, gMaxCoord);
+    gCenterAlpha = 1.0;
     AU4 c0, c1;
     CasSetup(c0, c1, .3, settings.x, settings.y, settings.x, settings.y);
     AF3 color;
     CasFilter(color.r, color.g, color.b, AU2(position.xy), c0, c1, true);
     color *= settings.w;
-    if (settings.z == 0) color = lerp(color*12.92,1.055*pow(max(color,0),1/2.4)-.055,step(.0031308,color));
-    return float4(color, scene.Load(int3(int2(position.xy), 0)).a);
+    if (settings.z == 0) color = encodeSRGBFast(color);
+    return float4(color, gCenterAlpha);
 }

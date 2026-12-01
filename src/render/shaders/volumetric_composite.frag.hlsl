@@ -19,8 +19,9 @@ cbuffer Settings : register(b0, space3)
 };
 #endif
 
-float3 decode(float3 x) { return lerp(x / 12.92, pow(max((x + .055) / 1.055, 0), 2.4), step(.04045, x)); }
-float3 encode(float3 x) { return lerp(x * 12.92, 1.055 * pow(max(x, 0), 1 / 2.4) - .055, step(.0031308, x)); }
+#include "srgb.hlsli"
+float3 decode(float3 x) { return decodeSRGBFast(x); }
+float3 encode(float3 x) { return encodeSRGBFast(x); }
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
@@ -83,23 +84,24 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 #ifdef XBOX_SHAFTS
     float2 coord = uv * float2(w, h);
     int2 center = int2(floor(coord - 0.5));
-    float3 light = 0;
+    int2 maxCoord = int2(w, h) - 1;
+    float invDepthDenom = 1.0 / max(0.35, z * 0.045);
+    float2 scatter = 0;
     float weights = 0;
-    // 5x5 depth-aware joint bilateral upsample cleanly denoises half-res IGN raymarching
+    // 3x3 depth-aware joint bilateral upsample cleanly denoises half-res IGN raymarching
     // while keeping foreground car, bridge, and building silhouettes crisp.
-    [unroll] for (int y = -2; y <= 2; ++y)
-    [unroll] for (int x = -2; x <= 2; ++x)
+    [unroll] for (int y = -1; y <= 1; ++y)
+    [unroll] for (int x = -1; x <= 1; ++x)
     {
-        int2 p = clamp(center + int2(x, y), 0, int2(w, h) - 1);
+        int2 p = clamp(center + int2(x, y), 0, maxCoord);
         float4 tap = scattering.Load(int3(p, 0));
         float2 offset = (float2(p) + 0.5) - coord;
-        float spatialW = exp(-dot(offset, offset) * 0.32);
-        float depthW = exp(-abs(tap.a - z) / max(0.35, z * 0.045));
-        float weight = spatialW * depthW;
-        light += (mieColor * max(tap.r, 0) + rayleighColor * max(tap.b, 0)) * weight;
+        float weight = exp(-(dot(offset, offset) * 0.45 + abs(tap.a - z) * invDepthDenom));
+        scatter += max(tap.rb, 0) * weight;
         weights += weight;
     }
-    light = weights > 1e-5 ? max(light / weights, 0) : 0;
+    float2 resolvedScatter = weights > 1e-5 ? max(scatter / weights, 0) : 0;
+    float3 light = mieColor * resolvedScatter.x + rayleighColor * resolvedScatter.y;
 
     // Keep volumetric scattering a subtle atmospheric veil: hue-preserving luminance cap
     // ensures clear visibility ahead and prevents runaway bloom even facing a low sun.

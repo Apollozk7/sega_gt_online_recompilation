@@ -32,8 +32,14 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
 {
     int2 pixel=int2(position.xy),size=int2(round(1/options.xy));
     float4 now=current.Load(int3(pixel,0));
+#ifdef XBOX_AO
+    float4 centerGeom=depth.Load(int3(pixel,0));
+    float d=centerGeom.w;
+    float3 n=safeNormal(centerGeom.xyz);
+#else
     float d=SURFACE_DEPTH(pixel);
     float3 n=safeNormal(normals.Load(int3(pixel,0)).xyz);
+#endif
     float3 world=safeNormal(right.xyz*n.x+up.xyz*n.y+forward.xyz*n.z);
     Output output;
     output.visibility=now;
@@ -61,6 +67,7 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
     int2 base=int2(floor(coord)); float2 f=frac(coord);
     float oldAo=0, oldCount=0, total=0;
     float3 oldBentSum=0;
+    float zTol=max(.08,motion.z*.045);
     [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x)
     {
         int2 q=base+int2(x,y);
@@ -70,30 +77,37 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
         float3 oldWorld=oldRight.xyz*surface.x+oldUp.xyz*surface.y+oldForward.xyz*surface.z;
         surface=float4(projection.z/max(1-surface.w,1e-7),oldWorld);
 #endif
-        if(abs(surface.x-motion.z)>max(.08,motion.z*.045)||dot(surface.yzw,world)<.84) continue;
+        if(abs(surface.x-motion.z)>zTol||dot(surface.yzw,world)<.84) continue;
         float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
         float4 tap=history.Load(int3(q,0));
         float tapLen=length(tap.yzw);
         float tapCount=clamp((tapLen-1.0)*128.0+1.0,1.0,256.0);
         float3 tapBent=tapLen>1e-4?(tap.yzw/tapLen):n;
-        float3 bentW=oldRight.xyz*tapBent.x+oldUp.xyz*tapBent.y+oldForward.xyz*tapBent.z;
-        float3 bentCur=float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz));
         oldAo+=tap.x*weight;
-        oldBentSum+=bentCur*weight;
+        oldBentSum+=tapBent*weight;
         oldCount+=tapCount*weight;
         total+=weight;
     }
     if(total<.001) return output;
     oldAo/=total;
     oldCount/=total;
-    float3 oldBent=safeNormal(oldBentSum);
-    float m1=0,m2=0,cnt=0;
+    float3 bentW=oldRight.xyz*oldBentSum.x+oldUp.xyz*oldBentSum.y+oldForward.xyz*oldBentSum.z;
+    float3 oldBent=safeNormal(float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz)));
+    float m1=now.x,m2=now.x*now.x,cnt=1;
+    float curZTol=max(.08,zNow*.045);
     [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x)
     {
+        if(x==0 && y==0) continue;
         int2 q=clamp(pixel+int2(x,y),0,size-1);
+#ifdef XBOX_AO
+        float4 gq=depth.Load(int3(q,0));
+        float z=projection.z/max(1-gq.w,1e-7);
+        float3 tapNormal=safeNormal(gq.xyz);
+#else
         float z=projection.z/max(1-SURFACE_DEPTH(q),1e-7);
         float3 tapNormal=safeNormal(normals.Load(int3(q,0)).xyz);
-        if(abs(z-zNow)>max(.08,zNow*.045)||dot(n,tapNormal)<.84) continue;
+#endif
+        if(abs(z-zNow)>curZTol||dot(n,tapNormal)<.84) continue;
         float tap=current.Load(int3(q,0)).x;
         m1+=tap; m2+=tap*tap; cnt+=1;
     }

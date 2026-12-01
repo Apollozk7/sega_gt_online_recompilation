@@ -1,8 +1,8 @@
 // Bend Studio / Days Gone shadow algorithm, configured like Spartan's implementation.
 #define WAVE_SIZE 64
-#define SAMPLE_COUNT 256
+#define SAMPLE_COUNT 60
 #define HARD_SHADOW_SAMPLES 0
-#define FADE_OUT_SAMPLES 64
+#define FADE_OUT_SAMPLES 12
 #define USE_HALF_PIXEL_OFFSET 1
 #define USE_UV_PIXEL_BIAS 1
 #include "bend_sss_gpu.hlsl"

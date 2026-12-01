@@ -163,15 +163,10 @@
 
 // SDL has no clamp-to-border sampler mode. Match Bend's far-depth border explicitly,
 // and map deterministically into scaled depth buffers to avoid 2x/4x/6x texel-boundary beating.
-float ReadBendDepth(DispatchParameters p, float2 uv)
+float ReadBendDepthFast(DispatchParameters p, int2 basePixel, int2 outSize, int2 depthSize, float2 depthStep)
 {
-    if (any(uv < 0) || any(uv >= 1)) return p.FarDepthValue;
-    uint dw, dh;
-    p.DepthTexture.GetDimensions(dw, dh);
-    int2 depthSize = int2(dw, dh);
-    int2 scale = max(int2(round(float2(depthSize) * p.InvDepthTextureSize)), int2(1, 1));
-    int2 basePixel = int2(floor(uv / p.InvDepthTextureSize));
-    int2 c = clamp(basePixel * scale, int2(0, 0), depthSize - 1);
+    if (any(basePixel < 0) || any(basePixel >= outSize)) return p.FarDepthValue;
+    int2 c = clamp(int2((float2(basePixel) + 0.5) * depthStep), int2(0, 0), depthSize - 1);
     return p.DepthTexture.Load(int3(c, 0));
 }
 
@@ -276,16 +271,23 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 		const float direction = -inParameters.LightCoordinate.w;
 		const float z_sign = inParameters.NearDepthValue > inParameters.FarDepthValue ? -1 : +1;
 
+		uint dw, dh;
+		inParameters.DepthTexture.GetDimensions(dw, dh);
+		int2 depthSize = int2(dw, dh);
+		int2 outSize = max(int2(round(1.0 / inParameters.InvDepthTextureSize)), int2(1, 1));
+		float2 depthStep = float2(depthSize) * inParameters.InvDepthTextureSize;
+
 		int i;
 		bool is_edge = false;
 		bool skip_pixel = false;
 		float2 write_xy = floor(pixel_xy);
+		int2 write_coord = int2(write_xy);
 
 		[unroll] for (i = 0; i < READ_COUNT; i++)
 		{
 			// We sample depth twice per pixel per sample, and interpolate with an edge detect filter
 			// Interpolation should only occur on the minor axis of the ray - major axis coordinates should be at pixel centers
-			float2 read_xy = floor(pixel_xy);
+			int2 read_coord = int2(floor(pixel_xy));
 			float minor_axis = x_axis_major ? pixel_xy.y : pixel_xy.x;
 
 			// If a pixel has been detected as an edge, then optionally (inParameters.IgnoreEdgePixels) don't include it in the shadow
@@ -294,26 +296,11 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 			float2 depths;
 			float bilinear = frac(minor_axis) - 0.5;
 
-		#if USE_HALF_PIXEL_OFFSET
-			read_xy += 0.5;
-		#endif
-
-		#if USE_UV_PIXEL_BIAS
-			float bias = bilinear > 0 ? 1 : -1;
-			float2 offset_xy = float2(x_axis_major ? 0 : bias, x_axis_major ? bias : 0);
-
-			// HLSL enforces that a pixel offset is a compile-time constant, which isn't strictly required (and can sometimes be a bit faster)
-			// So this fallback will use a manual uv offset instead
-            // Return first component on the texture compared to original, due to texture format change
-			depths.x = ReadBendDepth(inParameters, read_xy * inParameters.InvDepthTextureSize);
-			depths.y = ReadBendDepth(inParameters, (read_xy + offset_xy) * inParameters.InvDepthTextureSize);
-		#else
 			int bias = bilinear > 0 ? 1 : -1;
 			int2 offset_xy = int2(x_axis_major ? 0 : bias, x_axis_major ? bias : 0);
-            // Return first component on the texture compared to original, due to texture format change
-			depths.x = ReadBendDepth(inParameters, read_xy * inParameters.InvDepthTextureSize);
-			depths.y = inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, read_xy * inParameters.InvDepthTextureSize, 0, offset_xy).x;
-		#endif
+
+			depths.x = ReadBendDepthFast(inParameters, read_coord, outSize, depthSize, depthStep);
+			depths.y = ReadBendDepthFast(inParameters, read_coord + offset_xy, outSize, depthSize, depthStep);
 
 			// Depth thresholds (bilinear/shadow thickness) are based on a fractional ratio of the difference between sampled depth and the far clip depth
 			float far_depth_delta           = abs(inParameters.FarDepthValue - depths.x);
@@ -413,9 +400,17 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 		// Sync wavefronts now groupshared DepthData is written
 		GroupMemoryBarrierWithGroupSync();
 
-		// If the starting depth isn't in depth bounds, then we don't need a shadow
-		if (skip_pixel)
+		// Out-of-bounds and sky pixels can skip gradient reads and the entire raymarch loop
+		// now that their DepthData contribution is visible to neighboring threads.
+		bool in_bounds = all(write_coord >= 0) && all(write_coord < outSize);
+		if (skip_pixel || !in_bounds)
 			return;
+		bool is_sky = (z_sign > 0 ? (sampling_depth[0] >= inParameters.FarDepthValue) : (sampling_depth[0] <= inParameters.FarDepthValue));
+		if (is_sky)
+		{
+			inParameters.OutputTexture[write_coord] = 1;
+			return;
+		}
 
 		float start_depth = sampling_depth[0];
 
@@ -425,20 +420,17 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 
         // Device depth is affine across a planar receiver. Reject samples on its
         // local tangent plane so long, grazing walls cannot shadow themselves.
-        float2 receiver_uv = (write_xy + 0.5) * inParameters.InvDepthTextureSize;
         float center_depth = sampling_depth[0];
-        float receiver_depth = ReadBendDepth(inParameters, receiver_uv);
+        float receiver_depth = ReadBendDepthFast(inParameters, write_coord, outSize, depthSize, depthStep);
         // A four-pixel baseline reduces depth-rounding error; choose the
         // smaller slope to avoid crossing silhouettes into unrelated surfaces.
-        float2 gradient;
-        [unroll] for (int axis = 0; axis < 2; ++axis)
-        {
-            float2 offset = axis == 0 ? float2(inParameters.InvDepthTextureSize.x * 4, 0)
-                                     : float2(0, inParameters.InvDepthTextureSize.y * 4);
-            float negative = receiver_depth - ReadBendDepth(inParameters, receiver_uv - offset);
-            float positive = ReadBendDepth(inParameters, receiver_uv + offset) - receiver_depth;
-            gradient[axis] = (abs(negative) < abs(positive) ? negative : positive) * 0.25;
-        }
+        float negX = receiver_depth - ReadBendDepthFast(inParameters, write_coord - int2(4, 0), outSize, depthSize, depthStep);
+        float posX = ReadBendDepthFast(inParameters, write_coord + int2(4, 0), outSize, depthSize, depthStep) - receiver_depth;
+        float negY = receiver_depth - ReadBendDepthFast(inParameters, write_coord - int2(0, 4), outSize, depthSize, depthStep);
+        float posY = ReadBendDepthFast(inParameters, write_coord + int2(0, 4), outSize, depthSize, depthStep) - receiver_depth;
+        float2 gradient = float2(
+            (abs(negX) < abs(posX) ? negX : posX) * 0.25,
+            (abs(negY) < abs(posY) ? negY : posY) * 0.25);
         float2 ray_step = xy_delta * (direction / WAVE_SIZE);
         float plane_step = dot(gradient, ray_step);
         float plane_tolerance = 2e-6 + (x_axis_major ? abs(gradient.y) : abs(gradient.x));
@@ -452,77 +444,103 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 		float4 shadow_value = 1;
 		float hard_shadow = 1;
 
-		// This is the inverse of how large the shadowing window is for the projected sample data.
-		// All values in the LDS sample list are scaled by 1.0 / sample_distance, such that all light directions become parallel.
-		// The multiply by sample_distance[0] here is to compensate for the projection divide in the data.
-		// The 1.0 / inParameters.SurfaceThickness is to adjust user selected thickness. So a 0.5% thickness will scale depth values from [0,1] to [0,200]. The shadow window is always 1 wide.
-		// 1.0 / depth_thickness_scale[0] is because SurfaceThickness is percentage of remaining depth between the sample and the far clip - not a percentage of the full depth range.
-		// The min() function is to make sure the window is a minimum width when very close to the light. The +direction term will bias the result so the pixel at the very center of the light is either fully lit or shadowed
 		float depth_scale = min(sample_distance[0] + direction, 1.0 / inParameters.SurfaceThickness) * sample_distance[0] / depth_thickness_scale[0];
 
 		start_depth = start_depth * depth_scale - z_sign;
+
+		float cur_dist = sample_distance[0] + direction;
+		float cur_plane = center_depth + plane_step;
+		float light_z = inParameters.LightCoordinate.z;
 
 		// The first number of hard shadow samples, a single pixel can produce a full shadow
 		[loop] for (i = 0; i < inParameters.HardShadowSamples; i++)
 		{
             float sample_depth = DepthData[sample_index + i];
-            float raw_depth = sample_depth * (sample_distance[0] + (i + 1) * direction)
-                              + inParameters.LightCoordinate.z;
-            float plane_depth = center_depth + plane_step * (i + 1);
-            float depth_delta = (raw_depth - plane_depth) * z_sign >= -plane_tolerance
+            float raw_depth = sample_depth * cur_dist + light_z;
+            float depth_delta = (raw_depth - cur_plane) * z_sign >= -plane_tolerance
                                 ? 1 : abs(start_depth - sample_depth * depth_scale);
-
-			// We want to find the distance of the sample that is closest to the reference depth
 			hard_shadow = min(hard_shadow, depth_delta);
+			cur_dist += direction;
+			cur_plane += plane_step;
 		}
 
-		// Brute force go!
-		// The main shadow samples, averaged in to a set of 4 shadow values
-		[loop] for (i = inParameters.HardShadowSamples; i < inParameters.SampleCount - inParameters.FadeOutSamples; i++)
+		// Main shadow samples, unrolled by 4 to eliminate dynamic float4 indexing.
+		int main_end = inParameters.SampleCount - inParameters.FadeOutSamples;
+		for (i = inParameters.HardShadowSamples; i + 3 < main_end; i += 4)
+		{
+            float sd0 = DepthData[sample_index + i];
+            float dd0 = (sd0 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd0 * depth_scale);
+            shadow_value.x = min(shadow_value.x, dd0);
+            cur_dist += direction; cur_plane += plane_step;
+
+            float sd1 = DepthData[sample_index + i + 1];
+            float dd1 = (sd1 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd1 * depth_scale);
+            shadow_value.y = min(shadow_value.y, dd1);
+            cur_dist += direction; cur_plane += plane_step;
+
+            float sd2 = DepthData[sample_index + i + 2];
+            float dd2 = (sd2 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd2 * depth_scale);
+            shadow_value.z = min(shadow_value.z, dd2);
+            cur_dist += direction; cur_plane += plane_step;
+
+            float sd3 = DepthData[sample_index + i + 3];
+            float dd3 = (sd3 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd3 * depth_scale);
+            shadow_value.w = min(shadow_value.w, dd3);
+            cur_dist += direction; cur_plane += plane_step;
+		}
+		for (; i < main_end; i++)
 		{
             float sample_depth = DepthData[sample_index + i];
-            float raw_depth = sample_depth * (sample_distance[0] + (i + 1) * direction)
-                              + inParameters.LightCoordinate.z;
-            float plane_depth = center_depth + plane_step * (i + 1);
-            float depth_delta = (raw_depth - plane_depth) * z_sign >= -plane_tolerance
+            float depth_delta = (sample_depth * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance
                                 ? 1 : abs(start_depth - sample_depth * depth_scale);
-
-			// Do the same as the hard_shadow code above, but this will accumulate to 4 separate values.
-			// By using 4 values, the average shadow can be taken, which can help soften single-pixel shadows.
 			shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta);
+			cur_dist += direction;
+			cur_plane += plane_step;
 		}
 
 		// Final fade out samples
-		[loop] for (i = inParameters.SampleCount - inParameters.FadeOutSamples; i < inParameters.SampleCount; i++)
+		float fade_step = 0.75 / float(inParameters.FadeOutSamples + 1);
+		float fade_out = fade_step;
+		for (i = main_end; i + 3 < inParameters.SampleCount; i += 4)
+		{
+            float sd0 = DepthData[sample_index + i];
+            float dd0 = (sd0 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd0 * depth_scale);
+            shadow_value.x = min(shadow_value.x, dd0 + fade_out);
+            cur_dist += direction; cur_plane += plane_step; fade_out += fade_step;
+
+            float sd1 = DepthData[sample_index + i + 1];
+            float dd1 = (sd1 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd1 * depth_scale);
+            shadow_value.y = min(shadow_value.y, dd1 + fade_out);
+            cur_dist += direction; cur_plane += plane_step; fade_out += fade_step;
+
+            float sd2 = DepthData[sample_index + i + 2];
+            float dd2 = (sd2 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd2 * depth_scale);
+            shadow_value.z = min(shadow_value.z, dd2 + fade_out);
+            cur_dist += direction; cur_plane += plane_step; fade_out += fade_step;
+
+            float sd3 = DepthData[sample_index + i + 3];
+            float dd3 = (sd3 * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance ? 1 : abs(start_depth - sd3 * depth_scale);
+            shadow_value.w = min(shadow_value.w, dd3 + fade_out);
+            cur_dist += direction; cur_plane += plane_step; fade_out += fade_step;
+		}
+		for (; i < inParameters.SampleCount; i++)
 		{
             float sample_depth = DepthData[sample_index + i];
-            float raw_depth = sample_depth * (sample_distance[0] + (i + 1) * direction)
-                              + inParameters.LightCoordinate.z;
-            float plane_depth = center_depth + plane_step * (i + 1);
-            float depth_delta = (raw_depth - plane_depth) * z_sign >= -plane_tolerance
+            float depth_delta = (sample_depth * cur_dist + light_z - cur_plane) * z_sign >= -plane_tolerance
                                 ? 1 : abs(start_depth - sample_depth * depth_scale);
-
-			// Add the fade value to these samples
-			const float fade_out = (float)(i + 1 - (inParameters.SampleCount - inParameters.FadeOutSamples)) / (float)(inParameters.FadeOutSamples + 1) * 0.75;
-
 			shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + fade_out);
+			cur_dist += direction;
+			cur_plane += plane_step;
+			fade_out += fade_step;
 		}
 
 		// Apply the contrast value.
-		// A value of 0 indicates a sample was exactly matched to the reference depth (and the result is fully shadowed)
-		// We want some boost to this range, so samples don't have to exactly match to produce a full shadow.
 		shadow_value = saturate(shadow_value * (inParameters.ShadowContrast) + (1 - inParameters.ShadowContrast));
 		hard_shadow = saturate(hard_shadow * (inParameters.ShadowContrast) + (1 - inParameters.ShadowContrast));
 
-		float result = 0;
-
-		// Take the average of 4 samples, this is useful to reduces aliasing noise in the source depth, especially with long shadows.
-		result = dot(shadow_value, 0.25);
-
-		// If the first samples are always producing a hard shadow, then compute this value separately.
+		float result = dot(shadow_value, 0.25);
 		result = min(hard_shadow, result);
 
-		//write the result
 		{
 			if (inParameters.DebugOutputEdgeMask)
 				result = is_edge ? 1 : 0;
@@ -531,11 +549,7 @@ float ReadBendDepth(DispatchParameters p, float2 uv)
 			if (inParameters.DebugOutputWaveIndex)
 				result = frac(inGroupID.x / (float)WAVE_SIZE);
 
-			// Asking the GPU to write scattered single-byte pixels isn't great,
-			// But thankfully the latency is hidden by all the work we're doing...
-			// Keep all threads through group barriers; only bound the final store.
-            if(all(write_xy>=0) && all(write_xy<1/inParameters.InvDepthTextureSize))
-                inParameters.OutputTexture[(int2)write_xy] = sampling_depth[0]>=inParameters.FarDepthValue ? 1 : result;
+            inParameters.OutputTexture[write_coord] = result;
 		}
 	}
 
