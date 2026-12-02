@@ -41,6 +41,11 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 
 ![New chassis-mounted hood camera with cascaded shadows and volumetric sunlight](docs/media/hood-camera.png)
 
+#### Motion Blur — Even Radial for Spinning Wheels
+*Depth-aware camera and object motion blur with true curved radial sampling around each spinning wheel's 3D hub — streaking spokes circularly while keeping tires, wheel arches, brake calipers, and the HUD sharp.*
+
+![Toyota Celica 1600GT in motion showing depth-aware motion blur with curved radial wheel blur on both spinning wheels](docs/media/radial-wheel-motion-blur.png)
+
 #### 11 Unreleased Cut Cars & Full Greek Localization
 | **11 Unreleased Cars Restored**<br>Optional *Unreleased & Unfinished* shop maker unlocking 11 cut original models left on the disc | **Full Greek Localization & 4× HD Fonts**<br>Complete Greek translation added alongside the 6 original European languages, rendered with crisp 4× re-rasterized fonts |
 | :---: | :---: |
