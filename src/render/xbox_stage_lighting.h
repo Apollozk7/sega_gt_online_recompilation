@@ -480,6 +480,16 @@ inline XboxStageLighting read_xbox_stage_lighting(Cpu& cpu, const std::array<flo
             }
             for (unsigned c = 0; c < 3; ++c)
                 out.fallback_ground_linear[c] = out.fallback_sky_linear[c] * 0.32f + out.sun_ambient_linear[c] * 0.35f;
+            if (out.is_night)
+            {
+                constexpr float kNightSkyFloor[3]{0.030f, 0.038f, 0.056f};
+                constexpr float kNightGroundFloor[3]{0.012f, 0.016f, 0.024f};
+                for (unsigned c = 0; c < 3; ++c)
+                {
+                    out.fallback_sky_linear[c] = (std::max)(out.fallback_sky_linear[c], kNightSkyFloor[c]);
+                    out.fallback_ground_linear[c] = (std::max)(out.fallback_ground_linear[c], kNightGroundFloor[c]);
+                }
+            }
             return out;
         }
     }

@@ -895,12 +895,42 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 float shadowFactor = (1.0 - dirVis) * dirFacing;
                 if (shadowFactor > 0.0005)
                 {
-                    float directDarken = isParked
-                        ? clamp(options.x * 1.15, 0.48, 0.72)
-                        : clamp(options.x * 1.45, 0.58, 0.85);
-                    float3 skyTint = isParked ? float3(1.0, 1.0, 1.0) : float3(0.88, 0.94, 1.06);
+                    StageIblData shadowIbl = loadStageIbl(stageIbl);
+                    bool shadowIblOk = stageIblValid(shadowIbl);
+                    bool isNightShadow = shadowIblOk && stageIblIsCourse(shadowIbl) && stageIblIsNight(shadowIbl);
+                    float directDarken;
+                    if (isParked)
+                    {
+                        directDarken = clamp(options.x * 1.05, 0.42, 0.65);
+                    }
+                    else if (isNightShadow)
+                    {
+                        // Night stages have no blinding sun; keep cast shadows soft so shadowed
+                        // cars and grandstands retain night ambient instead of crushing to black.
+                        directDarken = clamp(options.x * 0.72, 0.16, 0.36);
+                    }
+                    else
+                    {
+                        float maxDarken = shadowIblOk ? lerp(0.44, 0.66, shadowIbl.sunStrength) : 0.62;
+                        directDarken = clamp(options.x * 1.08, 0.36, maxDarken);
+                    }
+                    float3 skyTint = float3(1.0, 1.0, 1.0);
+                    if (!isParked)
+                    {
+                        if (shadowIblOk)
+                        {
+                            float3 skyAvg = shadowIbl.skyZenith * 0.55 + shadowIbl.skyHorizon * 0.45;
+                            float skyAvgL = dot(skyAvg, float3(0.2126, 0.7152, 0.0722));
+                            float3 skyChroma = skyAvgL > 0.015 ? clamp(skyAvg / skyAvgL, 0.84, 1.16) : float3(0.92, 0.96, 1.05);
+                            skyTint = lerp(float3(1.0, 1.0, 1.0), skyChroma, 0.55);
+                        }
+                        else
+                        {
+                            skyTint = float3(0.92, 0.96, 1.04);
+                        }
+                    }
                     diffShadow = lerp(float3(1.0, 1.0, 1.0), (1.0 - directDarken) * skyTint, shadowFactor);
-                    specShadow = lerp(1.0, 0.72, shadowFactor);
+                    specShadow = lerp(1.0, isNightShadow ? 0.82 : 0.72, shadowFactor);
                     hasShadow = true;
                 }
             }
@@ -949,6 +979,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float4 iblS1 = asfloat(stageIbl.Load4(16u));
             float4 iblS3 = asfloat(stageIbl.Load4(48u));
             uint iblFlags = uint(asfloat(stageIbl.Load4(112u)).w + 0.5);
+            if ((iblFlags & 1u) != 0u && (iblFlags & 4u) != 0u && (iblFlags & 8u) != 0u)
+            {
+                aoVis = lerp(aoVis, max(aoVis, 0.40), 0.55);
+                occAmount = saturate(1.0 - aoVis);
+            }
             float groundLuma = dot(max(iblS3.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
             float skyLuma = max(max(iblS0.a, 0.0), max(iblS1.a, 0.0));
             float hemiFloor = ((iblFlags & 1u) != 0u) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
@@ -1188,6 +1223,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float3 R = reflect(-V, N);
 
         StageIblData ibl = loadStageIbl(stageIbl);
+        if (stageIblValid(ibl) && stageIblIsCourse(ibl) && stageIblIsNight(ibl))
+        {
+            aoVis = lerp(aoVis, max(aoVis, 0.40), 0.55);
+            occAmount = saturate(1.0 - aoVis);
+        }
         float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
         float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
         float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;

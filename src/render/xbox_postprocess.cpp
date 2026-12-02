@@ -3882,18 +3882,21 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         : stage_lighting.from_course_table
             ? std::clamp((0.55f - stage_lighting.scenery_strength) / 0.45f, 0.0f, 0.70f)
             : 0.35f;
+    const float exposure_target_key = !stage_lighting.valid ? 0.138f
+        : is_dark_stage ? 0.105f
+        : stage_lighting.from_course_table
+            ? (0.140f - 0.010f * std::clamp(stage_lighting.sun_strength, 0.0f, 1.0f))
+            : 0.142f;
     const float exposure_min = stage_lighting.valid
         ? (is_dark_stage
-            ? 0.78f
-            : (stage_lighting.from_course_table ? 0.60f : 0.72f))
-        : 0.66f;
+            ? 0.62f
+            : (stage_lighting.from_course_table ? 0.40f : 0.52f))
+        : 0.48f;
     const float exposure_max = stage_lighting.valid
         ? (is_dark_stage
-            ? 1.05f
-            : (stage_lighting.from_course_table
-                ? (1.02f + 0.08f * std::clamp(stage_lighting.sun_strength, 0.0f, 1.0f))
-                : 1.08f))
-        : 1.12f;
+            ? 1.75f
+            : (stage_lighting.from_course_table ? 1.45f : 1.65f))
+        : 1.50f;
     const bool fuse_contact_ao = contact && ao && !check_geometry;
     const bool fuse_contact_ssgi = fuse_contact_ao && indirect;
     const bool fuse_ao_ssgi = !fuse_contact_ao && ao && indirect && !check_geometry;
@@ -4685,6 +4688,13 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_mirror_rect};
             SDL_PushGPUFragmentUniformData(cmd, 0, settings, sizeof(settings[0]) * (filter == &camera_blur ? 5 : 4));
         }
+        else if (filter == &adapt)
+        {
+            const std::array<float, 4> adapt_constants[]{
+                params,
+                {exposure_target_key, 0.f, 0.f, 0.f}};
+            SDL_PushGPUFragmentUniformData(cmd, 0, adapt_constants, sizeof(adapt_constants));
+        }
         else if (filter == &tonemap)
         {
             const std::array<float, 4> grade_constants[]{
@@ -4792,7 +4802,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             };
             const float luminance = read_scalar(percentile.output);
             const float exposure = read_scalar(adapt.output);
-            const float target_exposure = std::clamp(.13f / std::exp2(luminance), exposure_min, exposure_max);
+            const float target_exposure = std::clamp(exposure_target_key / std::exp2(luminance), exposure_min, exposure_max);
             if (!std::isfinite(exposure) || !std::isfinite(luminance) || std::abs(exposure - target_exposure) > .0001f)
                 throw std::runtime_error("Race camera cut retained the previous shot's exposure");
             log << "Exposure reset on camera switch " << previous_camera.mode << " -> " << current_camera.mode

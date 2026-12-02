@@ -460,13 +460,13 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 #ifdef XBOX_STAGE_IBL_BOUND
     float sunStrS1 = sqrt(max(stageIblData.sunStrength, 0.0));
     float courseEnvScale = isCourseStage
-        ? (isNightCourse ? 0.24 : lerp(0.45, 1.0, sunStrS1 * sqrt(sunStrS1)))
+        ? (isNightCourse ? 0.52 : lerp(0.55, 1.0, sunStrS1 * sqrt(sunStrS1)))
         : 1.0;
     float envHotBoost = isCourseStage
-        ? (isNightCourse ? 0.0 : lerp(0.15, 0.65, stageIblData.sunStrength))
+        ? (isNightCourse ? 0.20 : lerp(0.15, 0.55, stageIblData.sunStrength))
         : 0.65;
     float hiEnvScale = isCourseStage
-        ? (isNightCourse ? 0.14 : lerp(0.35, 1.0, stageIblData.sunStrength))
+        ? (isNightCourse ? 0.42 : lerp(0.45, 1.0, stageIblData.sunStrength))
         : 1.0;
 #else
     float courseEnvScale = 1.0;
@@ -481,6 +481,8 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float envHot = hasEnv ? smoothstep(0.60, 1.0, envLuma) : 0.0;
     float3 envLin = hasEnv ? envBaseLin * (1.0 + envHotBoost * envHot * envHot) : 0;
     float3 directDiffuse = 0, directSpec = 0;
+    float3 peakRawDiffLin = 0;
+    float peakRawDiffMax = 0;
     float diffMetallic = hasEnv ? metallic : metallic * (hasTex ? 0.50 : 0.70);
 
     for (uint i = 0; i < lightingOptions.w; ++i)
@@ -514,13 +516,19 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 
         totalAmbSrgb += attenuation * max(light.ambient.rgb, 0) * vertAmbSrgb;
 
+        float3 rawDiffLin = decodeSRGBFast(light.diffuse.rgb);
+        float rawDiffMax = max(rawDiffLin.r, max(rawDiffLin.g, rawDiffLin.b));
+        if (!positional && rawDiffMax > peakRawDiffMax)
+        {
+            peakRawDiffMax = rawDiffMax;
+            peakRawDiffLin = rawDiffLin;
+        }
+
         float NoL = saturate(dot(N, L));
         if (NoL > 0.0)
         {
-            float3 rawDiffLin = decodeSRGBFast(light.diffuse.rgb);
             float3 lightDiffLin = rawDiffLin * vertDiff * texLin;
             float3 authSpecLin = decodeSRGBFast(light.specular.rgb);
-            float rawDiffMax = max(rawDiffLin.r, max(rawDiffLin.g, rawDiffLin.b));
             float authSpecMax = max(authSpecLin.r, max(authSpecLin.g, authSpecLin.b));
             float3 specLight;
             // Pitch-black shadow/interior void materials (zero diffuse, zero specular, no clearcoat, no cubemap)
@@ -540,7 +548,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
                 // Use authoritative un-premultiplied stage sun specular/diffuse so dark car paint
                 // or night courses never get a fake bright warm-yellow specular floor.
                 float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.72);
-                float stageScale = lerp(isNightCourse ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
+                float stageScale = lerp(isNightCourse ? 0.28 : 0.35, 1.45, stageIblData.sunStrength);
                 specLight = max(authSpecLin * 1.8, stageSpecBase * stageScale);
             }
             else
@@ -579,18 +587,21 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float3 R = reflect(-V, N);
     float3 hemiSpecIbl;
     float3 diffuseIblMod;
+    float3 hemiIrradiance = 0;
+    float nUpFactor = 0.5;
     float sceneLightScale;
     float3 worldUpVec = float3(0, 1, 0);
 #ifdef XBOX_STAGE_IBL_BOUND
     if (hasStageIbl)
     {
         worldUpVec = stageIblData.viewUpEye;
-        float nUp = saturate(dot(N, worldUpVec) * 0.5 + 0.5);
+        nUpFactor = saturate(dot(N, worldUpVec) * 0.5 + 0.5);
         float3 nSky = evalStageHemisphereIbl(stageIblData, N);
         float nSkyL = dot(nSky, float3(0.2126, 0.7152, 0.0722));
         float3 skyChroma = nSkyL > 0.008 ? clamp(nSky / nSkyL, 0.72, 1.35) : float3(1.0, 1.0, 1.0);
         // Upward-facing hood/roof catch live sky hue & brightness; downward rocker panels fall into ground bounce.
-        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.68, 1.24, smoothstep(0.15, 0.85, nUp)) * lerp(float3(1, 1, 1), skyChroma, 0.25 * stageIblData.liveValid);
+        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.72, 1.24, smoothstep(0.15, 0.85, nUpFactor)) * lerp(float3(1, 1, 1), skyChroma, 0.25 * stageIblData.liveValid);
+        hemiIrradiance = nSky;
         hemiSpecIbl = evalStageHemisphereIbl(stageIblData, R);
         if (!hasEnv && metallic > 0.1)
             hemiSpecIbl = lerp(hemiSpecIbl, max(hemiSpecIbl, nSky), 0.35 * metallic);
@@ -605,8 +616,9 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float3 skyTint = lerp(float3(0.92, 0.94, 0.98), skyL > 0.01 ? skyBase / skyL * 0.95 : float3(0.92, 0.94, 0.98), 0.35);
         float3 groundTint = skyTint * 0.45;
         float3 horizonBand = skyTint * 1.25;
-        float nUp = saturate(N.y * 0.5 + 0.5);
-        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.68, 1.24, smoothstep(0.15, 0.85, nUp));
+        nUpFactor = saturate(N.y * 0.5 + 0.5);
+        diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.72, 1.24, smoothstep(0.15, 0.85, nUpFactor));
+        hemiIrradiance = lerp(groundTint, skyTint, smoothstep(0.15, 0.85, nUpFactor));
         float rUp = saturate(R.y * 0.5 + 0.5);
         hemiSpecIbl = lerp(groundTint, lerp(horizonBand, skyTint * 1.15, smoothstep(0.45, 0.95, rUp)), smoothstep(0.22, 0.52, rUp));
         sceneLightScale = clamp(max(envLuma * 1.8, 0.50), 0.35, 1.0);
@@ -615,6 +627,40 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float ambMetalKeep = hasEnv ? lerp(1.0, 0.35, metallic) : lerp(1.0, 0.60, diffMetallic);
     float ambOcc = hasEnv ? baseReflOcc : baseReflOcc * 0.40;
     float3 ambientDiffuse = totalAmbLin * diffuseIblMod * ambMetalKeep * (1.0 - ambOcc) * coatTrans_v;
+
+    // Recover true diffuse surface albedo so physical hemisphere sky IBL fills starved
+    // night/shadowed surfaces without turning intentionally black voids or tires gray.
+    float3 albedoEst = texLin * vertDiff;
+    if (!hasTex && d == 0u)
+    {
+        float3 ambGuess = decodeSRGBFast(totalAmbSrgb);
+#ifdef XBOX_STAGE_IBL_BOUND
+        float sunRefPeak = hasStageIbl ? max(stageIblData.sunDiffuseLin.r, max(stageIblData.sunDiffuseLin.g, stageIblData.sunDiffuseLin.b)) : 0.0;
+        if (sunRefPeak > 0.015 && peakRawDiffMax > 0.002)
+            albedoEst = clamp(peakRawDiffLin / sunRefPeak, 0.0, 0.90);
+        else
+            albedoEst = clamp(max(peakRawDiffLin, ambGuess) * 2.2, 0.0, 0.78);
+#else
+        albedoEst = clamp(max(peakRawDiffLin, ambGuess) * 2.2, 0.0, 0.78);
+#endif
+    }
+    float3 hemiDiffFloor = 0;
+    if (isNightCourse)
+    {
+        // Moonlit / floodlit stadium sky dome provides soft cool-neutral hemisphere irradiance
+        // so night cars and shadowed grandstands retain readable 3D form and color instead of black voids.
+        float3 nightSkyMin = lerp(float3(0.022, 0.026, 0.036), float3(0.062, 0.074, 0.102), smoothstep(0.12, 0.88, nUpFactor));
+        float3 nightIrr = max(hemiIrradiance * 0.48, nightSkyMin) * (isScenery ? 0.70 : 1.0);
+        hemiDiffFloor = albedoEst * nightIrr * ambMetalKeep * (1.0 - ambOcc) * coatTrans_v;
+        ambientDiffuse = max(ambientDiffuse, hemiDiffFloor) + hemiDiffFloor * 0.25;
+    }
+    else
+    {
+        // Subtle sky-hemisphere diffuse bounce prevents shadowed car sides on sunset/garage stages from crushing.
+        float bounceScale = isScenery ? 0.05 : 0.12;
+        hemiDiffFloor = albedoEst * hemiIrradiance * bounceScale * ambMetalKeep * (1.0 - ambOcc) * coatTrans_v;
+        ambientDiffuse = max(ambientDiffuse, hemiDiffFloor);
+    }
 
     float3 envRefl = 0;
     float3 ssrWeightRgb = 0;
@@ -639,7 +685,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         {
             // Bare metal / chrome / glass / trim: sharp cubemap fades smoothly into hemisphere IBL with roughness.
             float nonPaintScale = isCourseStage
-                ? (isNightCourse ? (metallic > 0.5 ? 0.36 : 0.28) : lerp(0.50, 1.0, courseEnvScale))
+                ? (isNightCourse ? (metallic > 0.5 ? 0.58 : 0.44) : lerp(0.55, 1.0, courseEnvScale))
                 : 1.0;
             float roughBlend = saturate(rough * rough * 1.4);
             float3 baseIbl = lerp(envLin, hemiSpecIbl * max(envLuma * 1.5, hasStageIbl ? 0.25 : 0.35), roughBlend);
@@ -656,7 +702,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         // Energy-conserving outdoor sky-ground hemisphere IBL for non-cubemapped parts:
         // rough matte rubber/asphalt/concrete stay rich matte while alloy rims and chrome gleam.
         float roughAtten = pow(1.0 - saturate(rough), isScenery ? 2.2 : 1.8);
-        float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.30 : 1.0) : sceneLightScale;
+        float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.55 : 1.0) : sceneLightScale;
         if (isScenery && !isGlass && !isWater)
         {
             float localLit = dot(totalAmbLin + directDiffuse, float3(0.2126, 0.7152, 0.0722));
@@ -828,16 +874,33 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     else
     {
         float skyFacing = lerp(0.20, 1.0, saturate(dot(N_flat, worldUp) * 0.5 + 0.5));
-        float nightGate = isNightStage ? 0.20 : lerp(0.45, 1.0, sceneryStrength);
+        float nightGate = isNightStage ? 0.35 : lerp(0.45, 1.0, sceneryStrength);
         float oneMinusR = max(1.0 - rough, 1e-4);
         float roughFactor = metallic > 0.001
             ? lerp(pow(oneMinusR, 2.2) * 0.55, pow(oneMinusR, 1.6) * 0.70, metallic)
             : (pow(oneMinusR, 2.2) * 0.55);
-        envScale = roughFactor * bakedVis * skyFacing * nightGate;
+        float unlitVis = isNightStage ? smoothstep(0.003, 0.05, bakedLuma) : bakedVis;
+        envScale = roughFactor * unlitVis * skyFacing * nightGate;
+    }
+
+    // Subtle texture-respecting moonlit hemisphere fill on starved night track walls/grandstands
+    // so painted sponsor boards, fences, and shadowed terrain retain legible form instead of crushing to pure black.
+    float3 nightAmbFill = 0;
+    if (isNightStage)
+    {
+        float3 texLinUnlit = decodeSRGBFast(saturate(texRgb));
+        float nUpUnlit = saturate(dot(N_flat, worldUp) * 0.5 + 0.5);
+        float3 nightSkyUnlit = lerp(float3(0.011, 0.014, 0.020), float3(0.028, 0.035, 0.050), smoothstep(0.15, 0.85, nUpUnlit));
+#ifdef XBOX_STAGE_IBL_BOUND
+        if (hasStageIbl)
+            nightSkyUnlit = max(nightSkyUnlit, evalStageHemisphereIbl(stageIblData, N_flat) * 0.28);
+#endif
+        float starveMask = smoothstep(0.0003, 0.0035, bakedLuma) * (1.0 - smoothstep(0.025, 0.085, bakedLuma));
+        nightAmbFill = texLinUnlit * nightSkyUnlit * 0.72 * starveMask * (1.0 - metallic * 0.30);
     }
 
     float3 envSheen = envSky * envBrdf * envScale;
-    float3 shadedLin = max(bakedLin * microRelief * (1.0 - metallic * 0.25) + envSheen + specAdd, 0);
+    float3 shadedLin = max((bakedLin + nightAmbFill) * microRelief * (1.0 - metallic * 0.25) + envSheen + specAdd, 0);
     gPbrSpecOut = float4(max((envSheen + specAdd * 0.35) * distFade, 0), max(rough, 0.04));
     bool allowSsrUnlit = smoothSurface || (metallic > 0.5 && rough < 0.35);
     float ssrWeightUnlit = allowSsrUnlit ? saturate(max(envBrdf.r, max(envBrdf.g, envBrdf.b)) * envScale * distFade) : 0.0;

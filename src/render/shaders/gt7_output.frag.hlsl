@@ -19,30 +19,30 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (fuseFlags.y > 0.5) linearColor += bloom.SampleLevel(bloomSampler, uv, 0).rgb * .09;
 
     // Calibrate legacy Xbox SDR linear light into GT7's photographic dynamic range:
-    // 1. Luminance-preserving S-curve contrast expansion around middle gray (0.17)
-    //    grounds lifted milky shadows and expands highlights into GT7's smooth shoulder.
-    //    A shadow floor guard protects already-dark dusk/night stages from crushing.
-    // 2. Perceptual vibrance restores depth to washed-out colors without over-saturating
-    //    vivid car paint or introducing color noise in deep shadows.
+    // 1. Let GT7's official filmic curve handle contrast and highlight rolloff directly without
+    //    a redundant pre-tonemap S-curve or highlight boost that clips bright midday tracks.
+    // 2. Apply a smooth, multiplicative deep-shadow toe guard (zero at pure black, 1.0 in mids/highs)
+    //    so GT7's toe (toe_strength=1.28) does not crush dark night surfaces to pure black.
+    // 3. Restrained perceptual vibrance keeps painted cars and foliage rich without neon clipping.
     linearColor = max(linearColor, 0.0);
     float luma = dot(linearColor, float3(0.2126, 0.7152, 0.0722));
     if (luma > 1e-5)
     {
         float darkStage = saturate(fuseFlags.z);
-        float pivot = 0.165;
-        float shadowGuard = lerp(0.042, 0.067, darkStage);
-        float contrast = lerp(1.28, 1.14, darkStage);
-        float highlightGain = lerp(1.15, 1.07, darkStage);
-        float ratio = (luma + shadowGuard) / (pivot + shadowGuard);
-        float contrastScale = min(pow(ratio, contrast - 1.0), 1.80) * highlightGain;
-        linearColor *= contrastScale;
-        luma *= contrastScale;
+        float toeMask = (1.0 - smoothstep(0.0, 0.14, luma)) * smoothstep(0.0004, 0.0035, luma);
+        float shadowLift = 1.0 + lerp(0.0, 0.68, darkStage) * toeMask;
+        // Subtle daylight-only midtone grounding without boosting highlights into clipping.
+        float dayContrast = lerp(1.06, 1.0, darkStage);
+        float dayCurve = min(pow((luma + 0.05) / (0.20 + 0.05), dayContrast - 1.0), 1.04);
+        float gradeScale = shadowLift * dayCurve;
+        linearColor *= gradeScale;
+        luma *= gradeScale;
 
         float peak = max(linearColor.r, max(linearColor.g, linearColor.b));
         float trough = min(linearColor.r, min(linearColor.g, linearColor.b));
         float sat = (peak - trough) / max(peak, 1e-4);
-        float lumaWeight = smoothstep(0.004, 0.050, luma) * (1.0 - 0.35 * smoothstep(0.65, 1.80, luma));
-        float chromaBoost = 1.0 + lerp(0.35, 0.08, sat) * lumaWeight;
+        float lumaWeight = smoothstep(0.008, 0.060, luma) * (1.0 - 0.40 * smoothstep(0.55, 1.50, luma));
+        float chromaBoost = 1.0 + lerp(0.26, 0.06, sat) * lumaWeight;
         linearColor = max(luma + (linearColor - luma) * chromaBoost, 0.0);
     }
 
