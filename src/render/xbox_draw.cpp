@@ -1160,15 +1160,19 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
                 if (inferred.confidence) reviewed_texture = response.inputs.texture;
                 constants.pbr = {p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness};
+                // The Xbox showroom floor is alpha-blended over an already-rendered upside-down
+                // planar mirror reflection of the car. Keep clean floor normals for shadows/AO/SSGI
+                // with satin tile shading, and keep isScenery set so SSR does not double-reflect
+                // the car or over-subtract unblended clearcoat IBL on top of the planar reflection.
                 if (showroom_floor_pass)
-                    constants.pbr = {0.10f, 0.05f, 0.70f, 0.05f};
+                    constants.pbr = {0.42f, 0.0f, 0.0f, 0.35f};
                 if (!mirror_active && !preview && !projected_texture)
                 {
                     pbr_lit_flags = 32u;
                     if (p.surface == sgt::host::PbrSurface::WheelAtlas) pbr_lit_flags |= 64u;
-                    if (p.surface == sgt::host::PbrSurface::Glass) pbr_lit_flags |= 256u;
-                    if (p.surface == sgt::host::PbrSurface::Water) pbr_lit_flags |= 512u;
-                    if (!indexed_car && !showroom_floor_pass) pbr_lit_flags |= 2048u;
+                    if (!showroom_floor_pass && p.surface == sgt::host::PbrSurface::Glass) pbr_lit_flags |= 256u;
+                    if (!showroom_floor_pass && p.surface == sgt::host::PbrSurface::Water) pbr_lit_flags |= 512u;
+                    if (!indexed_car) pbr_lit_flags |= 2048u;
                 }
                 if (!reported_pbr || (inferred.confidence && !reported_inference))
                 {
@@ -1183,11 +1187,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         constants.lighting_options = {1u | (unsigned(extended_scene_active() && color_format == rgba_target_format) << 4) | (unsigned(normalize_normals != 0) << 1) |
             (unsigned(specular != 0) << 2) | (unsigned(track_lighting) << 3), light_control, color_material, active_lights};
     }
-    else if (use_pbr && use_ssr && showroom_floor_pass && !lighting && texture_table && !material.diffuse)
+    else if (use_pbr && showroom_floor_pass && !lighting && texture_table && !material.diffuse)
     {
+        // Keep floor normals in gSsrSurfaceOut for shadows/AO/SSGI without enabling mirror-glass
+        // SSR (flag 256u) on top of the Xbox's planar car reflection.
         unlit_pbr = true;
-        unlit_pbr_flags = 128u | 256u;
-        unlit_pbr_params = {0.08f, 0.05f, 0.65f, 0.05f};
+        unlit_pbr_flags = 128u;
+        unlit_pbr_params = {0.42f, 0.0f, 0.0f, 0.35f};
         if (stage_lighting.valid)
         {
             unlit_sun_dir = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.direct_share};

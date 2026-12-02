@@ -60,9 +60,21 @@ float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
     float3 linearColor=dimensions.z==1?color.rgb:decode(color.rgb);
     float3 refl=reflSample.rgb;
     if(dimensions.z>1.5) refl=min(refl,6.0);
+    // Uniformly bound the baseline subtraction to linearColor so upscaled half-res edges or
+    // post-pass darkening never clip individual channels to zero and distort reflection hue.
+    float3 origRgb=max(original.rgb,0.0);
+    float origMax=max(origRgb.r,max(origRgb.g,origRgb.b));
+    if(origMax>1e-4)
+    {
+        float3 ratios=float3(
+            origRgb.r>1e-4 ? linearColor.r/origRgb.r : 1.0,
+            origRgb.g>1e-4 ? linearColor.g/origRgb.g : 1.0,
+            origRgb.b>1e-4 ? linearColor.b/origRgb.b : 1.0);
+        origRgb*=saturate(min(ratios.r,min(ratios.g,ratios.b)));
+    }
     // Only a validated screen hit may replace the material's cubemap reflection.
     // Keep confidence separate from the denoiser's hit-distance alpha channel.
-    linearColor=max(0,linearColor+confidence*(refl*m.rgb-original.rgb));
+    linearColor=max(0,linearColor+confidence*(refl*m.rgb-origRgb));
     color.rgb=dimensions.z==1?linearColor:encode(dimensions.z>1.5?linearColor:saturate(linearColor));
     return color;
 }

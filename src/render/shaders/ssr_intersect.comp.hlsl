@@ -34,7 +34,7 @@ float3 SampleGGXVNDF(float3 Ve,float alpha,float U1,float U2)
     float3 Nh=t1*T1+t2*T2+sqrt(max(0,1-t1*t1-t2*t2))*Vh;
     return normalize(float3(alpha*Nh.xy,max(0,Nh.z)));
 }
-float3 decode(float3 x) { return lerp(x/12.92,pow(max((x+.055)/1.055,0),2.4),step(.04045,x)); }
+float3 decode(float3 x) { x=max(x,0.0); return lerp(x/12.92,pow((x+.055)/1.055,2.4),step(.04045,x)); }
 [numthreads(8,8,1)]
 void main(uint2 pixel : SV_DispatchThreadID)
 {

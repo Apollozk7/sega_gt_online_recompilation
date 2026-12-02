@@ -188,6 +188,21 @@ void main(uint2 pixel : SV_DispatchThreadID)
     }
 
     float3 sceneLin = decodeSRGB(max(sceneColor.SampleLevel(colorSampler, uv, 0).rgb, 0.0));
-    outMaterial[pixel] = float4(ssrWeight, ssrWeight, ssrWeight, clamp(ssrRough, 0.015, 0.55));
-    outBaseline[pixel] = float4(min(fallbackRefl, sceneLin), 0.0);
+    // Preserve baseline IBL hue when AO, contact shadows, or alpha blending attenuate sceneColor
+    // below pre-AO pbrSpec: scale uniformly instead of per-channel min(), which crushes minor
+    // channels (e.g. green on red/purple surfaces) to zero and hyper-saturates SSR composites.
+    float fbMax = max(fallbackRefl.r, max(fallbackRefl.g, fallbackRefl.b));
+    float fbScale = 1.0;
+    if (fbMax > 1e-4)
+    {
+        float3 ratios = float3(
+            fallbackRefl.r > 1e-4 ? sceneLin.r / fallbackRefl.r : 1.0,
+            fallbackRefl.g > 1e-4 ? sceneLin.g / fallbackRefl.g : 1.0,
+            fallbackRefl.b > 1e-4 ? sceneLin.b / fallbackRefl.b : 1.0);
+        fbScale = saturate(min(ratios.r, min(ratios.g, ratios.b)));
+    }
+    float ssrOcc = lerp(1.0, fbScale, smoothstep(0.01, 0.08, fbMax));
+    float effWeight = ssrWeight * ssrOcc;
+    outMaterial[pixel] = float4(effWeight, effWeight, effWeight, clamp(ssrRough, 0.015, 0.55));
+    outBaseline[pixel] = float4(fallbackRefl * fbScale, 0.0);
 }
