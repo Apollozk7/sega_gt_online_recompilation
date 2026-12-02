@@ -179,9 +179,9 @@ float4 main(Input input) : SV_Target0
 #ifdef XBOX_CAMERA_MOTION
     bool fusedTemporal = exposure.z != 0;
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw))
-        return fusedTemporal ? origScene.Load(int3(pixel, 0)) : scene.Load(int3(pixel, 0));
+        return fusedTemporal ? origScene.SampleLevel(origSampler, uv, 0) : scene.Load(int3(pixel, 0));
     float4 center = scene.Load(int3(pixel, 0));
-    float outAlpha = fusedTemporal ? origScene.Load(int3(pixel, 0)).a : center.a;
+    float outAlpha = fusedTemporal ? origScene.SampleLevel(origSampler, uv, 0).a : center.a;
 #else
     float4 center = scene.SampleLevel(sceneSampler, uv, 0);
     float outAlpha = center.a;
@@ -205,11 +205,36 @@ float4 main(Input input) : SV_Target0
         return center;
 #endif
     }
+#ifdef XBOX_CAMERA_MOTION
+    bool alignedInputs = (dimensions.x == dimensions.z) && (dimensions.y == dimensions.w) &&
+                         (jitterUV.x == 0.0) && (jitterUV.y == 0.0);
+    float4 centerMotion = alignedInputs
+        ? velocity.Load(int3(pixel, 0))
+        : velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
+    float2 local = halfMotion(centerMotion);
+    float localLen = length(local);
+    float invLocalLen = rcp(max(localLen, 0.001));
+    float centerRadius = length(local * scaleRatio);
+    float centerDepth;
+    if (alignedInputs)
+    {
+        float dCenter = depth.Load(int3(pixel, 0));
+        float denomCenter = dCenter * xboxProjection.y - xboxProjection.x;
+        centerDepth = abs(denomCenter) > 1e-8 ? abs((xboxProjection.z - dCenter * xboxProjection.w) / denomCenter) : 1e10;
+    }
+    else
+    {
+        centerDepth = linearDepth(uv);
+    }
+#else
+    bool alignedInputs = false;
     float4 centerMotion = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
     float2 local = halfMotion(centerMotion);
     float localLen = length(local);
+    float invLocalLen = rcp(max(localLen, 0.001));
     float centerRadius = length(local * scaleRatio);
     float centerDepth = linearDepth(uv);
+#endif
     // Scale stratified tap count with perceptual screen-fraction motion rather than raw
     // 4x/5x supersample pixel count, keeping 5..13 stratified samples smooth and fast.
     float perceptualRadius = length(dominant) * (1080.0 * invMotionSize.y);
@@ -217,7 +242,7 @@ float4 main(Input input) : SV_Target0
     float weight = float(pairs) / max(centerRadius, 1);
     float3 sum = linearColor(center.rgb) * weight;
     // Spatially stable stratification avoids coherent bands without temporal noise.
-    float phase = frac(dot(floor(uv * dimensions.zw), float2(0.754877666, 0.569840296)));
+    float phase = frac(dot(float2(pixel), float2(0.754877666, 0.569840296)));
     float invPairs = 1.0 / float(pairs);
     [loop] for (int i = 0; i < pairs; ++i)
     {
@@ -225,7 +250,7 @@ float4 main(Input input) : SV_Target0
         float2 path = ((i & 3) == 0 && centerRadius > 0.75) ? local : dominant;
         float pathLen = length(path);
         float deltaLen = pathLen * t;
-        float centerCoverage = saturate(1.0 - deltaLen / max(localLen, 0.001));
+        float centerCoverage = saturate(1.0 - deltaLen * invLocalLen);
         [unroll] for (int side = -1; side <= 1; side += 2)
         {
             float2 delta = path * (t * side);
@@ -241,7 +266,22 @@ float4 main(Input input) : SV_Target0
             if (mirrorRect.z > mirrorRect.x && all(tapUV >= mirrorRect.xy) && all(tapUV <= mirrorRect.zw))
                 continue;
 #endif
-            float tapDepth = linearDepth(tapUV);
+            float tapDepth;
+            float4 tapVector;
+#ifdef XBOX_CAMERA_MOTION
+            if (alignedInputs)
+            {
+                float dRaw = depth.Load(int3(tapTexel, 0));
+                float denom = dRaw * xboxProjection.y - xboxProjection.x;
+                tapDepth = abs(denom) > 1e-8 ? abs((xboxProjection.z - dRaw * xboxProjection.w) / denom) : 1e10;
+                tapVector = velocity.Load(int3(tapTexel, 0));
+            }
+            else
+#endif
+            {
+                tapDepth = linearDepth(tapUV);
+                tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
+            }
             // Wheel rotation is confined to its depth-tested mask. Neighbor velocity
             // must not smear it onto a stationary foreground brake/body surface.
 #ifndef XBOX_CAMERA_MOTION
@@ -250,18 +290,20 @@ float4 main(Input input) : SV_Target0
                 centerDepth <= tapDepth + .001)
                 continue;
 #endif
-            float tolerance = 0.02 * min(centerDepth, tapDepth) + 0.01;
-            float invTolerance = 1.0 / tolerance;
-            float foreground = saturate(1 - (tapDepth - centerDepth) * invTolerance);
-            float background = saturate(1 - (centerDepth - tapDepth) * invTolerance);
-            float4 tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
             // Depth tolerance is for samples on one surface, not permission for
             // fast road motion to replace a nearly stationary car attachment.
             // A nearer object may still blur over the car; a farther layer may not.
             if (centerMotion.w >= 2 && tapVector.w != centerMotion.w && tapDepth >= centerDepth)
                 continue;
             float2 tapMotion = halfMotion(tapVector);
-            float tapCoverage = saturate(1.0 - deltaLen / max(length(tapMotion), 0.001));
+            float tapLenSq = dot(tapMotion, tapMotion);
+            if (tapLenSq <= 1e-6 && centerCoverage <= 0.0)
+                continue;
+            float tapCoverage = tapLenSq > 1e-6 ? saturate(1.0 - deltaLen * rsqrt(tapLenSq)) : 0.0;
+            float tolerance = 0.02 * min(centerDepth, tapDepth) + 0.01;
+            float invTolerance = rcp(tolerance);
+            float foreground = saturate(1 - (tapDepth - centerDepth) * invTolerance);
+            float background = saturate(1 - (centerDepth - tapDepth) * invTolerance);
             float contribution = foreground * tapCoverage + background * centerCoverage +
                                  2 * tapCoverage * centerCoverage;
             if (contribution <= 0)

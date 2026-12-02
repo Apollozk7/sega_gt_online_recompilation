@@ -8,9 +8,10 @@ SamplerState s1 : register(s1, space2);
 SamplerState s2 : register(s2, space2);
 SamplerState s3 : register(s3, space2);
 SamplerState s4 : register(s4, space2);
+#include "srgb.hlsli"
 cbuffer Settings : register(b0, space3) { float4 dimensions; }
-float3 decode(float3 x) { return lerp(x/12.92,pow(max((x+.055)/1.055,0),2.4),step(.04045,x)); }
-float3 encode(float3 x) { return lerp(x*12.92,1.055*pow(max(x,0),1/2.4)-.055,step(.0031308,x)); }
+float3 decode(float3 x) { return decodeSRGBFastHdr(x); }
+float3 encode(float3 x) { return encodeSRGBFastHdr(x); }
 float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 p=int2(position.xy);

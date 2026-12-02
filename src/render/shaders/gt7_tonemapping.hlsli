@@ -71,30 +71,47 @@ float gt7_inverse_eotf(float v)
     const float c1  = 0.8359375f;
     const float c2  = 18.8515625f;
     const float c3  = 18.6875f;
-    const float pqc = 10000.0f; // max pq nits
 
-    float y = gt7_fb_to_nits(v) / pqc;
-    float ym = pow(max(y, 0.0f), m1);
-    
-    return exp2(m2 * (log2(c1 + c2 * ym) - log2(1.0f + c3 * ym)));
+    float ym = pow(max(v * 0.01f, 0.0f), m1);
+    return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
 }
 
-// eotf: perceptual signal (0-1) -> linear light (nits)
-float gt7_eotf(float n)
+float2 gt7_inverse_eotf2(float2 v)
 {
     const float m1  = 0.1593017578125f;
     const float m2  = 78.84375f;
     const float c1  = 0.8359375f;
     const float c2  = 18.8515625f;
     const float c3  = 18.6875f;
-    const float pqc = 10000.0f;
 
-    float np = pow(saturate(n), 1.0f / m2);
-    float l = max(np - c1, 0.0f);
-    l = l / (c2 - c3 * np);
-    l = pow(l, 1.0f / m1);
+    float2 ym = pow(max(v * 0.01f, 0.0f), m1);
+    return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
+}
 
-    return gt7_nits_to_fb(l * pqc);
+float3 gt7_inverse_eotf3(float3 v)
+{
+    const float m1  = 0.1593017578125f;
+    const float m2  = 78.84375f;
+    const float c1  = 0.8359375f;
+    const float c2  = 18.8515625f;
+    const float c3  = 18.6875f;
+
+    float3 ym = pow(max(v * 0.01f, 0.0f), m1);
+    return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
+}
+
+// eotf: perceptual signal (0-1) -> linear light (nits)
+float3 gt7_eotf3(float3 n)
+{
+    const float inv_m1 = 1.0f / 0.1593017578125f;
+    const float inv_m2 = 1.0f / 78.84375f;
+    const float c1     = 0.8359375f;
+    const float c2     = 18.8515625f;
+    const float c3     = 18.6875f;
+
+    float3 np = pow(saturate(n), inv_m2);
+    float3 l  = max(np - c1, 0.0f) / (c2 - c3 * np);
+    return pow(l, inv_m1) * 100.0f;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -105,37 +122,35 @@ float gt7_eotf(float n)
 void gt7_rgb_to_ictcp(float3 rgb, out float3 ictcp)
 {
     // rgb to lms (cone response)
-    float l = (rgb.r * 1688.0f + rgb.g * 2146.0f + rgb.b * 262.0f) / 4096.0f;
-    float m = (rgb.r * 683.0f + rgb.g * 2951.0f + rgb.b * 462.0f) / 4096.0f;
-    float s = (rgb.r * 99.0f + rgb.g * 309.0f + rgb.b * 3688.0f) / 4096.0f;
+    float3 lms = float3(
+        (rgb.r * 1688.0f + rgb.g * 2146.0f + rgb.b * 262.0f) * (1.0f / 4096.0f),
+        (rgb.r * 683.0f  + rgb.g * 2951.0f + rgb.b * 462.0f) * (1.0f / 4096.0f),
+        (rgb.r * 99.0f   + rgb.g * 309.0f  + rgb.b * 3688.0f) * (1.0f / 4096.0f));
 
-    // apply pq non-linearity
-    float lpq = gt7_inverse_eotf(l);
-    float mpq = gt7_inverse_eotf(m);
-    float spq = gt7_inverse_eotf(s);
+    // apply pq non-linearity (vectorized)
+    float3 pq = gt7_inverse_eotf3(lms);
 
     // lms to ictcp
-    ictcp.x = (2048.0f * lpq + 2048.0f * mpq) / 4096.0f; // intensity
-    ictcp.y = (6610.0f * lpq - 13613.0f * mpq + 7003.0f * spq) / 4096.0f; // chroma ct
-    ictcp.z = (17933.0f * lpq - 17390.0f * mpq - 543.0f * spq) / 4096.0f; // chroma cp
+    ictcp.x = 0.5f * (pq.x + pq.y); // intensity
+    ictcp.y = (6610.0f * pq.x - 13613.0f * pq.y + 7003.0f * pq.z) * (1.0f / 4096.0f); // chroma ct
+    ictcp.z = (17933.0f * pq.x - 17390.0f * pq.y - 543.0f * pq.z) * (1.0f / 4096.0f); // chroma cp
 }
 
 void gt7_ictcp_to_rgb(float3 ictcp, out float3 rgb)
 {
     // inverse ictcp to lms
-    float l = ictcp.x + 0.00860904f * ictcp.y + 0.11103f * ictcp.z;
-    float m = ictcp.x - 0.00860904f * ictcp.y - 0.11103f * ictcp.z;
-    float s = ictcp.x + 0.560031f * ictcp.y - 0.320627f * ictcp.z;
+    float3 lms_pq = float3(
+        ictcp.x + 0.00860904f * ictcp.y + 0.11103f * ictcp.z,
+        ictcp.x - 0.00860904f * ictcp.y - 0.11103f * ictcp.z,
+        ictcp.x + 0.560031f * ictcp.y - 0.320627f * ictcp.z);
 
-    // inverse pq
-    float l_lin = gt7_eotf(l);
-    float m_lin = gt7_eotf(m);
-    float s_lin = gt7_eotf(s);
+    // inverse pq (vectorized)
+    float3 lms = gt7_eotf3(lms_pq);
 
     // lms to linear rgb
-    rgb.r = max(3.43661f * l_lin - 2.50645f * m_lin + 0.0698454f * s_lin, 0.0f);
-    rgb.g = max(-0.79133f * l_lin + 1.9836f * m_lin - 0.192271f * s_lin, 0.0f);
-    rgb.b = max(-0.0259499f * l_lin - 0.0989137f * m_lin + 1.12486f * s_lin, 0.0f);
+    rgb.r = max(3.43661f * lms.x - 2.50645f * lms.y + 0.0698454f * lms.z, 0.0f);
+    rgb.g = max(-0.79133f * lms.x + 1.9836f * lms.y - 0.192271f * lms.z, 0.0f);
+    rgb.b = max(-0.0259499f * lms.x - 0.0989137f * lms.y + 1.12486f * lms.z, 0.0f);
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -230,9 +245,11 @@ float3 gran_turismo_7(float3 rgb, float max_display_nits, bool is_hdr)
         gt7_evaluate_curve(rgb_rec2020.z, curve));
 
     // Only intensity I (0.5 * (lpq + mpq)) is needed for skewed_ucs.x; skip the unused S cone PQ.
-    float skewed_l = (skewed_rgb.r * 1688.0f + skewed_rgb.g * 2146.0f + skewed_rgb.b * 262.0f) * (1.0f / 4096.0f);
-    float skewed_m = (skewed_rgb.r * 683.0f + skewed_rgb.g * 2951.0f + skewed_rgb.b * 462.0f) * (1.0f / 4096.0f);
-    float skewed_i = 0.5f * (gt7_inverse_eotf(skewed_l) + gt7_inverse_eotf(skewed_m));
+    float2 skewed_lm = float2(
+        (skewed_rgb.r * 1688.0f + skewed_rgb.g * 2146.0f + skewed_rgb.b * 262.0f) * (1.0f / 4096.0f),
+        (skewed_rgb.r * 683.0f  + skewed_rgb.g * 2951.0f + skewed_rgb.b * 462.0f) * (1.0f / 4096.0f));
+    float2 skewed_pq = gt7_inverse_eotf2(skewed_lm);
+    float skewed_i = 0.5f * (skewed_pq.x + skewed_pq.y);
 
     // path 2, luminance mapping, preserves hue but desaturates highlights
     float chroma_scale = 1.0f - gt7_smooth_step(ucs.x / ucs_target_lum, fade_start, fade_end);

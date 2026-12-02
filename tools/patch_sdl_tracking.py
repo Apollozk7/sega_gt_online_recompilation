@@ -749,3 +749,144 @@ static void SDLCALL SGT_ResolveOcclusion(SDL_GPUCommandBuffer *cmd, SDL_GPUTrans
     s = s.replace(prop, '    SDL_SetPointerProperty(renderer->props, "sgt.d3d12.begin_occlusion", (void *)SGT_BeginOcclusion);\n'
                        '    SDL_SetPointerProperty(renderer->props, "sgt.d3d12.resolve_occlusion", (void *)SGT_ResolveOcclusion);\n' + prop)
     p.write_text(s)
+
+# Harden D3D12 error paths: unlock submitLock on Close failure, report Present
+# HRESULTs, fix 3D/compressed realignment slice offsets, include CreateTexture
+# descriptor details on failure, and allow opt-in Win11-22621 feature toggles.
+s = p.read_text()
+if "// SGT D3D12 hardening v1" not in s:
+    # 1. Unlock submitLock if Close() fails inside SGT_SubmitCommandBuffer.
+    sub_start = s.index("static bool SGT_SubmitCommandBuffer(")
+    sub_end = s.index("static bool D3D12_Submit(", sub_start)
+    sub = s[sub_start:sub_end]
+    close_old = """    res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+    CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);"""
+    close_new = """    res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+    if (FAILED(res)) {
+        SDL_UnlockMutex(renderer->submitLock);
+        D3D12_INTERNAL_SetError(renderer, "Failed to close command list!", res);
+        return false;
+    }"""
+    if sub.count(close_old) != 1:
+        raise RuntimeError("Unexpected SGT_SubmitCommandBuffer Close anchor")
+    sub = sub.replace(close_old, close_new, 1)
+
+    present_old = """        res = IDXGISwapChain_Present(
+            windowData->swapchain,
+            syncInterval,
+            presentFlags);
+        if (FAILED(res)) {
+            result = false;
+        }"""
+    present_new = """        res = IDXGISwapChain_Present(
+            windowData->swapchain,
+            syncInterval,
+            presentFlags);
+        if (FAILED(res)) {
+            D3D12_INTERNAL_SetError(renderer, "IDXGISwapChain::Present failed!", res);
+            result = false;
+        }"""
+    if sub.count(present_old) != 1:
+        raise RuntimeError("Unexpected SGT_SubmitCommandBuffer Present anchor")
+    sub = sub.replace(present_old, present_new, 1)
+    s = s[:sub_start] + sub + s[sub_end:]
+
+    # 2. Include raw HRESULT and resource descriptor details when CreateTexture fails.
+    tex_old = """    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Failed to create texture!", res);
+        D3D12_INTERNAL_DestroyTexture(texture);
+        return NULL;
+    }"""
+    tex_new = """    if (FAILED(res)) {
+        char texMsg[256];
+        SDL_snprintf(
+            texMsg,
+            sizeof(texMsg),
+            "Failed to create texture! [raw=0x%08X dim=%u %ux%ux%u mips=%u fmt=%u sdlFmt=%u flags=0x%X state=0x%X sc=%d]",
+            (unsigned)res,
+            (unsigned)desc.Dimension,
+            (unsigned)desc.Width,
+            (unsigned)desc.Height,
+            (unsigned)desc.DepthOrArraySize,
+            (unsigned)desc.MipLevels,
+            (unsigned)desc.Format,
+            (unsigned)createinfo->format,
+            (unsigned)desc.Flags,
+            (unsigned)initialState,
+            isSwapchainTexture ? 1 : 0);
+        D3D12_INTERNAL_SetError(renderer, texMsg, res);
+        D3D12_INTERNAL_DestroyTexture(texture);
+        return NULL;
+    }"""
+    if s.count(tex_old) != 1:
+        raise RuntimeError("Unexpected D3D12_INTERNAL_CreateTexture error anchor")
+    s = s.replace(tex_old, tex_new, 1)
+
+    # 3. Fix D3D12_UploadToTexture realignment slice pitch for compressed & 3D textures.
+    realign_old = """    alignedBytesPerSlice = alignedRowPitch * destination->h;
+
+    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sourceLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[textureContainer->header.info.format];
+    sourceLocation.PlacedFootprint.Footprint.RowPitch = alignedRowPitch;
+
+    destinationLocation.pResource = textureContainer->activeTexture->resource;
+    destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    destinationLocation.SubresourceIndex = textureSubresource->index;
+
+    if (needsRealignment) {
+        temporaryBuffer = D3D12_INTERNAL_CreateBuffer(
+            d3d12CommandBuffer->renderer,
+            0,
+            alignedRowPitch * blockHeight * destination->d,
+            D3D12_BUFFER_TYPE_UPLOAD,
+            NULL);"""
+    realign_new = """    alignedBytesPerSlice = D3D12_INTERNAL_Align(alignedRowPitch * blockHeight, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+
+    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sourceLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[textureContainer->header.info.format];
+    sourceLocation.PlacedFootprint.Footprint.RowPitch = alignedRowPitch;
+
+    destinationLocation.pResource = textureContainer->activeTexture->resource;
+    destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    destinationLocation.SubresourceIndex = textureSubresource->index;
+
+    if (needsRealignment) {
+        temporaryBuffer = D3D12_INTERNAL_CreateBuffer(
+            d3d12CommandBuffer->renderer,
+            0,
+            alignedBytesPerSlice * destination->d,
+            D3D12_BUFFER_TYPE_UPLOAD,
+            NULL);"""
+    if s.count(realign_old) != 1:
+        raise RuntimeError("Unexpected D3D12_UploadToTexture realignment anchor")
+    s = s.replace(realign_old, realign_new, 1)
+
+    # 4. Allow opt-in env overrides to test older D3D12Core.dll capability paths locally.
+    opt16_old = """    if (SUCCEEDED(res)) {
+        renderer->GPUUploadHeapSupported = options16.GPUUploadHeapSupported;
+    }"""
+    opt16_new = """    if (SUCCEEDED(res)) {
+        renderer->GPUUploadHeapSupported = options16.GPUUploadHeapSupported;
+    }
+    if (SDL_getenv("SGT_D3D12_NO_GPU_UPLOAD_HEAP") != NULL) {
+        renderer->GPUUploadHeapSupported = false;
+    }"""
+    if s.count(opt16_old) != 1:
+        raise RuntimeError("Unexpected GPUUploadHeapSupported anchor")
+    s = s.replace(opt16_old, opt16_new, 1)
+
+    opt13_old = """    if (SUCCEEDED(res)) {
+        renderer->UnrestrictedBufferTextureCopyPitchSupported = options13.UnrestrictedBufferTextureCopyPitchSupported;
+    }"""
+    opt13_new = """    if (SUCCEEDED(res)) {
+        renderer->UnrestrictedBufferTextureCopyPitchSupported = options13.UnrestrictedBufferTextureCopyPitchSupported;
+    }
+    if (SDL_getenv("SGT_D3D12_STRICT_COPY_PITCH") != NULL) {
+        renderer->UnrestrictedBufferTextureCopyPitchSupported = false;
+    }"""
+    if s.count(opt13_old) != 1:
+        raise RuntimeError("Unexpected UnrestrictedBufferTextureCopyPitchSupported anchor")
+    s = s.replace(opt13_old, opt13_new, 1)
+
+    p.write_text("// SGT D3D12 hardening v1\n" + s)
+

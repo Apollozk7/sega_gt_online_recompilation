@@ -861,6 +861,11 @@ class XboxGraphics
     SDL_GPUTexture* velocity_source = nullptr;
     SDL_GPUTexture* velocity_depth = nullptr;
     unsigned velocity_width = 0, velocity_height = 0;
+    // Active temporal-upscaler render-resolution 3D scene override (during replay when DLSS/FSR/XeSS < full res).
+    SDL_GPUTexture* active_dlss_scene_color = nullptr;
+    SDL_GPUTexture* active_dlss_scene_depth = nullptr;
+    unsigned active_dlss_guest_w = 0, active_dlss_guest_h = 0;
+    unsigned active_dlss_scene_w = 0, active_dlss_scene_h = 0;
     struct DrawMotionKey
     {
         uint64_t a = 0, b = 0;

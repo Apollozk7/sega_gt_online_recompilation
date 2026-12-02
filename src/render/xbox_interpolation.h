@@ -423,6 +423,13 @@ struct XboxInterpolationState
     unsigned depth_width = 0, depth_height = 0;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
 
+    // Render-resolution 3D scene color & depth targets for temporal upscalers (DLSS/FSR/XeSS).
+    SDL_GPUTexture* dlss_scene_color = nullptr;
+    SDL_GPUTexture* dlss_scene_depth = nullptr;
+    unsigned dlss_scene_w = 0, dlss_scene_h = 0;
+    SDL_GPUTextureFormat dlss_color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTextureFormat dlss_depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+
     std::unordered_map<SDL_GPUTexture*, XboxReplayTarget> mirror_targets;
 
     // Sub-frame temporal continuity tracking for DLSS/FSR/XeSS/AO/SSGI/SSR/motion blur.

@@ -25,4 +25,8 @@ void enable_d3d12_dred();
 void set_crash_d3d12_device(void* device);
 void capture_d3d12_diagnostics();
 
+// Preserve the current thread's throw stack and live D3D12 diagnostics before
+// unwinding tears down GPU objects or transfers the exception across threads.
+void capture_fatal_exception_context(const char* detail);
+
 } // namespace sgt::host

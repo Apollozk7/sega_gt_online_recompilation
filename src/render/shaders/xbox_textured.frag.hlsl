@@ -438,6 +438,28 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     weight = saturate(reflectionMask.Sample(maskSampler, maskUV.xy / maskUV.z).r * dotFactor.a + dotFactor.b);
     material = colorRange(color * texel);
 #endif
+#ifdef XBOX_REFLECTION_TABLE
+    // Evaluate reflection vectors per-pixel from the smooth interpolated eyeNormal when PBR is active
+    // so curved low-poly car bodywork never exhibits per-vertex cubemap warping along triangle seams.
+    if ((lightingOptions.x & 32u) != 0u && (dt.drawMeta.w & 15u) == 3u && dot(eyeNormal, eyeNormal) > 1e-6)
+    {
+        float3 vPx = unitVector(-eyePos);
+        float3 nPx = smoothShadingNormal(eyePos, eyeNormal, vPx);
+        DrawTableEntry dt0 = dt;
+        dt = dt2;
+        uint4 ro = arrayEnabled;
+        float3 dirPx = reflect(ro.z != 0u ? float3(0, 0, 1) : -vPx, nPx);
+        float4 reflPx = float4(dirPx, 1.0);
+        env1 = float3(dot(reflPx, dt0.texmat1[0]), dot(reflPx, dt0.texmat1[1]), dot(reflPx, dt0.texmat1[2]));
+        env2 = float3(dot(reflPx, bias), dot(reflPx, composite[0]), dot(reflPx, composite[1]));
+        if (ro.w == 3u || ro.w >= 6u)
+        {
+            env1.z = dot(reflPx, sizeScale);
+            env2.z = dot(reflPx, composite[2]);
+        }
+        dt = dt0;
+    }
+#endif
 #ifdef XBOX_REFLECTION_MASK
     float4 firstCube = sampleCubeFace(cube1, sampler1, env1, opaqueTaps.z);
     float4 secondCube = sampleCubeFace(cube2, sampler2, env2, opaqueTaps.w);
@@ -509,9 +531,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         }
 #ifdef XBOX_REFLECTION_TABLE
         float3 V_unlit = unitVector(-eyePos);
-        float3 N_unlit = unitVector(eyeNormal);
-        if (dot(N_unlit, N_unlit) < 0.001) N_unlit = unitVector(cross(ddx(eyePos), ddy(eyePos)));
-        if (dot(N_unlit, V_unlit) < 0) N_unlit = -N_unlit;
+        float3 N_unlit = smoothShadingNormal(eyePos, eyeNormal, V_unlit);
         float cubeWeight = textured ? saturate(max(reflectionBlend.x, reflectionBlend.y)) : saturate(max(weight, dotFactor.a));
         if (alphaTest.w == 14 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 6)
             cubeWeight = saturate(dotFactor.a + 0.15);

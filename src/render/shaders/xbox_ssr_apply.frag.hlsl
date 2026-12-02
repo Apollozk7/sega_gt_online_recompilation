@@ -90,13 +90,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (hasSsrSurface)
     {
         float4 surf = ssrSurface.Load(int3(pixel, 0));
-        if (surf.b > 0.004 && surf.a > 0.001)
+        float rawRough = abs(surf.a);
+        if (surf.b > 0.004 && rawRough > 0.001)
         {
             float3 eyeN = decodeOctNormal(surf.rg);
             N = normalize(eyeN * viewSignFlags.xyz);
-            if (dot(N, viewDir) > 0.0) N = -N;
+            float ndv = dot(N, -viewDir);
+            if (ndv < 0.02) N = normalize(N + (0.02 - ndv) * (-viewDir));
             ssrWeight = surf.b;
-            ssrRough = surf.a;
+            ssrRough = rawRough;
             fallbackRefl = max(pbrSpec.Load(int3(pixel, 0)).rgb, 0.0);
             usePbrPath = true;
         }

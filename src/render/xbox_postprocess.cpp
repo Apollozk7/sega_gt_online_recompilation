@@ -1055,7 +1055,7 @@ void XboxGraphics::start_pipeline_warmup()
     }
     if (enable_shadows)
     {
-        add_filter("xbox_contact_apply", color_fmt, 10, 1);
+        add_filter("xbox_contact_apply", color_fmt, 11, 1);
         SDL_GPUComputePipelineCreateInfo sss{};
         sss.num_samplers = sss.num_readwrite_storage_textures = sss.num_uniform_buffers = 1;
         sss.threadcount_x = 64;
@@ -1139,7 +1139,7 @@ void XboxGraphics::start_pipeline_warmup()
         add_compute("xbox_ssr_prepare", ssr_prep);
     }
     if (enable_gtao || enable_shadows || enable_ssgi || enable_ssr)
-        add_filter("xbox_ao_geometry", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 1);
+        add_filter("xbox_ao_geometry", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 2);
     {
         SDL_GPUComputePipelineCreateInfo ibl{};
         ibl.num_samplers = 3;
@@ -1413,7 +1413,8 @@ SDL_GPUTexture* XboxGraphics::reconstruct_scene(SDL_GPUTexture* color, SDL_GPUTe
         jitter = temporal->jitter();
     }
     const bool has_velocity = scene_velocity && velocity_depth == depth &&
-        velocity_width == width && velocity_height == height;
+        ((velocity_width == width && velocity_height == height) ||
+         (velocity_width == unsigned(temporal->render_width()) && velocity_height == unsigned(temporal->render_height())));
     const bool dilate_velocity = temporal->provider() == "dlss";
     const std::array<float, 16> identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     struct { std::array<float,16> transform; std::array<float,4> dimensions; std::array<float,4> mirror_rect; } constants{
@@ -2318,7 +2319,9 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         float radius = 0.f;
         std::array<std::array<float, 3>, 8> corners{};
     };
-    std::vector<CasterWorldInfo> world_info(shadow_casters.size());
+    static thread_local std::vector<CasterWorldInfo> world_info;
+    world_info.clear();
+    world_info.resize(shadow_casters.size());
     std::array<float, 3> car_wmin{FLT_MAX, FLT_MAX, FLT_MAX}, car_wmax{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool has_car_bounds = false;
     for (size_t i = 0; i < shadow_casters.size(); ++i)
@@ -2593,7 +2596,9 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             }
 
             struct CasterCull { float min_x, max_x, min_y, max_y; bool bounded; bool valid; };
-            std::vector<CasterCull> culls(shadow_casters.size());
+            static thread_local std::vector<CasterCull> culls;
+            culls.clear();
+            culls.resize(shadow_casters.size());
             for (size_t i = 0; i < shadow_casters.size(); ++i)
             {
                 const auto& d = shadow_casters[i];
@@ -3596,14 +3601,16 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const bool parked = depth_image != scene_depths.end() && depth_image->second.parked;
     const bool race_depth = depth_image != scene_depths.end() && !parked;
     const unsigned full_w = width * target_scale(source), full_h = height * target_scale(source);
+    const unsigned src_w = (source == active_dlss_scene_color && active_dlss_scene_w) ? active_dlss_scene_w : full_w;
+    const unsigned src_h = (source == active_dlss_scene_color && active_dlss_scene_h) ? active_dlss_scene_h : full_h;
     const bool resolve_baseline = use_ssr && depth_image != scene_depths.end() && source == baseline_source &&
         depth_image->second.texture == baseline_depth && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
     const bool ssr_pbr_ready = use_ssr && use_pbr && depth_image != scene_depths.end() &&
         pbr_spec_target && pbr_spec_source == source && pbr_spec_depth == depth_image->second.texture &&
-        pbr_spec_width == full_w && pbr_spec_height == full_h &&
+        pbr_spec_width == src_w && pbr_spec_height == src_h &&
         ssr_surface_target && ssr_surface_source == source && ssr_surface_depth == depth_image->second.texture &&
-        ssr_surface_width == full_w && ssr_surface_height == full_h &&
+        ssr_surface_width == src_w && ssr_surface_height == src_h &&
         current_camera.valid && current_camera.projection[0] && current_camera.projection[5] &&
         current_camera.projection[11];
     const bool resolve_ssr = ssr_pbr_ready || resolve_baseline;
@@ -3618,7 +3625,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const bool check_depth = check_geometry && race_depth && (!scene_depth.verified || check_velocity);
     const bool has_scene_velocity = depth_image != scene_depths.end() && scene_velocity &&
         velocity_source == source && velocity_depth == depth_image->second.texture &&
-        velocity_width == full_w && velocity_height == full_h;
+        velocity_width == src_w && velocity_height == src_h;
     const bool blur = use_motion_blur && race_depth && (has_scene_velocity ? camera_continuous : camera_moved);
     if (check_geometry && !use_motion_blur && camera_moved && race_depth && !camera_blur.verified)
     {
@@ -3644,7 +3651,13 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         log << "Race depth bypassed ambient occlusion.\n" << std::flush;
         verified_ao_bypass = true;
     }
-    const unsigned ao_w = (std::min)(full_w, width * 2u), ao_h = (std::min)(full_h, height * 2u);
+    const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
+    if (reconstruct) ensure_temporal(full_w, full_h, log);
+    const bool pre_dlss_scaled = reconstruct && temporal && temporal->active() && !check_geometry &&
+        (unsigned(temporal->render_width()) < full_w || unsigned(temporal->render_height()) < full_h);
+    const unsigned pre_w = pre_dlss_scaled ? unsigned(temporal->render_width()) : full_w;
+    const unsigned pre_h = pre_dlss_scaled ? unsigned(temporal->render_height()) : full_h;
+    const unsigned ao_w = (std::min)(pre_w, width * 2u), ao_h = (std::min)(pre_h, height * 2u);
     if ((ao || indirect) && (geom_frame != guest_frame || ao_geometry.width != ao_w || ao_geometry.height != ao_h))
     {
         const bool geom_cont = geom_frame && geom_frame + 1 == guest_frame && camera_continuous &&
@@ -3717,7 +3730,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         update_stage_sky_ibl(source, depth_image->second.texture, race_depth, width, height);
         if (do_gpu_prof) prof_mark("01_sky_ibl");
     }
-    const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
     const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
         depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
@@ -3739,8 +3751,8 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const unsigned motion_w = width, motion_h = height;
     width *= target_scale(source);
     height *= target_scale(source);
-    const unsigned blur_vel_w = has_scene_velocity ? width : ao_w;
-    const unsigned blur_vel_h = has_scene_velocity ? height : ao_h;
+    const unsigned blur_vel_w = has_scene_velocity ? src_w : ao_w;
+    const unsigned blur_vel_h = has_scene_velocity ? src_h : ao_h;
     const unsigned tiles_w = (blur_vel_w + 15) / 16, tiles_h = (blur_vel_h + 15) / 16;
     auto* input = source;
     if (!screen_pipeline) create_screen_pipeline();
@@ -3763,11 +3775,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         frame_mirror_rect = {float(frame_mirror_view.x) / float(motion_w), float(frame_mirror_view.y) / float(motion_h),
                              float(frame_mirror_view.x + frame_mirror_view.w) / float(motion_w), float(frame_mirror_view.y + frame_mirror_view.h) / float(motion_h)};
     }
-    if (reconstruct) ensure_temporal(width, height, log);
-    const bool pre_dlss_scaled = reconstruct && temporal && temporal->active() && !check_geometry &&
-        (unsigned(temporal->render_width()) < width || unsigned(temporal->render_height()) < height);
-    const unsigned pre_w = pre_dlss_scaled ? unsigned(temporal->render_width()) : width;
-    const unsigned pre_h = pre_dlss_scaled ? unsigned(temporal->render_height()) : height;
     const unsigned ssr_w = (std::min)(pre_w, ao_w);
     const unsigned ssr_h = (std::min)(pre_h, ao_h);
     if (sss_active)
@@ -3889,7 +3896,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     // and re-encode their result. The UI is drawn after the display tone curve.
     const Pass passes[]{
         {&visible_reflection, resolve_baseline && race_depth && check_geometry && !visible_reflection.verified, "xbox_visible_reflection", {}, motion_w, motion_h, 2},
-        {&ao_geometry, ao || contact || indirect || resolve_baseline || headlights_ready, "xbox_ao_geometry", {}, ao_w, ao_h},
+        {&ao_geometry, ao || contact || indirect || resolve_baseline || headlights_ready, "xbox_ao_geometry", {}, ao_w, ao_h, 2},
         {&ao_trace, ao, "xbox_ao_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 2},
         {&ao_resolve, ao, "xbox_ao_resolve", {}, ao_w, ao_h, 4},
         {&scene_depth, check_depth, "xbox_scene_depth", check_depth ? depth_image->second.projection : std::array<float, 4>{}, 128, 96},
@@ -3899,12 +3906,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&ssgi_trace, indirect, "xbox_ssgi_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
         {&ssgi_resolve, indirect, "xbox_ssgi_resolve", {}, ao_w, ao_h, 2},
         {&ssgi_temporal, indirect, "xbox_ssgi_temporal", {}, ao_w, ao_h, 5},
-        {&contact_apply, contact, "xbox_contact_apply", {}, pre_w, pre_h, 10, 1},
+        {&contact_apply, contact, "xbox_contact_apply", {}, pre_w, pre_h, 11, 1},
         {&ao_apply, ao && !fuse_contact_ao, "xbox_ao_apply", {}, pre_w, pre_h, 6, 1},
         {&ssgi_apply, indirect && !fuse_contact_ssgi && !fuse_ao_ssgi, "xbox_ssgi_apply", {}, pre_w, pre_h, 6},
         {&headlights_apply, headlights_ready, "xbox_headlights_apply", {}, pre_w, pre_h, 5, 1},
         {&ssr_apply, resolve_ssr, "xbox_ssr_apply", {}, pre_w, pre_h, 6},
-        {&shafts_trace, shafts, "xbox_shafts_trace", {}, ao_w, ao_h, 3},
+        {&shafts_trace, shafts, "xbox_shafts_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
         {&shafts_apply, shafts, "xbox_shafts_apply", {}, pre_w, pre_h, 3, 1},
         {&temporal_output, reconstruct, "xbox_temporal_output", frame_mirror_rect, width, height, 2},
         {&fxaa, use_fxaa, "fxaa", {1.f / width, 1.f / height, float(extended_scene_active()), 0}, width, height},
@@ -4143,10 +4150,10 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         if (filter == &exposure_output) secondary = adapt.output;
         const SDL_GPUTextureSamplerBinding bindings[]{
             {scene, (ao_surface || filter == &ao_resolve || filter == &scene_depth || velocity || tiles || filter == &percentile || filter == &adapt) ? point_sampler() : screen_sampler},
-            {secondary, (filter == &temporal_output || filter == &camera_blur || filter == &ssgi_trace || filter == &adapt || filter == &exposure_output) ? point_sampler() : screen_sampler},
+            {secondary, (filter == &camera_blur || filter == &ssgi_trace || filter == &adapt || filter == &exposure_output) ? point_sampler() : screen_sampler},
             {filter == &ao_resolve ? ao_trace.output : blur ? depth_image->second.texture : nullptr, filter == &ao_resolve || blur ? point_sampler() : nullptr},
             {motion_neighbors.output, blur ? point_sampler() : nullptr},
-            {temporal_fused_into_blur && temporal_orig_source ? temporal_orig_source : scene, point_sampler()}};
+            {temporal_fused_into_blur && temporal_orig_source ? temporal_orig_source : scene, temporal_fused_into_blur && temporal_orig_source ? screen_sampler : point_sampler()}};
         SDL_BindGPUGraphicsPipeline(pass, filter->pipeline);
         if (baseline_pass)
         {
@@ -4197,7 +4204,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const SDL_GPUTextureSamplerBinding shaft_inputs[]{
                 {scene, point_sampler()},
-                {shafts_trace.output, point_sampler()},
+                {shafts_trace.output, screen_sampler},
                 {depth_image->second.texture, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, shaft_inputs, samplers);
         }
@@ -4219,18 +4226,18 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ao_apply)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             const SDL_GPUTextureSamplerBinding composite[]{
-                {scene, point_sampler()}, {ao_temporal.output, point_sampler()},
-                {depth_image->second.texture, point_sampler()}, {ao_geometry.output, point_sampler()},
+                {scene, point_sampler()}, {ao_temporal.output, screen_sampler},
+                {depth_image->second.texture, point_sampler()}, {ao_geometry.output, screen_sampler},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
-                {fuse_ao_ssgi ? ssgi_temporal.output : ao_geometry.output, point_sampler()}};
+                {fuse_ao_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
         else if (filter == &ssgi_trace)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             const SDL_GPUTextureSamplerBinding trace_inputs[]{
                 {scene, screen_sampler}, {ao_geometry.output, point_sampler()},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, screen_sampler}};
@@ -4253,7 +4260,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ssgi_apply)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             const SDL_GPUTextureSamplerBinding composite[]{
                 {scene, point_sampler()}, {ssgi_temporal.output, point_sampler()},
                 {depth_image->second.texture, point_sampler()}, {ao_geometry.output, point_sampler()},
@@ -4264,21 +4271,32 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &headlights_apply)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             auto* const hl_tex = headlight_shadow_atlas ? headlight_shadow_atlas : depth_image->second.texture;
             auto* const cmp_smp = shadow_compare_sampler ? shadow_compare_sampler : point_sampler();
             const SDL_GPUTextureSamplerBinding composite[]{
                 {scene, point_sampler()},
                 {depth_image->second.texture, point_sampler()},
-                {ao_geometry.output, point_sampler()},
+                {ao_geometry.output, screen_sampler},
                 {hl_tex, cmp_smp},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()}};
+            SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
+        }
+        else if (filter == &ao_geometry)
+        {
+            const bool ssr_surface_valid = use_pbr && ssr_surface_target && ssr_surface_source == source &&
+                ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
+            const SDL_GPUTextureSamplerBinding composite[]{
+                {depth_image->second.texture, point_sampler()},
+                {ssr_surface_valid ? ssr_surface_target : depth_image->second.texture, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
         else if (filter == &contact_apply)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
+            const bool ssr_surface_valid = use_pbr && ssr_surface_target && ssr_surface_source == source &&
+                ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
             auto* const sss_tex = contact_mask ? contact_mask : depth_image->second.texture;
             auto* const csm_tex = sun_shadow_atlas ? sun_shadow_atlas : depth_image->second.texture;
             auto* const player_tex = player_shadow_map ? player_shadow_map : depth_image->second.texture;
@@ -4288,13 +4306,14 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {scene, point_sampler()},
                 {sss_tex, point_sampler()},
                 {depth_image->second.texture, point_sampler()},
-                {ao_geometry.output, point_sampler()},
+                {ao_geometry.output, screen_sampler},
                 {csm_tex, cmp_smp},
                 {player_tex, cmp_smp},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
                 {point_tex, cmp_smp},
-                {fuse_contact_ao ? ao_temporal.output : ao_geometry.output, point_sampler()},
-                {fuse_contact_ssgi ? ssgi_temporal.output : ao_geometry.output, point_sampler()}};
+                {fuse_contact_ao ? ao_temporal.output : ao_geometry.output, screen_sampler},
+                {fuse_contact_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler},
+                {ssr_surface_valid ? ssr_surface_target : ao_geometry.output, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
         else if (filter == &percentile)
@@ -4349,7 +4368,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             sun[1] *= std::copysign(1.f, m[5]);
             sun[2] *= std::copysign(1.f, m[11]);
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             std::array<float, 4> mirror_rect{0, 0, 0, 0};
             if (race_depth && frame_mirror_view.w > 0 && frame_mirror_view.h > 0)
             {
@@ -4387,7 +4406,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const auto& m = current_camera.projection;
             const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             std::array<float, 4> mirror_rect{0, 0, 0, 0};
             if (race_depth && frame_mirror_view.w > 0 && frame_mirror_view.h > 0)
             {
@@ -4410,7 +4429,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             const unsigned lamp_count = (std::min)(frame_headlights.count, max_headlight_cars);
             const unsigned flags = (frame_headlights.has_shadows ? 1u : 0u) |
                                    (pbr_spec_valid ? 2u : 0u) |
@@ -4465,13 +4484,16 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
-                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == width && pbr_spec_height == height;
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
+            const bool ssr_surface_valid = use_pbr && ssr_surface_target && ssr_surface_source == source &&
+                ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
             const unsigned flags = (frame_shadows.has_csm ? 1u : 0u) |
                                    (frame_shadows.has_player ? 2u : 0u) |
                                    (sss_active ? 4u : 0u) |
                                    (pbr_spec_valid ? 8u : 0u) |
                                    (parked ? 16u : 0u) |
-                                   (frame_shadows.has_point ? 32u : 0u);
+                                   (frame_shadows.has_point ? 32u : 0u) |
+                                   (ssr_surface_valid ? 64u : 0u);
             auto sun = depth_image->second.key_light;
             if (sun[3] <= 0 && last_course_key_light[3] > 0 && !frame_shadows.has_point) sun = last_course_key_light;
             const float sun_share = sun[3];
@@ -4537,6 +4559,20 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {float(guest_frame % 65536), 0, 0, 0}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
         }
+        else if (filter == &ao_geometry)
+        {
+            const auto& m = current_camera.projection;
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> texel{1.f / ao_w, 1.f / ao_h, 0, 0};
+            const bool ssr_surface_valid = use_pbr && ssr_surface_target && ssr_surface_source == source &&
+                ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
+            const std::array<float, 4> view_sign{
+                std::copysign(1.f, m[0]), std::copysign(1.f, m[5]), std::copysign(1.f, m[11]),
+                ssr_surface_valid ? 1.f : 0.f};
+            const std::array<std::array<float, 4>, 4> constants{
+                depth_image->second.projection, focal, texel, view_sign};
+            SDL_PushGPUFragmentUniformData(cmd, 0, constants.data(), sizeof(constants));
+        }
         else if (ao_surface || filter == &ssgi_resolve || filter == &ao_resolve)
         {
             const auto& m = current_camera.projection;
@@ -4545,8 +4581,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             std::array<std::array<float, 4>, 3> constants;
             if (filter == &ssgi_resolve)
                 constants = {{{focal[0], focal[1], 1.f, 5.5f}, texel, {focal[2], focal[3], 0, 0}}};
-            else if (filter == &ao_geometry)
-                constants = {depth_image->second.projection, focal, texel};
             else
             {
                 constants = {{{focal[0], focal[1], 1, ao_radius}, {texel[0], texel[1], ao_bent_normals ? 1.f : 0.f, 0}, {focal[2], focal[3], 0, 0}}};

@@ -1,6 +1,16 @@
 Texture2D<float> sceneDepth : register(t0, space2);
+Texture2D<float4> ssrSurface : register(t1, space2);
 SamplerState pointClamp : register(s0, space2);
-cbuffer Settings : register(b0, space3) { float4 clipZW, focalOffset, texel; };
+SamplerState surfacePoint : register(s1, space2);
+cbuffer Settings : register(b0, space3) { float4 clipZW, focalOffset, texel, viewSign; };
+
+float3 decodeOctNormal(float2 e)
+{
+    float3 v = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
 
 float3 surfaceAt(int2 coord, float2 invDepthSize)
 {
@@ -32,6 +42,18 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     int2 c = clamp(int2(position.xy * float2(depthSize) * texel.xy), int2(0, 0), depthSize - 1);
     float3 p = surfaceAt(c, invDepthSize);
     if (p.z <= 0) return float4(0, 0, 0, 1);
+    if (viewSign.w > 0.5)
+    {
+        float4 surf = ssrSurface.Load(int3(c, 0));
+        if (surf.a > 0.001)
+        {
+            float3 V = normalize(-p);
+            float3 n = normalize(decodeOctNormal(surf.rg) * viewSign.xyz);
+            float ndv = dot(n, V);
+            if (ndv < 0.02) n = normalize(n + (0.02 - ndv) * V);
+            return float4(n, 1 - 1 / p.z);
+        }
+    }
     int2 xm = int2(max(c.x - stepPx.x, 0), c.y);
     int2 xp = int2(min(c.x + stepPx.x, depthSize.x - 1), c.y);
     int2 ym = int2(c.x, max(c.y - stepPx.y, 0));

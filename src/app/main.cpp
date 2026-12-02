@@ -174,6 +174,7 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         }
         catch (const std::exception& error)
         {
+            host::capture_fatal_exception_context(error.what());
             xbox_graphics.cancel_draws();
             log << "Xbox execution stopped: " << error.what() << '\n' << std::flush;
             throw;

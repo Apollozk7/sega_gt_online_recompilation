@@ -255,10 +255,14 @@ namespace
 SRWLOCK symbol_lock = SRWLOCK_INIT;
 SRWLOCK context_lock = SRWLOCK_INIT;
 SRWLOCK d3d12_lock = SRWLOCK_INIT;
+SRWLOCK fatal_throw_lock = SRWLOCK_INIT;
 ID3D12Device* registered_d3d12_device = nullptr;
-char d3d12_adapter_info[512]{};
+char d3d12_adapter_info[768]{};
 char d3d12_captured_dred[16384]{};
 bool d3d12_dred_enabled = false;
+void* fatal_throw_frames[62]{};
+unsigned fatal_throw_count = 0;
+DWORD fatal_throw_thread_id = 0;
 char milestones[32][256]{};
 unsigned milestone_count = 0;
 
@@ -371,6 +375,73 @@ void query_d3d12_dred_safe(ID3D12Device* device, char* out, size_t cap)
         append_fmt(out, cap, &pos, "D3D12 DeviceRemovedReason: 0x%08lX (%s)  DRED=%s\n",
                    static_cast<unsigned long>(reason), d3d12_removed_reason_name(reason),
                    d3d12_dred_enabled ? "enabled" : "unavailable");
+
+        // Record live VRAM usage / budget for the active adapter.
+        {
+            const LUID luid = device->GetAdapterLuid();
+            IDXGIFactory4* factory = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4),
+                                             reinterpret_cast<void**>(&factory))) &&
+                factory)
+            {
+                IDXGIAdapter3* adapter3 = nullptr;
+                if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3),
+                                                         reinterpret_cast<void**>(&adapter3))) &&
+                    adapter3)
+                {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO local_mem{};
+                    DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_mem{};
+                    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_mem)) &&
+                        SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal_mem)))
+                    {
+                        append_fmt(out, cap, &pos,
+                                   "VRAM local: %llu / %llu MB  non-local: %llu / %llu MB\n",
+                                   static_cast<unsigned long long>(local_mem.CurrentUsage / (1024 * 1024)),
+                                   static_cast<unsigned long long>(local_mem.Budget / (1024 * 1024)),
+                                   static_cast<unsigned long long>(nonlocal_mem.CurrentUsage / (1024 * 1024)),
+                                   static_cast<unsigned long long>(nonlocal_mem.Budget / (1024 * 1024)));
+                    }
+                    adapter3->Release();
+                }
+                factory->Release();
+            }
+        }
+
+        // Dump recent D3D12 InfoQueue messages when the debug layer is attached.
+        {
+            ID3D12InfoQueue* iq = nullptr;
+            if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12InfoQueue),
+                                                 reinterpret_cast<void**>(&iq))) &&
+                iq)
+            {
+                const UINT64 total = iq->GetNumStoredMessagesAllowedByRetrievalFilter();
+                if (total > 0)
+                {
+                    const UINT64 start = total > 12 ? total - 12 : 0;
+                    append_fmt(out, cap, &pos, "D3D12 InfoQueue (last %llu of %llu):\n",
+                               static_cast<unsigned long long>(total - start),
+                               static_cast<unsigned long long>(total));
+                    char msg_storage[1024];
+                    for (UINT64 i = start; i < total; ++i)
+                    {
+                        SIZE_T len = 0;
+                        if (SUCCEEDED(iq->GetMessage(i, nullptr, &len)) && len > 0 && len <= sizeof(msg_storage))
+                        {
+                            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(msg_storage);
+                            if (SUCCEEDED(iq->GetMessage(i, msg, &len)) && msg->pDescription)
+                            {
+                                append_fmt(out, cap, &pos, "  [%d #%d] %.240s\n",
+                                           static_cast<int>(msg->Severity),
+                                           static_cast<int>(msg->ID),
+                                           msg->pDescription);
+                            }
+                        }
+                    }
+                }
+                iq->Release();
+            }
+        }
+
         if (SUCCEEDED(reason))
         {
             return;
@@ -487,6 +558,7 @@ struct ReportJob
     bool dump_saved = false;
     void* throw_frames[62]{};
     unsigned throw_count = 0;
+    DWORD throw_thread_id = 0;
     char message[65536]{};
     wchar_t path[32768]{};
     wchar_t dump_path[32768]{};
@@ -692,7 +764,17 @@ void detailed_report()
     append_report(describe_frames(frames).c_str());
     if (job.throw_count)
     {
-        append_report("\nOriginal C++ throw site:\n");
+        if (job.throw_thread_id)
+        {
+            char header[96]{};
+            std::snprintf(header, sizeof(header), "\nOriginal C++ throw site (thread %lu):\n",
+                          job.throw_thread_id);
+            append_report(header);
+        }
+        else
+        {
+            append_report("\nOriginal C++ throw site:\n");
+        }
         append_report(describe_frames(captured_frames(job.throw_frames, job.throw_count)).c_str());
     }
     if (job.record.ExceptionCode == EXCEPTION_STACK_OVERFLOW)
@@ -1007,8 +1089,25 @@ void submit_report(EXCEPTION_POINTERS* info, const char* message)
     job.fatal = info != nullptr;
     job.write_ok = true;
     job.dump_saved = false;
-    job.throw_count = !info ? last_throw_count : 0;
-    std::memcpy(job.throw_frames, last_throw_frames, job.throw_count * sizeof(void*));
+    job.throw_count = 0;
+    job.throw_thread_id = 0;
+    if (!info)
+    {
+        AcquireSRWLockShared(&fatal_throw_lock);
+        if (fatal_throw_count > 0)
+        {
+            job.throw_count = fatal_throw_count;
+            job.throw_thread_id = fatal_throw_thread_id;
+            std::memcpy(job.throw_frames, fatal_throw_frames, job.throw_count * sizeof(void*));
+        }
+        ReleaseSRWLockShared(&fatal_throw_lock);
+        if (job.throw_count == 0 && last_throw_count > 0)
+        {
+            job.throw_count = last_throw_count;
+            job.throw_thread_id = GetCurrentThreadId();
+            std::memcpy(job.throw_frames, last_throw_frames, job.throw_count * sizeof(void*));
+        }
+    }
     job.thread_id = GetCurrentThreadId();
     job.thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, job.thread_id);
     GetCurrentThreadStackLimits(&job.stack_low, &job.stack_high);
@@ -1141,12 +1240,20 @@ void set_crash_d3d12_device(void* device)
                     char name[256]{};
                     WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name),
                                         nullptr, nullptr);
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS16 opt16{};
+                    const bool has_gpu_upload = SUCCEEDED(registered_d3d12_device->CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS16, &opt16, sizeof(opt16))) && opt16.GPUUploadHeapSupported;
+                    D3D12_FEATURE_DATA_D3D12_OPTIONS13 opt13{};
+                    const bool has_unrestricted_pitch = SUCCEEDED(registered_d3d12_device->CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS13, &opt13, sizeof(opt13))) && opt13.UnrestrictedBufferTextureCopyPitchSupported;
                     std::snprintf(d3d12_adapter_info, sizeof(d3d12_adapter_info),
                                   "Adapter: %s (VEN_%04X DEV_%04X SUBSYS_%08X REV_%02X)  "
-                                  "Dedicated VRAM: %llu MB  Shared: %llu MB\n",
+                                  "Dedicated VRAM: %llu MB  Shared: %llu MB\n"
+                                  "D3D12 features: GPUUploadHeap=%d UnrestrictedCopyPitch=%d\n",
                                   name, desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision,
                                   static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024 * 1024)),
-                                  static_cast<unsigned long long>(desc.SharedSystemMemory / (1024 * 1024)));
+                                  static_cast<unsigned long long>(desc.SharedSystemMemory / (1024 * 1024)),
+                                  has_gpu_upload ? 1 : 0, has_unrestricted_pitch ? 1 : 0);
                 }
                 adapter->Release();
             }
@@ -1159,7 +1266,7 @@ void set_crash_d3d12_device(void* device)
 void capture_d3d12_diagnostics()
 {
     AcquireSRWLockExclusive(&d3d12_lock);
-    if (registered_d3d12_device)
+    if (registered_d3d12_device && !d3d12_captured_dred[0])
     {
         query_d3d12_dred_safe(registered_d3d12_device, d3d12_captured_dred,
                               sizeof(d3d12_captured_dred));
@@ -1167,8 +1274,42 @@ void capture_d3d12_diagnostics()
     ReleaseSRWLockExclusive(&d3d12_lock);
 }
 
+void capture_fatal_exception_context(const char* detail)
+{
+    AcquireSRWLockExclusive(&fatal_throw_lock);
+    if (fatal_throw_count == 0 && last_throw_count > 0)
+    {
+        fatal_throw_count = last_throw_count;
+        fatal_throw_thread_id = GetCurrentThreadId();
+        std::memcpy(fatal_throw_frames, last_throw_frames, fatal_throw_count * sizeof(void*));
+    }
+    ReleaseSRWLockExclusive(&fatal_throw_lock);
+    if (detail && detail[0])
+    {
+        char msg[224]{};
+        std::snprintf(msg, sizeof(msg), "Fatal exception caught: %.185s", detail);
+        crash_context(msg);
+    }
+    capture_d3d12_diagnostics();
+}
+
 std::string last_throw_stack()
 {
+    void* frames[62]{};
+    unsigned count = 0;
+    AcquireSRWLockShared(&fatal_throw_lock);
+    if (fatal_throw_count > 0)
+    {
+        count = fatal_throw_count;
+        std::memcpy(frames, fatal_throw_frames, count * sizeof(void*));
+    }
+    ReleaseSRWLockShared(&fatal_throw_lock);
+    if (count == 0)
+    {
+        count = last_throw_count;
+        std::memcpy(frames, last_throw_frames, count * sizeof(void*));
+    }
+
     AcquireSRWLockExclusive(&symbol_lock);
 
     struct Unlock
@@ -1179,7 +1320,7 @@ std::string last_throw_stack()
         }
     } unlock;
 
-    return describe_frames(captured_frames(last_throw_frames, last_throw_count));
+    return describe_frames(captured_frames(frames, count));
 }
 
 void set_crash_dialog_enabled(bool enabled)

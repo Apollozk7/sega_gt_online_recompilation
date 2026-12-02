@@ -10,7 +10,8 @@ Texture2D<float4> pbrSpec : register(t6, space2);
 Texture2D<float> pointShadow : register(t7, space2);
 Texture2D<float4> aoVisibility : register(t8, space2);
 Texture2D<float4> ssgiBounce : register(t9, space2);
-StructuredBuffer<float4> stageIbl : register(t10, space2);
+Texture2D<float4> ssrSurface : register(t10, space2);
+StructuredBuffer<float4> stageIbl : register(t11, space2);
 SamplerState colorSampler : register(s0, space2);
 SamplerState aoSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
@@ -21,6 +22,7 @@ SamplerState specSampler : register(s6, space2);
 SamplerComparisonState pointShadowSampler : register(s7, space2);
 SamplerState aoVisSampler : register(s8, space2);
 SamplerState ssgiSampler : register(s9, space2);
+SamplerState ssrSurfaceSampler : register(s10, space2);
 #else
 Texture2D<float4> visibility : register(t1, space2);
 Texture2D<float> sceneDepth : register(t2, space2);
@@ -209,28 +211,45 @@ bool sunCascadeCoords(float3 worldPos, int cascade, out float2 uv, out float dep
     return all(uv > 0.01) && all(uv < 0.99) && depth > 0.002 && depth < 0.998;
 }
 
-float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cascade, bool isParked, float ca, float sa, float pixelWorld)
+float3 decodeOctNormal(float2 e)
+{
+    float3 v = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+
+float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cascade, bool isParked, float ca, float sa, float pixelWorld)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
     float texel = sunRight.w;
     float worldTexel = 2.0 * texel / origin.w;
+    float slope = saturate(1.0 - max(NdotL, 0.0));
+    float3 sunToward = -sunForward.xyz;
+    // Blend bias direction smoothly from surface normal (NdotL > 0) to sun-toward (NdotL <= 0)
+    // so grazing and slightly back-tilted unlit rock facets never push behind their own shadow depth.
+    float sunAlign = smoothstep(-0.05, 0.25, NdotL);
+    float3 biasDir = normalize(lerp(sunToward, worldNormal, sunAlign));
+    float tanSlope = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(abs(NdotL), 0.16), 5.5);
     float normalBias;
     float bias;
     if (cascade >= 2)
     {
-        // Scale distant cascade bias with the render-depth pixel footprint (especially under
-        // upscalers like DLSS/FSR) so grazing faraway mountains never self-shadow and flicker.
-        float farStep = max(worldTexel, pixelWorld * 0.85);
-        normalBias = min(farStep * (2.4 + 4.5 * slope), cascade == 2 ? 1.5 : 3.5);
-        bias = max(0.00025, farStep * (1.35 + 2.8 * slope) * depthRange.y);
+        // Scale distant cascade bias with the active render pixel footprint (especially under
+        // upscalers like DLSS/FSR) and grazing slope so distant mountains never self-shadow or tremble.
+        float farStep = max(worldTexel, pixelWorld * 0.90);
+        normalBias = min(farStep * (2.6 + 4.8 * slope), cascade == 2 ? 1.8 : 4.2);
+        float pcfSlopeZ = farStep * (1.5 + 1.35 * tanSlope);
+        bias = max(0.00030, min(pcfSlopeZ, cascade == 2 ? 2.6 : 5.5) * depthRange.y);
     }
     else
     {
         normalBias = min(max(worldTexel * (1.8 + 3.2 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), 0.35);
-        bias = max(isParked ? 0.00045 : 0.00018, worldTexel * (0.75 + 1.5 * slope) * depthRange.y);
+        float nearSlopeZ = worldTexel * (0.80 + 0.95 * tanSlope);
+        bias = max(isParked ? 0.00045 : 0.00018, min(nearSlopeZ, 0.45) * depthRange.y);
     }
-    float3 biasedPos = worldPos + worldNormal * normalBias;
+    float3 biasedPos = worldPos + biasDir * normalBias;
     float3 rel = biasedPos - origin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
@@ -244,9 +263,11 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
 
     // Distant cascades (52..460m) have sub-pixel penumbrae; rotated 4-tap PCF matches PCSS
     // visually while eliminating blocker search and extra atlas fetches per distant pixel.
+    // Tighten PCF spread on steep grazing faces so taps stay on the receiver plane.
     [branch] if (cascade >= 2)
     {
-        float farRadius = (cascade == 2 ? 2.0 : 2.8) * texel;
+        float baseFarRadius = (cascade == 2 ? 2.0 : 2.6) * texel;
+        float farRadius = lerp(baseFarRadius, 0.85 * texel, slope * slope);
         float vis = 0.0;
         [unroll] for (int j = 0; j < 4; ++j)
         {
@@ -256,28 +277,30 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
         return vis * 0.25;
     }
 
-    uint width, height;
-    sunShadow.GetDimensions(width, height);
-    float2 atlasDim = float2(width, height);
-    int2 atlasMax = int2(width - 1, height - 1);
+    float atlasSize = 2.0 / texel;
+    float2 atlasDim = float2(atlasSize, atlasSize);
+    int2 atlasMax = int2(int(atlasSize + 0.5) - 1, int(atlasSize + 0.5) - 1);
     float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.08, texel * 1.5, 8.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
+    float maxBlocker = 0.0;
     int2 centerPx = min(int2(sunAtlasUV(clamp(uv, halfTexel, maxTexel), cascade) * atlasDim), atlasMax);
     float centerTap = sunShadow.Load(int3(centerPx, 0));
     if (centerTap < reference)
     {
         blockerDepth += centerTap;
+        maxBlocker = max(maxBlocker, centerTap);
         blockers += 1.0;
     }
-    [unroll] for (int i = 0; i < 6; ++i)
+    [unroll] for (int i = 0; i < 4; ++i)
     {
-        float2 q = clamp(uv + rotVogel(kVogel6[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel8[i * 2 + 1], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = min(int2(sunAtlasUV(q, cascade) * atlasDim), atlasMax);
         float tap = sunShadow.Load(int3(px, 0));
         if (tap < reference)
         {
             blockerDepth += tap;
+            maxBlocker = max(maxBlocker, tap);
             blockers += 1.0;
         }
     }
@@ -290,25 +313,39 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float slope, int cas
     }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.30, blockers * (1.0 / 7.0));
+    float blockerRamp = smoothstep(0.0, 0.30, blockers * 0.2);
     float separation = max(0.0, (depth - avgBlocker) / depthRange.y);
     float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 10.0 * texel);
+    if (blockers >= 5.0 && maxBlocker < reference - bias * 2.0 && radius <= searchRadius * 0.65)
+        return 0.0;
     float vis = 0.0;
-    [unroll] for (int j = 0; j < 10; ++j)
+    [branch] if (cascade == 0)
     {
-        float2 q = clamp(uv + rotVogel(kVogel10[j], ca, sa) * radius, halfTexel, maxTexel);
+        [unroll] for (int j = 0; j < 8; ++j)
+        {
+            float2 q = clamp(uv + rotVogel(kVogel8[j], ca, sa) * radius, halfTexel, maxTexel);
+            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
+        }
+        return vis * 0.125;
+    }
+    [unroll] for (int j = 0; j < 6; ++j)
+    {
+        float2 q = clamp(uv + rotVogel(kVogel6[j], ca, sa) * radius, halfTexel, maxTexel);
         vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
     }
-    return vis * 0.1;
+    return vis * (1.0 / 6.0);
 }
 
-float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float ca, float sa)
+float samplePlayerShadow(float3 worldPos, float3 worldNormal, float NdotL, float ca, float sa)
 {
     if (playerDepthRange.w <= 0.0) return 1.0;
     float texel = playerDepthRange.z;
     float worldTexel = 2.0 * texel / playerOrigin.w;
+    float slope = saturate(1.0 - max(NdotL, 0.0));
+    float3 sunToward = -sunForward.xyz;
+    float3 biasDir = normalize(lerp(sunToward, worldNormal, smoothstep(-0.05, 0.25, NdotL)));
     float normalBias = min(worldTexel * (1.4 + 2.8 * slope), 0.12);
-    float3 biasedPos = worldPos + worldNormal * normalBias;
+    float3 biasedPos = worldPos + biasDir * normalBias;
     float3 rel = biasedPos - playerOrigin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * playerOrigin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - playerDepthRange.x) * playerDepthRange.y;
@@ -319,13 +356,13 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     float reference = depth - bias;
     float angularRadius = sunUp.w;
 
-    uint width, height;
-    playerShadow.GetDimensions(width, height);
-    float2 mapDim = float2(width, height);
-    int2 mapMax = int2(width - 1, height - 1);
+    float mapSize = 1.0 / texel;
+    float2 mapDim = float2(mapSize, mapSize);
+    int2 mapMax = int2(int(mapSize + 0.5) - 1, int(mapSize + 0.5) - 1);
     float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.12, texel * 1.5, 12.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
+    float maxBlocker = 0.0;
     float halfTexel = 0.5 * texel;
     float maxTexel = 1.0 - halfTexel;
     int2 centerPx = min(int2(clamp(uv, halfTexel, maxTexel) * mapDim), mapMax);
@@ -333,16 +370,18 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     if (centerTap < reference)
     {
         blockerDepth += centerTap;
+        maxBlocker = max(maxBlocker, centerTap);
         blockers += 1.0;
     }
-    [unroll] for (int i = 0; i < 6; ++i)
+    [unroll] for (int i = 0; i < 4; ++i)
     {
-        float2 q = clamp(uv + rotVogel(kVogel6[i], ca, sa) * searchRadius, halfTexel, maxTexel);
+        float2 q = clamp(uv + rotVogel(kVogel8[i * 2 + 1], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = min(int2(q * mapDim), mapMax);
         float tap = playerShadow.Load(int3(px, 0));
         if (tap < reference)
         {
             blockerDepth += tap;
+            maxBlocker = max(maxBlocker, tap);
             blockers += 1.0;
         }
     }
@@ -355,16 +394,19 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float slope, float
     }
 
     float avgBlocker = blockerDepth / blockers;
-    float blockerRamp = smoothstep(0.0, 0.25, blockers * (1.0 / 7.0));
+    float blockerRamp = smoothstep(0.0, 0.25, blockers * 0.2);
     float separation = max(0.0, (depth - avgBlocker) / playerDepthRange.y);
     float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 14.0 * texel);
     float vis = 0.0;
-    [unroll] for (int j = 0; j < 10; ++j)
+    if (!(blockers >= 5.0 && maxBlocker < reference - bias * 2.0 && radius <= searchRadius * 0.65))
     {
-        float2 q = clamp(uv + rotVogel(kVogel10[j], ca, sa) * radius, halfTexel, maxTexel);
-        vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, reference);
+        [unroll] for (int j = 0; j < 8; ++j)
+        {
+            float2 q = clamp(uv + rotVogel(kVogel8[j], ca, sa) * radius, halfTexel, maxTexel);
+            vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, reference);
+        }
+        vis *= 0.125;
     }
-    vis *= 0.1;
     float2 edge = min(uv, 1.0 - uv);
     float borderFade = smoothstep(0.0, 0.03, min(edge.x, edge.y));
     return lerp(1.0, vis, borderFade);
@@ -620,8 +662,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             if (doAo)
             {
                 float4 vis = aoVisibility.Load(int3(q, 0));
-                float bentLen = length(vis.yzw);
-                float3 tapBent = (all(isfinite(vis.yzw)) && bentLen > 0.5) ? (vis.yzw / bentLen) : surface.xyz;
+                float bentLenSq = dot(vis.yzw, vis.yzw);
+                bool bentOk = all(isfinite(vis.yzw)) && bentLenSq > 0.25;
+                float3 tapBent = bentOk ? (vis.yzw * rsqrt(bentLenSq)) : surface.xyz;
                 if (dz < bestDepthDiff)
                 {
                     bestDepthDiff = dz;
@@ -629,21 +672,24 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                     bestBent = tapBent;
                 }
                 aoSum += w * vis.x;
-                if (all(isfinite(vis.yzw)) && bentLen > 0.5) bentSum += w * tapBent;
+                if (bentOk) bentSum += w * tapBent;
             }
             if (doSsgi && surface.w < 0.999999 && dot(surface.xyz, surface.xyz) >= 0.5)
             {
-                float4 light = ssgiBounce.Load(int3(q, 0));
-                if (light.a > 0.001)
+                float ws = bil * saturate(1.0 - planeDist * invSsgiPlaneDen) * saturate(1.0 - dz * invSsgiDepthDen);
+                if (ws > 0.001 || dz < bestSsgiDepthDiff)
                 {
-                    if (dz < bestSsgiDepthDiff)
+                    float4 light = ssgiBounce.Load(int3(q, 0));
+                    if (light.a > 0.001)
                     {
-                        bestSsgiDepthDiff = dz;
-                        bestSsgiLight = light.rgb;
+                        if (dz < bestSsgiDepthDiff)
+                        {
+                            bestSsgiDepthDiff = dz;
+                            bestSsgiLight = light.rgb;
+                        }
+                        ssgiIncident += ws * light.rgb;
+                        ssgiWeight += ws;
                     }
-                    float ws = bil * saturate(1.0 - planeDist * invSsgiPlaneDen) * saturate(1.0 - dz * invSsgiDepthDen);
-                    ssgiIncident += ws * light.rgb;
-                    ssgiWeight += ws;
                 }
             }
         }
@@ -664,7 +710,20 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
     }
     N = normalize(N);
-    if (dot(N, V) < 0.0) N = -N;
+    bool hasSsrSurface = (flags & 64u) != 0u;
+    bool isLitSmooth = false;
+    if (hasSsrSurface)
+    {
+        float4 smoothSurf = ssrSurface.SampleLevel(ssrSurfaceSampler, uv, 0);
+        if (smoothSurf.a > 0.001)
+        {
+            N = normalize(decodeOctNormal(smoothSurf.rg) * viewSign.xyz);
+            float ndv = dot(N, V);
+            if (ndv < 0.02) N = normalize(N + (0.02 - ndv) * V);
+            isLitSmooth = true;
+        }
+    }
+    if (!isLitSmooth && dot(N, V) < 0.0) N = -N;
 
     if (doAo && aoValid)
     {
@@ -696,7 +755,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
         float3 L_view = dot(sunLightView.xyz, sunLightView.xyz) > 1e-4 ? normalize(sunLightView.xyz) : float3(0, 1, 0);
         float NdotL = dot(N, L_view);
-        float dirFacing = hasDir ? smoothstep(0.0, 0.16, NdotL) : 0.0;
+        float litFacing = hasDir ? smoothstep(0.0, 0.16, NdotL) : 0.0;
+        // Lit surfaces (cars, lit props) already fall to ambient at NdotL <= 0 via dynamic dot(N, L),
+        // so cast shadows fade across the terminator. Unlit baked course terrain (mountains, cliffs,
+        // walls) has no dynamic dot(N, L) darkening: gating cast CSM shadows by NdotL punches bright
+        // lit triangles through shadows whenever faceted rock geometry tilts past NdotL = 0.
+        float dirFacing = isLitSmooth ? litFacing : (hasDir ? 1.0 : 0.0);
 
         float3 toPoint = pointLightPos.xyz - worldPos;
         float ptDist = length(toPoint);
@@ -716,11 +780,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float dirVis = 1.0;
             if (dirFacing > 0.001)
             {
-                if (hasSSS)
+                if (hasSSS && litFacing > 0.001)
                 {
                     float2 screenEdge = min(uv, 1.0 - uv);
                     float edgeFade = smoothstep(0.0, 0.06, min(screenEdge.x, screenEdge.y));
-                    float sssFade = smoothstep(32.0, 14.0, eyeZ) * edgeFade * saturate(sunLightView.w);
+                    float sssFade = smoothstep(32.0, 14.0, eyeZ) * edgeFade * saturate(sunLightView.w) * litFacing;
                     sssVis = lerp(1.0, saturate(sssVis), sssFade);
                 }
                 else
@@ -733,8 +797,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 }
                 else
                 {
-                    float slope = saturate(1.0 - max(NdotL, 0.0));
-                    float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, slope, ca, sa) : 1.0;
+                    float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, NdotL, ca, sa) : 1.0;
                     if (playerVis <= 0.001)
                     {
                         dirVis = 0.0;
@@ -746,7 +809,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                         {
                             uint depthW, depthH;
                             sceneDepth.GetDimensions(depthW, depthH);
-                            float pixelWorld = (2.0 * eyeZ) / max(focalOffset.y * float(depthH), 1.0);
+                            float renderH = min(float(depthH), max(options.z * options.w, 1.0));
+                            float pixelWorld = (2.0 * eyeZ) / max(focalOffset.y * renderH, 1.0);
                             int chosen = -1;
                             float2 chosenUV = 0.0;
                             float chosenDepth = 0.0;
@@ -763,7 +827,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                             }
                             if (chosen >= 0)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, slope, chosen, isParked, ca, sa, pixelWorld);
+                                csmVis = sampleSunCascade(worldPos, worldNormal, NdotL, chosen, isParked, ca, sa, pixelWorld);
                                 float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
                                 float blend = smoothstep(0.82, 0.96, maxCoord);
                                 [branch] if (blend > 0.001)
@@ -774,7 +838,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                                         float2 nextUV;
                                         float nextDepth;
                                         if (sunCascadeCoords(worldPos, chosen + 1, nextUV, nextDepth))
-                                            vNext = sampleSunCascade(worldPos, worldNormal, slope, chosen + 1, isParked, ca, sa, pixelWorld);
+                                            vNext = sampleSunCascade(worldPos, worldNormal, NdotL, chosen + 1, isParked, ca, sa, pixelWorld);
                                     }
                                     csmVis = lerp(csmVis, vNext, blend);
                                 }
@@ -864,10 +928,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float NoV = max(dot(N, V), 0.001);
             float3 R = reflect(-V, N);
 
-            StageIblData ibl = loadStageIbl(stageIbl);
-            float groundLuma = dot(ibl.skyGround, float3(0.2126, 0.7152, 0.0722));
-            float skyLuma = max(ibl.skyLuma, ibl.horizonLuma);
-            float hemiFloor = stageIblValid(ibl) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
+            float4 iblS0 = stageIbl[0];
+            float4 iblS1 = stageIbl[1];
+            float4 iblS3 = stageIbl[3];
+            uint iblFlags = uint(stageIbl[7].w + 0.5);
+            float groundLuma = dot(max(iblS3.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+            float skyLuma = max(max(iblS0.a, 0.0), max(iblS1.a, 0.0));
+            float hemiFloor = ((iblFlags & 1u) != 0u) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
             float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
             float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));
             float bentDiffShift = bentEnabled ? clamp(hemiB / max(hemiN, 0.12), 0.50, 1.0) : 1.0;
@@ -1073,7 +1140,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     if (dot(N, N) < 1e-4) return color;
     N = normalize(N);
-    if (dot(N, V) < 0) N = -N;
+    float ndvAo = dot(N, V);
+    if (ndvAo < 0.02) N = normalize(N + (0.02 - ndvAo) * V);
     B = (all(isfinite(B)) && dot(B, B) > 1e-4) ? normalize(B) : N;
     if (dot(B, N) <= 0) B = N;
 

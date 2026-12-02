@@ -614,6 +614,20 @@ void XboxGraphics::release_interpolation_resources()
         SDL_ReleaseGPUTexture(device, interp.depth_surface);
         interp.depth_surface = nullptr;
     }
+    if (interp.dlss_scene_color)
+    {
+        target_scales.erase(interp.dlss_scene_color);
+        hdr_surfaces.erase(interp.dlss_scene_color);
+        SDL_ReleaseGPUTexture(device, interp.dlss_scene_color);
+        interp.dlss_scene_color = nullptr;
+    }
+    if (interp.dlss_scene_depth)
+    {
+        target_scales.erase(interp.dlss_scene_depth);
+        SDL_ReleaseGPUTexture(device, interp.dlss_scene_depth);
+        interp.dlss_scene_depth = nullptr;
+    }
+    interp.dlss_scene_w = interp.dlss_scene_h = 0;
     for (auto& kv : interp.mirror_targets)
     {
         if (kv.second.texture)
@@ -912,9 +926,18 @@ SDL_GPUTexture* XboxGraphics::replay_target_for(SDL_GPUTexture* guest_tex, bool 
         {
             if (kv.second == guest_tex)
             {
+                const uint32_t fmt_tag = kv.first[1];
                 const uint32_t ext = kv.first[2];
-                actual_w = ((ext & 0xfffu) + 1u) * actual_scale;
-                actual_h = (((ext >> 12) & 0xfffu) + 1u) * actual_scale;
+                if (fmt_tag == 5u)
+                {
+                    actual_w = 1u << ((ext >> 20) & 15u);
+                    actual_h = 1u << ((ext >> 24) & 15u);
+                }
+                else
+                {
+                    actual_w = ((ext & 0xfffu) + 1u) * actual_scale;
+                    actual_h = (((ext >> 12) & 0xfffu) + 1u) * actual_scale;
+                }
                 break;
             }
         }
@@ -1281,6 +1304,9 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         bool saved_mirror_active;
         SDL_GPUTexture* saved_mirror_dest;
         SDL_GPUTexture* saved_mirror_dest_depth;
+        SDL_GPUTexture* saved_dlss_scene_color;
+        SDL_GPUTexture* saved_dlss_scene_depth;
+        unsigned saved_dlss_guest_w, saved_dlss_guest_h, saved_dlss_scene_w, saved_dlss_scene_h;
 
         explicit ReplayStateGuard(XboxGraphics& graphics)
             : g(graphics),
@@ -1336,9 +1362,19 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
               saved_exposure_cut_pending(graphics.exposure_cut_pending),
               saved_mirror_active(graphics.mirror_active),
               saved_mirror_dest(graphics.mirror_destination),
-              saved_mirror_dest_depth(graphics.mirror_destination_depth)
+              saved_mirror_dest_depth(graphics.mirror_destination_depth),
+              saved_dlss_scene_color(graphics.active_dlss_scene_color),
+              saved_dlss_scene_depth(graphics.active_dlss_scene_depth),
+              saved_dlss_guest_w(graphics.active_dlss_guest_w),
+              saved_dlss_guest_h(graphics.active_dlss_guest_h),
+              saved_dlss_scene_w(graphics.active_dlss_scene_w),
+              saved_dlss_scene_h(graphics.active_dlss_scene_h)
         {
             g.interp.replaying = true;
+            g.active_dlss_scene_color = nullptr;
+            g.active_dlss_scene_depth = nullptr;
+            g.active_dlss_guest_w = g.active_dlss_guest_h = 0;
+            g.active_dlss_scene_w = g.active_dlss_scene_h = 0;
             g.shadow_casters.clear();
             g.scene_depths.clear();
             g.filtered_scene_source = nullptr;
@@ -1409,6 +1445,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.mirror_active = saved_mirror_active;
             g.mirror_destination = saved_mirror_dest;
             g.mirror_destination_depth = saved_mirror_dest_depth;
+            g.active_dlss_scene_color = saved_dlss_scene_color;
+            g.active_dlss_scene_depth = saved_dlss_scene_depth;
+            g.active_dlss_guest_w = saved_dlss_guest_w;
+            g.active_dlss_guest_h = saved_dlss_guest_h;
+            g.active_dlss_scene_w = saved_dlss_scene_w;
+            g.active_dlss_scene_h = saved_dlss_scene_h;
             g.interp.replaying = false;
         }
     } guard(*this);
@@ -1571,6 +1613,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
     // 3. Advance temporal upscaler Halton jitter once per presented sub-frame.
     bool apply_jitter = false;
+    bool dlss_scene_active = false;
+    SDL_GPUTexture* dlss_guest_color = nullptr;
+    SDL_GPUTexture* dlss_guest_depth = nullptr;
+    unsigned dlss_full_w = 0, dlss_full_h = 0;
+    unsigned dlss_rw = 0, dlss_rh = 0;
     if (have_cam && use_mirror && temporal_provider != "off")
     {
         const unsigned target_w = unsigned(rec.curr_camera.width) * render_scale;
@@ -1587,6 +1634,97 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             apply_jitter = temporal->active();
         }
     }
+    // Render the 3D scene and its auxiliary MRTs directly at the temporal upscaler's
+    // render resolution (e.g. 1067x960 for DLSS Ultra Performance) instead of 5x native.
+    // The HUD still composites afterward at full native display resolution.
+    if (apply_jitter && !check_geometry && rec.filters.size() == 1 &&
+        rec.filters[0].has_depth && !rec.filters[0].parked &&
+        rec.filters[0].source && rec.filters[0].depth_texture &&
+        rec.filters[0].source != rec.present_surface)
+    {
+        const unsigned gw = rec.filters[0].width;
+        const unsigned gh = rec.filters[0].height;
+        const unsigned fw = gw * render_scale;
+        const unsigned fh = gh * render_scale;
+        const unsigned rw = unsigned(temporal->render_width());
+        const unsigned rh = unsigned(temporal->render_height());
+        if (gw && gh && rw && rh && (rw < fw || rh < fh))
+        {
+            if (!interp.dlss_scene_color || !interp.dlss_scene_depth ||
+                interp.dlss_scene_w != rw || interp.dlss_scene_h != rh ||
+                interp.dlss_color_format != rgba_target_format ||
+                interp.dlss_depth_format != display_depth_format)
+            {
+                if (interp.dlss_scene_color)
+                {
+                    target_scales.erase(interp.dlss_scene_color);
+                    hdr_surfaces.erase(interp.dlss_scene_color);
+                    SDL_ReleaseGPUTexture(device, interp.dlss_scene_color);
+                    interp.dlss_scene_color = nullptr;
+                }
+                if (interp.dlss_scene_depth)
+                {
+                    target_scales.erase(interp.dlss_scene_depth);
+                    SDL_ReleaseGPUTexture(device, interp.dlss_scene_depth);
+                    interp.dlss_scene_depth = nullptr;
+                }
+                SDL_GPUTextureCreateInfo cdesc{};
+                cdesc.type = SDL_GPU_TEXTURETYPE_2D;
+                cdesc.format = rgba_target_format;
+                cdesc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                cdesc.width = rw;
+                cdesc.height = rh;
+                cdesc.layer_count_or_depth = cdesc.num_levels = 1;
+                interp.dlss_scene_color = SDL_CreateGPUTexture(device, &cdesc);
+                if (!interp.dlss_scene_color)
+                    throw std::runtime_error(SDL_GetError());
+                SDL_GPUTextureCreateInfo ddesc{};
+                ddesc.type = SDL_GPU_TEXTURETYPE_2D;
+                ddesc.format = display_depth_format;
+                ddesc.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                ddesc.width = rw;
+                ddesc.height = rh;
+                ddesc.layer_count_or_depth = ddesc.num_levels = 1;
+                interp.dlss_scene_depth = SDL_CreateGPUTexture(device, &ddesc);
+                if (!interp.dlss_scene_depth)
+                    throw std::runtime_error(SDL_GetError());
+                interp.dlss_scene_w = rw;
+                interp.dlss_scene_h = rh;
+                interp.dlss_color_format = rgba_target_format;
+                interp.dlss_depth_format = display_depth_format;
+            }
+            target_scales[interp.dlss_scene_color] = render_scale;
+            target_scales[interp.dlss_scene_depth] = render_scale;
+            if (hdr_output)
+                hdr_surfaces.insert(interp.dlss_scene_color);
+            else
+                hdr_surfaces.erase(interp.dlss_scene_color);
+            dlss_scene_active = true;
+            dlss_guest_color = rec.filters[0].source;
+            dlss_guest_depth = rec.filters[0].depth_texture;
+            dlss_full_w = fw;
+            dlss_full_h = fh;
+            dlss_rw = rw;
+            dlss_rh = rh;
+            active_dlss_scene_color = interp.dlss_scene_color;
+            active_dlss_scene_depth = interp.dlss_scene_depth;
+            active_dlss_guest_w = gw;
+            active_dlss_guest_h = gh;
+            active_dlss_scene_w = rw;
+            active_dlss_scene_h = rh;
+        }
+    }
+    const auto scale_dlss_rect = [&](SDL_Rect r) -> SDL_Rect {
+        if (!dlss_full_w || !dlss_full_h || !dlss_rw || !dlss_rh)
+            return r;
+        const double sx = double(dlss_rw) / double(dlss_full_w);
+        const double sy = double(dlss_rh) / double(dlss_full_h);
+        const int x0 = std::clamp(int(std::floor(double(r.x) * sx)), 0, int(dlss_rw));
+        const int y0 = std::clamp(int(std::floor(double(r.y) * sy)), 0, int(dlss_rh));
+        const int x1 = std::clamp(int(std::ceil(double(r.x + r.w) * sx)), x0, int(dlss_rw));
+        const int y1 = std::clamp(int(std::ceil(double(r.y + r.h) * sy)), y0, int(dlss_rh));
+        return {x0, y0, x1 - x0, y1 - y0};
+    };
 
     // 4. Re-transform stage lighting and headlights for V(t).
     stage_lighting = rec.stage_lighting;
@@ -1756,13 +1894,62 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     // Track per-draw previous sub-frame UV rows for exact sub-frame motion vectors.
     const bool same_rec = (interp.last_subframe_recording_frame == rec.guest_frame &&
                            interp.last_subframe_valid.size() == rec.draws.size());
-    std::vector<std::array<float, 4>> next_uv0(rec.draws.size());
-    std::vector<std::array<float, 4>> next_uv1(rec.draws.size());
-    std::vector<std::array<float, 4>> next_w(rec.draws.size());
-    std::vector<uint8_t> next_valid(rec.draws.size(), 0);
+    static thread_local std::vector<std::array<float, 4>> next_uv0;
+    static thread_local std::vector<std::array<float, 4>> next_uv1;
+    static thread_local std::vector<std::array<float, 4>> next_w;
+    static thread_local std::vector<uint8_t> next_valid;
+    next_uv0.resize(rec.draws.size());
+    next_uv1.resize(rec.draws.size());
+    next_w.resize(rec.draws.size());
+    next_valid.assign(rec.draws.size(), 0);
 
     // Track which guest offscreen textures have been written during this replay so samplers remap cleanly.
-    std::unordered_map<SDL_GPUTexture*, SDL_GPUTexture*> written_target_map;
+    // Typically only 2-6 textures are written per frame; a flat inline table avoids per-draw hash lookups.
+    struct FlatTargetMap
+    {
+        std::array<std::pair<SDL_GPUTexture*, SDL_GPUTexture*>, 16> entries{};
+        size_t count = 0;
+        std::unordered_map<SDL_GPUTexture*, SDL_GPUTexture*> overflow;
+
+        void set(SDL_GPUTexture* key, SDL_GPUTexture* val)
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (entries[i].first == key)
+                {
+                    entries[i].second = val;
+                    return;
+                }
+            }
+            if (count < entries.size())
+                entries[count++] = {key, val};
+            else
+                overflow[key] = val;
+        }
+
+        SDL_GPUTexture* find(SDL_GPUTexture* key) const
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (entries[i].first == key)
+                    return entries[i].second;
+            }
+            if (!overflow.empty())
+            {
+                const auto it = overflow.find(key);
+                if (it != overflow.end())
+                    return it->second;
+            }
+            return nullptr;
+        }
+    } written_target_map;
+    SDL_GPUTexture* cached_op_color = nullptr;
+    SDL_GPUTexture* cached_r_color = nullptr;
+    SDL_GPUTextureFormat cached_op_color_fmt = SDL_GPU_TEXTUREFORMAT_INVALID;
+    unsigned cached_op_color_scale = 0;
+    SDL_GPUTexture* cached_op_depth = nullptr;
+    SDL_GPUTexture* cached_r_depth = nullptr;
+    unsigned cached_op_depth_scale = 0;
     bool aux_baseline_cleared = false;
     bool aux_pbr_spec_cleared = false;
     bool aux_velocity_cleared = false;
@@ -1817,8 +2004,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         return (z24 << 8) | stencil;
     };
     const XMMATRIX curr_proj980_m = have_cam ? load_row_matrix(rec.curr_camera.proj980) : XMMatrixIdentity();
-    std::vector<uint8_t> vc_scratch;
-    vc_scratch.reserve(4096);
+    static thread_local std::vector<uint8_t> vc_scratch;
+    if (vc_scratch.capacity() < 4096) vc_scratch.reserve(4096);
     for (const auto& op_ref : rec.ops)
     {
         switch (op_ref.kind)
@@ -1828,12 +2015,17 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             const auto& op = rec.clears[op_ref.index];
             finish_mirror();
             submit_draws();
-            SDL_GPUTexture* r_color = replay_target_for(op.color_target, false, op.color_format, 0, 0, 0);
-            SDL_GPUTexture* r_depth = replay_target_for(op.depth_target, true, op.depth_format, 0, 0, 0);
+            const bool clear_dlss_color = dlss_scene_active && op.color_target == dlss_guest_color;
+            const bool clear_dlss_depth = dlss_scene_active && op.depth_target == dlss_guest_depth &&
+                (!op.color_target || op.color_target == dlss_guest_color);
+            SDL_GPUTexture* r_color = clear_dlss_color ? interp.dlss_scene_color
+                : replay_target_for(op.color_target, false, op.color_format, 0, 0, 0);
+            SDL_GPUTexture* r_depth = clear_dlss_depth ? interp.dlss_scene_depth
+                : replay_target_for(op.depth_target, true, op.depth_format, 0, 0, 0);
             if (op.color_target && r_color)
-                written_target_map[op.color_target] = r_color;
-            if (op.depth_target && r_depth)
-                written_target_map[op.depth_target] = r_depth;
+                written_target_map.set(op.color_target, r_color);
+            if (op.depth_target && r_depth && !clear_dlss_depth)
+                written_target_map.set(op.depth_target, r_depth);
 
             if (op.clears_scene)
             {
@@ -1901,8 +2093,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         {
             const auto& op = rec.mirror_begins[op_ref.index];
             submit_draws();
-            color_target = replay_target_for(op.dest_color, false, op.color_format, 0, 0, 0);
-            depth_target = replay_target_for(op.dest_depth, true, op.depth_format, 0, 0, 0);
+            const bool mirror_dlss = dlss_scene_active && op.dest_color == dlss_guest_color;
+            color_target = mirror_dlss ? interp.dlss_scene_color
+                : replay_target_for(op.dest_color, false, op.color_format, 0, 0, 0);
+            depth_target = (mirror_dlss && op.dest_depth == dlss_guest_depth) ? interp.dlss_scene_depth
+                : replay_target_for(op.dest_depth, true, op.depth_format, 0, 0, 0);
             color_format = op.color_format;
             depth_format = op.depth_format;
             mirror_view = op.mirror_view;
@@ -1929,20 +2124,61 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             const uint32_t draw_idx = op_ref.index;
             const auto& op = rec.draws[draw_idx];
 
-            SDL_GPUTexture* r_color = op.is_mirror ? mirror_color
-                : replay_target_for(op.color_target, false, op.color_format, 0, 0, op.target_scale);
-            SDL_GPUTexture* r_depth = op.is_mirror ? mirror_depth
-                : replay_target_for(op.depth_target, true, display_depth_format, 0, 0, op.target_scale);
-            if (!op.is_mirror && op.color_target && r_color)
-                written_target_map[op.color_target] = r_color;
-            if (!op.is_mirror && op.depth_target && r_depth)
-                written_target_map[op.depth_target] = r_depth;
+            SDL_GPUTexture* r_color = nullptr;
+            const bool draw_dlss_scaled = dlss_scene_active && !op.is_mirror && op.color_target == dlss_guest_color;
+            if (op.is_mirror)
+            {
+                r_color = mirror_color;
+            }
+            else if (draw_dlss_scaled)
+            {
+                r_color = interp.dlss_scene_color;
+                written_target_map.set(op.color_target, r_color);
+            }
+            else if (op.color_target == cached_op_color && op.color_format == cached_op_color_fmt && op.target_scale == cached_op_color_scale)
+            {
+                r_color = cached_r_color;
+            }
+            else
+            {
+                r_color = replay_target_for(op.color_target, false, op.color_format, 0, 0, op.target_scale);
+                cached_op_color = op.color_target;
+                cached_op_color_fmt = op.color_format;
+                cached_op_color_scale = op.target_scale;
+                cached_r_color = r_color;
+                if (op.color_target && r_color)
+                    written_target_map.set(op.color_target, r_color);
+            }
+            SDL_GPUTexture* r_depth = nullptr;
+            if (op.is_mirror)
+            {
+                r_depth = mirror_depth;
+            }
+            else if (draw_dlss_scaled && op.depth_target == dlss_guest_depth)
+            {
+                r_depth = interp.dlss_scene_depth;
+            }
+            else if (op.depth_target == cached_op_depth && op.target_scale == cached_op_depth_scale)
+            {
+                r_depth = cached_r_depth;
+            }
+            else
+            {
+                r_depth = replay_target_for(op.depth_target, true, display_depth_format, 0, 0, op.target_scale);
+                cached_op_depth = op.depth_target;
+                cached_op_depth_scale = op.target_scale;
+                cached_r_depth = r_depth;
+                if (op.depth_target && r_depth)
+                    written_target_map.set(op.depth_target, r_depth);
+            }
             if (op.is_mirror)
                 mirror_drew = true;
 
             // Ensure auxiliary MRT targets exist if needed.
-            const unsigned rt_w = unsigned(op.bounds.w);
-            const unsigned rt_h = unsigned(op.bounds.h);
+            const SDL_Rect draw_bounds = draw_dlss_scaled ? scale_dlss_rect(op.bounds) : op.bounds;
+            const SDL_Rect draw_scissor = draw_dlss_scaled ? scale_dlss_rect(op.scissor) : op.scissor;
+            const unsigned rt_w = draw_dlss_scaled ? dlss_rw : unsigned(op.bounds.w);
+            const unsigned rt_h = draw_dlss_scaled ? dlss_rh : unsigned(op.bounds.h);
             bool need_clear_baseline = false, need_clear_pbr_spec = false, need_clear_velocity = false, need_clear_ssr = false;
             SDL_GPUTexture* secondary_target = nullptr;
             SDL_GPUTexture* velocity_target = nullptr;
@@ -2046,8 +2282,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             bool need_fb_copy = op.feedback_copy;
             SDL_GPUTexture* fb_dst_tex = nullptr;
             SDL_GPUTexture* fb_src_tex = op.feedback_source
-                ? replay_target_for(op.feedback_source, false, op.color_format, 0, 0, op.target_scale)
+                ? ((dlss_scene_active && op.feedback_source == dlss_guest_color) ? interp.dlss_scene_color
+                   : replay_target_for(op.feedback_source, false, op.color_format, 0, 0, op.target_scale))
                 : r_color;
+            const unsigned fb_w = (dlss_scene_active && fb_src_tex == interp.dlss_scene_color) ? dlss_rw : op.feedback_width;
+            const unsigned fb_h = (dlss_scene_active && fb_src_tex == interp.dlss_scene_color) ? dlss_rh : op.feedback_height;
             for (unsigned s = 0; s < op.sampler_count; ++s)
             {
                 if ((op.filtered_sampler_mask & (1u << s)) && filtered_scene_output &&
@@ -2059,15 +2298,15 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
                 else if (op.feedback_sampler_mask & (1u << s))
                 {
-                    auto& copy = feedback_copies[{op.feedback_width, op.feedback_height, uint32_t(op.color_format)}];
+                    auto& copy = feedback_copies[{fb_w, fb_h, uint32_t(op.color_format)}];
                     if (!copy)
                     {
                         SDL_GPUTextureCreateInfo d{};
                         d.type = SDL_GPU_TEXTURETYPE_2D;
                         d.format = op.color_format;
                         d.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-                        d.width = op.feedback_width;
-                        d.height = op.feedback_height;
+                        d.width = fb_w;
+                        d.height = fb_h;
                         d.layer_count_or_depth = d.num_levels = 1;
                         copy = SDL_CreateGPUTexture(device, &d);
                         if (!copy)
@@ -2078,9 +2317,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
                 else
                 {
-                    auto it = written_target_map.find(samplers[s].texture);
-                    if (it != written_target_map.end())
-                        samplers[s].texture = it->second;
+                    if (SDL_GPUTexture* remapped = written_target_map.find(samplers[s].texture))
+                        samplers[s].texture = remapped;
                 }
             }
 
@@ -2103,7 +2341,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 SDL_GPUTextureLocation from{}, to{};
                 from.texture = fb_src_tex;
                 to.texture = fb_dst_tex;
-                SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, op.feedback_width, op.feedback_height, 1, false);
+                SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, fb_w, fb_h, 1, false);
                 SDL_EndGPUCopyPass(copy_pass);
             }
 
@@ -2450,13 +2688,13 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
 
             // Detect state changes that require flushing the current batched indirect draw group.
-            const SDL_GPUViewport viewport{float(op.bounds.x), float(op.bounds.y), float(op.bounds.w), float(op.bounds.h), 0.f, 1.f};
+            const SDL_GPUViewport viewport{float(draw_bounds.x), float(draw_bounds.y), float(draw_bounds.w), float(draw_bounds.h), 0.f, 1.f};
             SDL_GPUBuffer* vb = op.dynamic_vb ? interp.replay_vb : op.static_vb;
             SDL_GPUBuffer* ib = op.indexed ? (op.dynamic_ib ? interp.replay_ib : op.static_ib) : nullptr;
             const bool pipe_changed = (mesh_pipeline != op.pipeline);
             const bool vp_changed = (!replay_has_viewport || replay_viewport.x != viewport.x || replay_viewport.y != viewport.y ||
                 replay_viewport.w != viewport.w || replay_viewport.h != viewport.h);
-            const bool sc_changed = (!replay_has_scissor || !SDL_RectsEqual(&mesh_scissor, &op.scissor));
+            const bool sc_changed = (!replay_has_scissor || !SDL_RectsEqual(&mesh_scissor, &draw_scissor));
             const bool blend_changed = (op.blend_constants && (!replay_has_blend || mesh_blend_alpha != op.blend_alpha));
             const bool vb_changed = (replay_bound_vb != vb || replay_bound_vb_offset != op.vb_offset);
             const bool ib_changed = (op.indexed && replay_bound_ib != ib);
@@ -2523,8 +2761,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
             if (sc_changed)
             {
-                SDL_SetGPUScissor(mesh_pass, &op.scissor);
-                mesh_scissor = op.scissor;
+                SDL_SetGPUScissor(mesh_pass, &draw_scissor);
+                mesh_scissor = draw_scissor;
                 replay_has_scissor = true;
             }
             if (blend_changed)
@@ -2806,17 +3044,17 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             const auto& op = rec.filters[op_ref.index];
             finish_mirror();
             submit_draws();
-            auto src_it = written_target_map.find(op.source);
-            SDL_GPUTexture* r_src = (src_it != written_target_map.end())
-                ? src_it->second
-                : replay_target_for(op.source, false, rgba_target_format, 0, 0, 0);
+            const bool filter_dlss = dlss_scene_active && op.source == dlss_guest_color;
+            SDL_GPUTexture* r_src = filter_dlss ? interp.dlss_scene_color : written_target_map.find(op.source);
+            if (!r_src)
+                r_src = replay_target_for(op.source, false, rgba_target_format, 0, 0, 0);
             SDL_GPUTexture* r_depth = nullptr;
             if (op.has_depth)
             {
-                auto dep_it = written_target_map.find(op.depth_texture);
-                r_depth = (dep_it != written_target_map.end())
-                    ? dep_it->second
-                    : replay_target_for(op.depth_texture, true, display_depth_format, 0, 0, 0);
+                r_depth = (filter_dlss && op.depth_texture == dlss_guest_depth) ? interp.dlss_scene_depth
+                    : written_target_map.find(op.depth_texture);
+                if (!r_depth)
+                    r_depth = replay_target_for(op.depth_texture, true, display_depth_format, 0, 0, 0);
             }
             if (op.has_depth && r_depth)
             {
@@ -2848,6 +3086,15 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 exposure_cut_pending = true;
             filter_scene(r_src, op.width, op.height, log);
             active_filtered_source = op.source;
+            if (filter_dlss)
+            {
+                dlss_scene_active = false;
+                active_dlss_scene_color = nullptr;
+                active_dlss_scene_depth = nullptr;
+                active_dlss_guest_w = active_dlss_guest_h = 0;
+                active_dlss_scene_w = active_dlss_scene_h = 0;
+                cached_op_color = cached_op_depth = nullptr;
+            }
             break;
         }
 
@@ -2858,7 +3105,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             submit_draws();
             SDL_GPUTexture* r_color = replay_target_for(op.color_target, false, rgba_target_format, 0, 0, 0);
             if (op.color_target && r_color)
-                written_target_map[op.color_target] = r_color;
+                written_target_map.set(op.color_target, r_color);
 
             auto* cmd = draw_commands();
             SDL_GPUColorTargetInfo color_info{};
@@ -2887,9 +3134,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
                 else
                 {
-                    auto it = written_target_map.find(qs[s].texture);
-                    if (it != written_target_map.end())
-                        qs[s].texture = it->second;
+                    if (SDL_GPUTexture* remapped = written_target_map.find(qs[s].texture))
+                        qs[s].texture = remapped;
                 }
             }
             SDL_BindGPUFragmentSamplers(pass, 0, qs.data(), scount);
@@ -2925,10 +3171,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     interp.last_rendered_game_time_ns = game_time_ns;
     interp.last_rendered_guest_frame = rec.guest_frame;
     interp.last_rendered_t = t;
-    interp.last_subframe_uv0 = std::move(next_uv0);
-    interp.last_subframe_uv1 = std::move(next_uv1);
-    interp.last_subframe_w = std::move(next_w);
-    interp.last_subframe_valid = std::move(next_valid);
+    interp.last_subframe_uv0.swap(next_uv0);
+    interp.last_subframe_uv1.swap(next_uv1);
+    interp.last_subframe_w.swap(next_w);
+    interp.last_subframe_valid.swap(next_valid);
     interp.last_subframe_recording_frame = rec.guest_frame;
     rec.presented_once = true;
     rec.last_shown_t = t;

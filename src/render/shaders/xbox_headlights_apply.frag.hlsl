@@ -92,16 +92,15 @@ float sampleHeadlightShadow(float3 worldPos, float3 worldNormal, float NdotL, in
     float pcfRadius = (1.65 + 1.15 * saturate(lz / 40.0)) * (1.0 / 1024.0);
     float vis = 0.0;
     [unroll]
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 4; ++i)
     {
-        float2 o = float2(
-            kVogel8[i].x * ca - kVogel8[i].y * sa,
-            kVogel8[i].x * sa + kVogel8[i].y * ca);
+        float2 v = kVogel8[i * 2];
+        float2 o = float2(v.x * ca - v.y * sa, v.x * sa + v.y * ca);
         float2 q = clamp(uv + o * pcfRadius, 0.001, 0.999);
         float2 atlasUV = float2((col + q.x) * (1.0 / 3.0), (row + q.y) * 0.5);
         vis += headlightShadow.SampleCmpLevelZero(headlightSampler, atlasUV, reference);
     }
-    return vis * 0.125;
+    return vis * 0.25;
 }
 
 float evalHeadlightCookie(float3 delta, float3 right, float3 up, float3 fwd, float halfSep)
@@ -163,8 +162,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float z0 = dot(d0, lampFwd[li].xyz);
             if (z0 > shadowProj.z && z0 < range)
             {
-                anyLampNear = true;
-                break;
+                float latX = abs(dot(d0, lampRight[li].xyz));
+                float latY = abs(dot(d0, lampUp[li].xyz));
+                if (latX <= z0 * 1.15 + lampPos[li].w && latY <= z0 * 0.65 + 0.5)
+                {
+                    anyLampNear = true;
+                    break;
+                }
             }
         }
     }
@@ -181,6 +185,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
     else
     {
+        float4 gW = surfaces.GatherAlpha(surfaceSampler, uv);
+        float zTol = max(0.35, eyeZ * 0.02);
+        float wMin = 1.0 - 1.0 / max(eyeZ - zTol, 0.01);
+        float wMax = 1.0 - 1.0 / (eyeZ + zTol);
+        bool fastN = false;
+        if (all(gW < 0.999999) && all(gW >= wMin) && all(gW <= wMax))
+        {
+            float4 surfLin = surfaces.SampleLevel(surfaceSampler, uv, 0);
+            if (dot(surfLin.xyz, surfLin.xyz) > 0.88)
+            {
+                N = surfLin.xyz;
+                fastN = true;
+            }
+        }
+        if (!fastN)
+        {
         float2 lowPos = uv * options.yz - 0.5;
         int2 base = int2(floor(lowPos));
         float2 f = frac(lowPos);
@@ -215,6 +235,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             int2 nearest = clamp(int2(uv * options.yz), int2(0, 0), int2(options.yz) - 1);
             float4 surf = surfaces.Load(int3(nearest, 0));
             if (dot(surf.xyz, surf.xyz) > 1e-4) N = surf.xyz;
+        }
         }
     }
     N = normalize(N);

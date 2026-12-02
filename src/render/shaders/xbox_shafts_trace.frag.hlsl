@@ -7,35 +7,27 @@ SamplerState pointClamp : register(s0, space2);
 SamplerComparisonState sunShadowSampler : register(s1, space2);
 SamplerComparisonState playerShadowSampler : register(s2, space2);
 
-float sampleCsmVolumeSun(float3 camRelOrigin[4], float3 offsetSun)
+float sampleCsmVolumeSunFast(float3 cOriginUVZ[4], float3 cStepUVZ[4], bool cValid[4], float z)
 {
     [unroll] for (int c = 0; c < 4; ++c)
     {
-        float4 origin = sunOrigins[c];
-        float4 depthRange = sunDepthRanges[c];
-        if (origin.w <= 0.0 || depthRange.y <= 0.0 || depthRange.w <= depthRange.z) continue;
-        float3 rel = camRelOrigin[c] + offsetSun;
-        float2 suv = float2(rel.x, -rel.y) * origin.w * 0.5 + 0.5;
-        float sdepth = (rel.z - depthRange.x) * depthRange.y;
-        if (all(suv > 0.005) && all(suv < 0.995) && sdepth > 0.002 && sdepth < 0.998)
+        if (!cValid[c]) continue;
+        float3 uvd = cOriginUVZ[c] + cStepUVZ[c] * z;
+        if (all(uvd.xy > 0.005) && all(uvd.xy < 0.995) && uvd.z > 0.002 && uvd.z < 0.998)
         {
-            float2 atlasUV = (suv + float2(float(c & 1), float(c >> 1))) * 0.5;
-            float bias = 0.0004;
-            return sunShadow.SampleCmpLevelZero(sunShadowSampler, atlasUV, saturate(sdepth - bias));
+            float2 atlasUV = (uvd.xy + float2(float(c & 1), float(c >> 1))) * 0.5;
+            return sunShadow.SampleCmpLevelZero(sunShadowSampler, atlasUV, saturate(uvd.z - 0.0004));
         }
     }
     return 1.0;
 }
 
-float samplePlayerVolumeSun(float3 rel)
+float samplePlayerVolumeSunFast(float3 pOriginUVZ, float3 pStepUVZ, float z)
 {
-    if (playerDepthRange.w <= 0.0 || playerOrigin.w <= 0.0) return 1.0;
-    float2 suv = float2(rel.x, -rel.y) * playerOrigin.w * 0.5 + 0.5;
-    float sdepth = (rel.z - playerDepthRange.x) * playerDepthRange.y;
-    if (any(suv <= 0.002) || any(suv >= 0.998) || sdepth <= 0.0 || sdepth >= 1.0)
+    float3 uvd = pOriginUVZ + pStepUVZ * z;
+    if (any(uvd.xy <= 0.002) || any(uvd.xy >= 0.998) || uvd.z <= 0.0 || uvd.z >= 1.0)
         return 1.0;
-
-    return playerShadow.SampleCmpLevelZero(playerShadowSampler, suv, saturate(sdepth - 0.0005));
+    return playerShadow.SampleCmpLevelZero(playerShadowSampler, uvd.xy, saturate(uvd.z - 0.0005));
 }
 
 float sampleScreenSpaceOcclusion(float3 samplePos, float3 sunView, float z, float jitter)
@@ -108,17 +100,42 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float blocked = 0.0;
     float stepCount = 0.0;
 
-    // Pre-project (camWorld - origin) and ray step into sun basis once per pixel
-    // to avoid per-step 3D dot products and far-from-origin float cancellation.
+    // Pre-project (camWorld - origin) and ray step directly into cascade/player UV+depth space
+    // once per pixel so each raymarch step reduces to a single FMA per cascade.
     float3 stepSun = float3(dot(rayWorldStep, sunRight.xyz), dot(rayWorldStep, sunUp.xyz), dot(rayWorldStep, sunForward.xyz));
-    float3 camRelOrigin[4];
+    float3 cOriginUVZ[4];
+    float3 cStepUVZ[4];
+    bool cValid[4];
     [unroll] for (int oc = 0; oc < 4; ++oc)
     {
-        float3 d = camWorld - sunOrigins[oc].xyz;
-        camRelOrigin[oc] = float3(dot(d, sunRight.xyz), dot(d, sunUp.xyz), dot(d, sunForward.xyz));
+        float4 origin = sunOrigins[oc];
+        float4 depthRange = sunDepthRanges[oc];
+        cValid[oc] = origin.w > 0.0 && depthRange.y > 0.0 && depthRange.w > depthRange.z;
+        if (cValid[oc])
+        {
+            float3 d = camWorld - origin.xyz;
+            float3 rel = float3(dot(d, sunRight.xyz), dot(d, sunUp.xyz), dot(d, sunForward.xyz));
+            float halfScale = origin.w * 0.5;
+            cOriginUVZ[oc] = float3(rel.x * halfScale + 0.5, -rel.y * halfScale + 0.5, (rel.z - depthRange.x) * depthRange.y);
+            cStepUVZ[oc] = float3(stepSun.x * halfScale, -stepSun.y * halfScale, stepSun.z * depthRange.y);
+        }
+        else
+        {
+            cOriginUVZ[oc] = 0.0;
+            cStepUVZ[oc] = 0.0;
+        }
     }
-    float3 dPlayer = camWorld - playerOrigin.xyz;
-    float3 camRelPlayer = float3(dot(dPlayer, sunRight.xyz), dot(dPlayer, sunUp.xyz), dot(dPlayer, sunForward.xyz));
+    bool playerValid = hasPlayer && playerDepthRange.w > 0.0 && playerOrigin.w > 0.0;
+    float3 pOriginUVZ = 0.0;
+    float3 pStepUVZ = 0.0;
+    if (playerValid)
+    {
+        float3 dPlayer = camWorld - playerOrigin.xyz;
+        float3 relP = float3(dot(dPlayer, sunRight.xyz), dot(dPlayer, sunUp.xyz), dot(dPlayer, sunForward.xyz));
+        float pHalfScale = playerOrigin.w * 0.5;
+        pOriginUVZ = float3(relP.x * pHalfScale + 0.5, -relP.y * pHalfScale + 0.5, (relP.z - playerDepthRange.x) * playerDepthRange.y);
+        pStepUVZ = float3(stepSun.x * pHalfScale, -stepSun.y * pHalfScale, stepSun.z * playerDepthRange.y);
+    }
 
     float z0 = zNearGrid;
     [loop] for (int i = 0; i < steps; ++i)
@@ -134,10 +151,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
         if (hasCSM)
         {
-            float3 offsetSun = stepSun * z;
-            visibility = sampleCsmVolumeSun(camRelOrigin, offsetSun);
-            if (hasPlayer && z < 42.0)
-                visibility = min(visibility, samplePlayerVolumeSun(camRelPlayer + offsetSun));
+            visibility = sampleCsmVolumeSunFast(cOriginUVZ, cStepUVZ, cValid, z);
+            if (playerValid && z < 42.0)
+                visibility = min(visibility, samplePlayerVolumeSunFast(pOriginUVZ, pStepUVZ, z));
         }
         else
         {
@@ -145,7 +161,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
 
         float hRel = max(0.0, worldY - baseHeight);
-        float weight = exp(-(hRel * heightFalloff + 0.0022 * distMeters)) * ds;
+        float weight = exp2(-(hRel * heightFalloff + 0.0022 * distMeters) * 1.44269504) * ds;
 
         blocked += (1.0 - visibility);
         stepCount += 1.0;

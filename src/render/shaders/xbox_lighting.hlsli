@@ -290,6 +290,22 @@ float3 envBrdfApprox(float NoV, float roughness, float3 F0)
     return max(F0 * ab.x + ab.y, 0.0);
 }
 
+// Resolve a smooth per-pixel shading normal without 180-degree flips on grazing curved silhouettes.
+// Only genuinely back-facing double-sided triangles (normal opposite to geometric face normal) are
+// inverted; smooth vertex normals that dip slightly past perpendicular to V bend gently toward V.
+float3 smoothShadingNormal(float3 eyePos, float3 eyeNormal, float3 V)
+{
+    float3 N_geom = unitVector(cross(ddx(eyePos), ddy(eyePos)));
+    bool hasGeom = dot(N_geom, N_geom) > 0.001;
+    if (hasGeom && dot(N_geom, V) < 0.0) N_geom = -N_geom;
+    float3 N = unitVector(eyeNormal);
+    if (dot(N, N) < 0.001) return hasGeom ? N_geom : V;
+    if (hasGeom && dot(N, N_geom) < -0.25) N = -N;
+    float ndv = dot(N, V);
+    if (ndv < 0.02) N = unitVector(N + (0.02 - ndv) * V);
+    return N;
+}
+
 // Fragment-stage physically based lighting in linear light.
 // lightingOptions.x bits: 32 = per-pixel lit PBR, 64 = wheel atlas split,
 // 128 = unlit track specular, 256 = glass, 512 = water, 1024 = asphalt, 2048 = lit scenery.
@@ -298,9 +314,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
                    float envMask, float3 fogRgb, out float outAlpha)
 {
     float3 V = unitVector(-eyePos);
-    float3 N = unitVector(eyeNormal);
-    if (dot(N, N) < 0.001) N = unitVector(cross(ddx(eyePos), ddy(eyePos)));
-    if (dot(N, V) < 0) N = -N;
+    float3 N = smoothShadingNormal(eyePos, eyeNormal, V);
     float NoV = max(dot(N, V), 0.001);
 
     // Tokuyoshi & Kaplanyan (2019) geometric specular AA for low-poly normals.
@@ -332,9 +346,12 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float rC = clamp(rough, 0.05, 0.96);
         float r2 = rC * rC;
         rough = sqrt(sqrt(saturate(r2 * r2 + aaKernel)));
-        float crC = clamp(coatRough, 0.04, 0.7);
-        float cr2 = crC * crC;
-        coatRough = sqrt(sqrt(saturate(cr2 * cr2 + aaKernel)));
+        if (clearCoat > 0.001)
+        {
+            float crC = clamp(coatRough, 0.04, 0.7);
+            float cr2 = crC * crC;
+            coatRough = sqrt(sqrt(saturate(cr2 * cr2 + aaKernel)));
+        }
     }
 
     uint sources = lightingOptions.z;
@@ -356,25 +373,29 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     outAlpha = saturate(d != 0u ? (d == 1u ? vColor.a : vSecondary.a) : matParam.a);
 
     // Recover linear surface hue for conductor F0 (Xbox premultiplies material.Diffuse into lights when d == 0).
-    float3 surfaceColor = texLin * vertDiff;
-    if (d == 0u && lightingOptions.w > 0u)
-    {
-        float3 peakLight = 0;
-        float peakVal = 0;
-        for (uint k = 0; k < lightingOptions.w; ++k)
-        {
-            float3 ld = decodeSRGBFast(DRAW_LIGHT(k).diffuse.rgb);
-            float m = max(ld.r, max(ld.g, ld.b));
-            if (m > peakVal) { peakVal = m; peakLight = ld; }
-        }
-        if (peakVal > 0.01) surfaceColor *= peakLight / peakVal;
-    }
     float dielectricF0 = isWater ? 0.02037 : 0.04;
-    float scPeak = max(surfaceColor.r, max(surfaceColor.g, surfaceColor.b));
-    float3 metalF0 = scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.78 / scPeak), 0.10, 0.96) : float3(0.76, 0.78, 0.82);
-    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
-    // Metallic-flake automotive paint basecoat tint for clearcoated car bodies.
-    float3 paintFlakeF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.35);
+    float3 paintFlakeF0 = float3(dielectricF0, dielectricF0, dielectricF0);
+    if (metallic > 0.001 || clearCoat > 0.001)
+    {
+        float3 surfaceColor = texLin * vertDiff;
+        if (d == 0u && lightingOptions.w > 0u)
+        {
+            float3 peakLight = 0;
+            float peakVal = 0;
+            for (uint k = 0; k < lightingOptions.w; ++k)
+            {
+                float3 ld = decodeSRGBFast(DRAW_LIGHT(k).diffuse.rgb);
+                float m = max(ld.r, max(ld.g, ld.b));
+                if (m > peakVal) { peakVal = m; peakLight = ld; }
+            }
+            if (peakVal > 0.01) surfaceColor *= peakLight / peakVal;
+        }
+        float scPeak = max(surfaceColor.r, max(surfaceColor.g, surfaceColor.b));
+        float3 metalF0 = scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.78 / scPeak), 0.10, 0.96) : float3(0.76, 0.78, 0.82);
+        float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
+        // Metallic-flake automotive paint basecoat tint for clearcoated car bodies.
+        paintFlakeF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.35);
+    }
 
 #ifdef XBOX_STAGE_IBL_BOUND
     StageIblData stageIblData = getStageIblCached();
@@ -442,56 +463,56 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         }
         else L = unitVector(L);
 
-        float NoL = saturate(dot(N, L));
-        float3 rawDiffLin = decodeSRGBFast(light.diffuse.rgb);
-        float3 lightDiffLin = rawDiffLin * vertDiff * texLin;
         float3 lightAmbLin = decodeSRGBFast(light.ambient.rgb) * vertAmb * texLin;
-        float3 authSpecLin = decodeSRGBFast(light.specular.rgb);
-        float rawDiffMax = max(rawDiffLin.r, max(rawDiffLin.g, rawDiffLin.b));
-        float3 specLight;
-#ifdef XBOX_STAGE_IBL_BOUND
-        if (isScenery)
-        {
-            // Lit track scenery uses Bank 0 lights directly; never inject Bank 1 car sun specular.
-            specLight = max(authSpecLin * 1.4, rawDiffLin * 0.65);
-        }
-        else if (!positional && i == 0u && hasStageIbl)
-        {
-            // Use authoritative un-premultiplied stage sun specular/diffuse so dark car paint
-            // or night courses never get a fake bright warm-yellow specular floor.
-            float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.72);
-            float stageScale = lerp(stageIblIsNight(stageIblData) ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
-            specLight = max(authSpecLin * 1.8, stageSpecBase * stageScale);
-        }
-        else
-#endif
-        {
-            float sunScale = (!positional && i == 0u) ? clamp(max(rawDiffMax * 1.4, envLuma * 2.2), 0.45, 2.4) : rawDiffMax * 0.7;
-            specLight = isScenery ? max(authSpecLin * 1.4, rawDiffLin * 0.65) : max(authSpecLin * 1.8, float3(1.0, 0.95, 0.88) * sunScale * 1.45);
-        }
-
-        float3 H = unitVector(V + L);
-        float NoH = saturate(dot(N, H));
-        float VoH = saturate(dot(V, H));
-        float3 F = fresnel(VoH, paintFlakeF0);
-        float coatF = clearCoat * fresnel(VoH, 0.04).r;
-        float coatTrans = (1.0 - coatF) * (1.0 - coatF);
-
-        // Preserve rich diffuse contrast in linear light; metals rely on specular + IBL.
-        directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.25) * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
         indirectAmb += attenuation * lightAmbLin;
-        if (NoL > 0)
+
+        float NoL = saturate(dot(N, L));
+        if (NoL > 0.0)
         {
+            float3 rawDiffLin = decodeSRGBFast(light.diffuse.rgb);
+            float3 lightDiffLin = rawDiffLin * vertDiff * texLin;
+            float3 authSpecLin = decodeSRGBFast(light.specular.rgb);
+            float rawDiffMax = max(rawDiffLin.r, max(rawDiffLin.g, rawDiffLin.b));
+            float3 specLight;
+#ifdef XBOX_STAGE_IBL_BOUND
+            if (isScenery)
+            {
+                // Lit track scenery uses Bank 0 lights directly; never inject Bank 1 car sun specular.
+                specLight = max(authSpecLin * 1.4, rawDiffLin * 0.65);
+            }
+            else if (!positional && i == 0u && hasStageIbl)
+            {
+                // Use authoritative un-premultiplied stage sun specular/diffuse so dark car paint
+                // or night courses never get a fake bright warm-yellow specular floor.
+                float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.72);
+                float stageScale = lerp(stageIblIsNight(stageIblData) ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
+                specLight = max(authSpecLin * 1.8, stageSpecBase * stageScale);
+            }
+            else
+#endif
+            {
+                float sunScale = (!positional && i == 0u) ? clamp(max(rawDiffMax * 1.4, envLuma * 2.2), 0.45, 2.4) : rawDiffMax * 0.7;
+                specLight = isScenery ? max(authSpecLin * 1.4, rawDiffLin * 0.65) : max(authSpecLin * 1.8, float3(1.0, 0.95, 0.88) * sunScale * 1.45);
+            }
+
+            float3 H = unitVector(V + L);
+            float NoH = saturate(dot(N, H));
+            float VoH = saturate(dot(V, H));
+            float3 F = fresnel(VoH, paintFlakeF0);
+            float coatF = clearCoat > 0.001 ? (clearCoat * fresnel(VoH, 0.04).r) : 0.0;
+            float coatTrans = (1.0 - coatF) * (1.0 - coatF);
+
+            // Preserve rich diffuse contrast in linear light; metals rely on specular + IBL.
+            directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.25) * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
             float3 lobe = microfacet(NoV, NoL, NoH, rough) * F * coatTrans;
-            if (coatF > 0) lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF * 1.35;
+            if (coatF > 0.0) lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF * 1.35;
             directSpec += attenuation * lobe * NoL * 3.14159265359 * specLight;
         }
     }
 
     // Split-sum environment BRDF for basecoat/metal and automotive clearcoat (physical polyurethane IOR ~1.5 => F0 = 0.04).
     float3 baseBrdf = envBrdfApprox(NoV, rough, paintFlakeF0);
-    float coatF0 = 0.04;
-    float coatBrdf = clearCoat * envBrdfApprox(NoV, coatRough, float3(coatF0, coatF0, coatF0)).r;
+    float coatBrdf = clearCoat > 0.001 ? (clearCoat * envBrdfApprox(NoV, coatRough, float3(0.04, 0.04, 0.04)).r) : 0.0;
     float coatTrans_v = 1.0 - coatBrdf;
 
     // Hemisphere sky/horizon/ground IBL irradiance driven by live GPU stageIbl & true world-up.
@@ -745,9 +766,11 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     {
         float skyFacing = lerp(0.20, 1.0, saturate(dot(N_flat, worldUp) * 0.5 + 0.5));
         float nightGate = isNightStage ? 0.20 : lerp(0.45, 1.0, sceneryStrength);
-        float roughDielectric = pow(1.0 - rough, 2.2) * 0.55;
-        float roughMetal = pow(1.0 - rough, 1.6) * 0.70;
-        envScale = lerp(roughDielectric, roughMetal, metallic) * bakedVis * skyFacing * nightGate;
+        float oneMinusR = max(1.0 - rough, 1e-4);
+        float roughFactor = metallic > 0.001
+            ? lerp(pow(oneMinusR, 2.2) * 0.55, pow(oneMinusR, 1.6) * 0.70, metallic)
+            : (pow(oneMinusR, 2.2) * 0.55);
+        envScale = roughFactor * bakedVis * skyFacing * nightGate;
     }
 
     float3 envSheen = envSky * envBrdf * envScale;
@@ -755,7 +778,9 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     gPbrSpecOut = float4(max((envSheen + specAdd * 0.35) * distFade, 0), max(rough, 0.04));
     bool allowSsrUnlit = smoothSurface || (metallic > 0.5 && rough < 0.35);
     float ssrWeightUnlit = allowSsrUnlit ? saturate(max(envBrdf.r, max(envBrdf.g, envBrdf.b)) * envScale * distFade) : 0.0;
-    gSsrSurfaceOut = float4(encodeOctNormal(N_flat), ssrWeightUnlit, max(rough, 0.04));
+    // Negative alpha distinguishes flat unlit baked geometry from positive smooth lit vertex normals
+    // for downstream shadow/AO passes while SSR uses abs(alpha) as roughness.
+    gSsrSurfaceOut = float4(encodeOctNormal(N_flat), ssrWeightUnlit, -max(rough, 0.04));
     return lerp(bakedLin, shadedLin, distFade);
 }
 #endif

@@ -111,16 +111,18 @@ void main(uint2 pixel : SV_DispatchThreadID)
     if (hasSsrSurface)
     {
         float4 surf = ssrSurface.Load(int3(fullPx, 0));
-        if (surf.a > 0.001)
+        float rawRough = abs(surf.a);
+        if (rawRough > 0.001)
         {
             float3 eyeN = decodeOctNormal(surf.rg);
             N = normalize(eyeN * viewSignFlags.xyz);
-            if (dot(N, viewDir) > 0.0) N = -N;
+            float ndv = dot(N, -viewDir);
+            if (ndv < 0.02) N = normalize(N + (0.02 - ndv) * (-viewDir));
             gotNormal = true;
-            if (surf.b > 0.004 && surf.a < 0.55)
+            if (surf.b > 0.004 && rawRough < 0.55)
             {
                 ssrWeight = surf.b;
-                ssrRough = surf.a;
+                ssrRough = rawRough;
                 fallbackRefl = max(pbrSpec.Load(int3(fullPx, 0)).rgb, 0.0);
                 gotMaterial = true;
             }

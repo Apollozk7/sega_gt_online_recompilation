@@ -669,6 +669,17 @@ void XboxGraphics::cache_color_binding()
 
 SDL_Rect XboxGraphics::raster_rect(SDL_Rect guest, SDL_GPUTexture* target) const
 {
+    if (target && (target == active_dlss_scene_color || target == active_dlss_scene_depth) &&
+        active_dlss_guest_w && active_dlss_guest_h && active_dlss_scene_w && active_dlss_scene_h)
+    {
+        const double sx = double(active_dlss_scene_w) / double(active_dlss_guest_w);
+        const double sy = double(active_dlss_scene_h) / double(active_dlss_guest_h);
+        const int x0 = std::clamp(int(std::floor(double(guest.x) * sx)), 0, int(active_dlss_scene_w));
+        const int y0 = std::clamp(int(std::floor(double(guest.y) * sy)), 0, int(active_dlss_scene_h));
+        const int x1 = std::clamp(int(std::ceil(double(guest.x + guest.w) * sx)), x0, int(active_dlss_scene_w));
+        const int y1 = std::clamp(int(std::ceil(double(guest.y + guest.h) * sy)), y0, int(active_dlss_scene_h));
+        return {x0, y0, x1 - x0, y1 - y0};
+    }
     const int scale = int(target_scale(target));
     return {guest.x * scale, guest.y * scale, guest.w * scale, guest.h * scale};
 }
@@ -5289,6 +5300,70 @@ void XboxGraphics::process_commands(Cpu& cpu, std::ostream& log, uint32_t put)
         }
         if (fragmented_strip && !(packet == 0x417fc && !cpu.rd32(get)))
             expand_packed_prefix();
+        // Fast paths for the highest-frequency NV2A packets during race rendering:
+        // transform uploads (0xb00..0xbfc), load indices (0x1ea4/0x1e9c), viewport/depth clip,
+        // sample mask, and fog enable account for >80% of all push-buffer packets.
+        if (!channel)
+        {
+            if (packet == 0x41ea4)
+            {
+                constant_load = cpu.rd32(get);
+                get += 4;
+                continue;
+            }
+            if (packet == 0x41e9c)
+            {
+                program_load = cpu.rd32(get);
+                get += 4;
+                continue;
+            }
+            if (!(packet & 0x40000000) && method >= 0xb00 && method < 0xc00 &&
+                !(method & 15) && count && !(count & 3) && count <= (0x80 - (method & 0x7f)) / 4)
+            {
+                const bool instruction = method < 0xb80;
+                auto& index = instruction ? program_load : constant_load;
+                const auto rows = count / 4;
+                const auto capacity = instruction ? vertex_program.size() : vertex_constants.size();
+                if (index <= capacity - rows)
+                {
+                    auto* destination = instruction ? vertex_program.data() : vertex_constants.data();
+                    std::memcpy(destination + index, cpu.host(get), count * sizeof(uint32_t));
+                    if (profile_end_ms) profile_transform_upload_rows += rows;
+                    index += rows;
+                    get += count * sizeof(uint32_t);
+                    continue;
+                }
+            }
+            if (packet == 0x100a20 || packet == 0x100af0)
+            {
+                auto& vector = packet == 0x100a20 ? viewport_offset : viewport_scale;
+                auto& constant = vertex_constants[packet == 0x100a20 ? 59 : 58];
+                std::memcpy(vector.data(), cpu.host(get), 16);
+                std::memcpy(constant.data(), vector.data(), 16);
+                get += 16;
+                continue;
+            }
+            if (packet == 0x80394 && logged_viewport)
+            {
+                std::memcpy(depth_clip.data(), cpu.host(get), 8);
+                get += 8;
+                continue;
+            }
+            if (packet == 0x41d7c)
+            {
+                const auto value = cpu.rd32(get);
+                if (value & 0xffff) cpu.stop(cpu.eip, "Xbox multisampling or sample alpha");
+                sample_mask = value >> 16;
+                get += 4;
+                continue;
+            }
+            if (packet == 0x402a4)
+            {
+                fog_enabled = cpu.rd32(get) != 0;
+                get += 4;
+                continue;
+            }
+        }
         if (packet == 0x40100 && end - (get - 4) >= 192 && cpu.rd32(get + 4) == 0x4020c)
         {
             const auto ring = get - 4;
@@ -5372,36 +5447,6 @@ void XboxGraphics::process_commands(Cpu& cpu, std::ostream& log, uint32_t put)
                 get += count * sizeof(float);
                 continue;
             }
-        }
-        // An incrementing transform upload fills successive four-word rows.
-        // Leave partial rows, cross-bank packets and overflow to the scalar decoder.
-        if (!channel && !(packet & 0x40000000) && method >= 0xb00 && method < 0xc00 &&
-            !(method & 15) && count && !(count & 3) && count <= (0x80 - (method & 0x7f)) / 4)
-        {
-            const bool instruction = method < 0xb80;
-            auto& index = instruction ? program_load : constant_load;
-            const auto rows = count / 4;
-            const auto capacity = instruction ? vertex_program.size() : vertex_constants.size();
-            if (index <= capacity - rows)
-            {
-                auto* destination = instruction ? vertex_program.data() : vertex_constants.data();
-                std::memcpy(destination + index, cpu.host(get), count * sizeof(uint32_t));
-                if (profile_end_ms) profile_transform_upload_rows += rows;
-                index += rows;
-                get += count * sizeof(uint32_t);
-                continue;
-            }
-        }
-        // Each viewport vector is one complete vertex constant. Keep its
-        // floating-point draw state and raw shader words in sync.
-        if (packet == 0x100a20 || packet == 0x100af0)
-        {
-            auto& vector = packet == 0x100a20 ? viewport_offset : viewport_scale;
-            auto& constant = vertex_constants[packet == 0x100a20 ? 59 : 58];
-            std::memcpy(vector.data(), cpu.host(get), 16);
-            std::memcpy(constant.data(), vector.data(), 16);
-            get += 16;
-            continue;
         }
         // The viewport setter publishes its surface clip and inclusive window
         // bounds together. Apply the complete packet to native draw state.

@@ -2212,43 +2212,48 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
          scene_depths.find(pbr_spec_source) != scene_depths.end()) ||
         (ssr_surface_source && ssr_surface_source != color_target && ssr_surface_depth == depth_target &&
          scene_depths.find(ssr_surface_source) != scene_depths.end());
-    const bool capture_pbr_spec = (use_gtao || use_ssgi || use_ssr) && use_pbr && fixed && (texture_table || reflection_table) &&
+    const bool need_pbr_aux = use_gtao || use_ssgi || use_ssr || use_shadows;
+    const bool capture_pbr_spec = need_pbr_aux && use_pbr && fixed && (texture_table || reflection_table) &&
         !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass) && (mask & 7) == 7 && !mirror_active &&
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
         (!draw_raster.enable_depth_bias || showroom_floor_tile_pass) && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
         color_format == rgba_target_format;
-    const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || sgt::host::frame_generation::active() || use_gtao || use_ssgi || use_ssr) &&
+    const bool want_scene_velocity = (use_motion_blur || (use_mirror && temporal_provider != "off") || sgt::host::frame_generation::active() || need_pbr_aux) &&
         !aux_owned_by_scene && !mirror_active && !count_visibility && !feedback && depth_target &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         color_format == rgba_target_format;
     const bool capture_velocity = want_scene_velocity &&
         (fixed || (velocity_source == color_target && velocity_depth == depth_target));
-    const bool capture_ssr_surface = use_ssr && capture_pbr_spec && capture_velocity;
+    const bool capture_ssr_surface = capture_pbr_spec && capture_velocity;
     // Keep auxiliary MRT targets bound across the entire 3D render pass once velocity is active
     // and mask non-writing pipelines to color_write_mask = 0 to eliminate mid-frame pass breaks.
-    const bool attach_pbr_spec = !capture_baseline && capture_velocity && use_pbr && (use_gtao || use_ssgi || use_ssr);
-    const bool attach_ssr_surface = attach_pbr_spec && use_ssr;
+    const bool attach_pbr_spec = !capture_baseline && capture_velocity && use_pbr && need_pbr_aux;
+    const bool attach_ssr_surface = attach_pbr_spec;
     const bool write_pbr_spec = attach_pbr_spec && capture_pbr_spec;
     const bool write_ssr_surface = attach_ssr_surface && capture_ssr_surface;
     bool clear_baseline = false, clear_pbr_spec = false, clear_velocity = false, clear_ssr_surface = false;
+    const bool record_interp_aux = interp_recording_active();
     if (capture_baseline)
     {
-        const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
-        const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
-        if (!race_baseline || baseline_width != w || baseline_height != h)
+        if (!record_interp_aux)
         {
-            end_mesh_pass();
-            if (race_baseline) SDL_ReleaseGPUTexture(device, race_baseline);
-            SDL_GPUTextureCreateInfo desc{};
-            desc.type = SDL_GPU_TEXTURETYPE_2D;
-            desc.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
-            desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            desc.width = baseline_width = w;
-            desc.height = baseline_height = h;
-            desc.layer_count_or_depth = desc.num_levels = 1;
-            race_baseline = SDL_CreateGPUTexture(device, &desc);
-            if (!race_baseline) throw std::runtime_error(SDL_GetError());
-            baseline_source = nullptr;
+            const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
+            const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
+            if (!race_baseline || baseline_width != w || baseline_height != h)
+            {
+                end_mesh_pass();
+                if (race_baseline) SDL_ReleaseGPUTexture(device, race_baseline);
+                SDL_GPUTextureCreateInfo desc{};
+                desc.type = SDL_GPU_TEXTURETYPE_2D;
+                desc.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
+                desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                desc.width = baseline_width = w;
+                desc.height = baseline_height = h;
+                desc.layer_count_or_depth = desc.num_levels = 1;
+                race_baseline = SDL_CreateGPUTexture(device, &desc);
+                if (!race_baseline) throw std::runtime_error(SDL_GetError());
+                baseline_source = nullptr;
+            }
         }
         clear_baseline = baseline_source != color_target || baseline_depth != depth_target;
         baseline_source = color_target;
@@ -2256,22 +2261,25 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     if (attach_pbr_spec)
     {
-        const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
-        const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
-        if (!pbr_spec_target || pbr_spec_width != w || pbr_spec_height != h)
+        if (!record_interp_aux)
         {
-            end_mesh_pass();
-            if (pbr_spec_target) SDL_ReleaseGPUTexture(device, pbr_spec_target);
-            SDL_GPUTextureCreateInfo desc{};
-            desc.type = SDL_GPU_TEXTURETYPE_2D;
-            desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            desc.width = pbr_spec_width = w;
-            desc.height = pbr_spec_height = h;
-            desc.layer_count_or_depth = desc.num_levels = 1;
-            pbr_spec_target = SDL_CreateGPUTexture(device, &desc);
-            if (!pbr_spec_target) throw std::runtime_error(SDL_GetError());
-            pbr_spec_source = nullptr;
+            const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
+            const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
+            if (!pbr_spec_target || pbr_spec_width != w || pbr_spec_height != h)
+            {
+                end_mesh_pass();
+                if (pbr_spec_target) SDL_ReleaseGPUTexture(device, pbr_spec_target);
+                SDL_GPUTextureCreateInfo desc{};
+                desc.type = SDL_GPU_TEXTURETYPE_2D;
+                desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                desc.width = pbr_spec_width = w;
+                desc.height = pbr_spec_height = h;
+                desc.layer_count_or_depth = desc.num_levels = 1;
+                pbr_spec_target = SDL_CreateGPUTexture(device, &desc);
+                if (!pbr_spec_target) throw std::runtime_error(SDL_GetError());
+                pbr_spec_source = nullptr;
+            }
         }
         clear_pbr_spec = pbr_spec_source != color_target || pbr_spec_depth != depth_target;
         pbr_spec_source = color_target;
@@ -2279,22 +2287,25 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     if (capture_velocity)
     {
-        const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
-        const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
-        if (!scene_velocity || velocity_width != w || velocity_height != h)
+        if (!record_interp_aux)
         {
-            end_mesh_pass();
-            if (scene_velocity) SDL_ReleaseGPUTexture(device, scene_velocity);
-            SDL_GPUTextureCreateInfo desc{};
-            desc.type = SDL_GPU_TEXTURETYPE_2D;
-            desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            desc.width = velocity_width = w;
-            desc.height = velocity_height = h;
-            desc.layer_count_or_depth = desc.num_levels = 1;
-            scene_velocity = SDL_CreateGPUTexture(device, &desc);
-            if (!scene_velocity) throw std::runtime_error(SDL_GetError());
-            velocity_source = nullptr;
+            const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
+            const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
+            if (!scene_velocity || velocity_width != w || velocity_height != h)
+            {
+                end_mesh_pass();
+                if (scene_velocity) SDL_ReleaseGPUTexture(device, scene_velocity);
+                SDL_GPUTextureCreateInfo desc{};
+                desc.type = SDL_GPU_TEXTURETYPE_2D;
+                desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                desc.width = velocity_width = w;
+                desc.height = velocity_height = h;
+                desc.layer_count_or_depth = desc.num_levels = 1;
+                scene_velocity = SDL_CreateGPUTexture(device, &desc);
+                if (!scene_velocity) throw std::runtime_error(SDL_GetError());
+                velocity_source = nullptr;
+            }
         }
         clear_velocity = velocity_source != color_target || velocity_depth != depth_target;
         velocity_source = color_target;
@@ -2302,22 +2313,25 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     if (attach_ssr_surface)
     {
-        const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
-        const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
-        if (!ssr_surface_target || ssr_surface_width != w || ssr_surface_height != h)
+        if (!record_interp_aux)
         {
-            end_mesh_pass();
-            if (ssr_surface_target) SDL_ReleaseGPUTexture(device, ssr_surface_target);
-            SDL_GPUTextureCreateInfo desc{};
-            desc.type = SDL_GPU_TEXTURETYPE_2D;
-            desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            desc.width = ssr_surface_width = w;
-            desc.height = ssr_surface_height = h;
-            desc.layer_count_or_depth = desc.num_levels = 1;
-            ssr_surface_target = SDL_CreateGPUTexture(device, &desc);
-            if (!ssr_surface_target) throw std::runtime_error(SDL_GetError());
-            ssr_surface_source = nullptr;
+            const auto extent = cpu.rd32(cpu.rd32(0x214f90 + 0x1a04) + 16);
+            const unsigned w = ((extent & 4095) + 1) * scale, h = (((extent >> 12) & 4095) + 1) * scale;
+            if (!ssr_surface_target || ssr_surface_width != w || ssr_surface_height != h)
+            {
+                end_mesh_pass();
+                if (ssr_surface_target) SDL_ReleaseGPUTexture(device, ssr_surface_target);
+                SDL_GPUTextureCreateInfo desc{};
+                desc.type = SDL_GPU_TEXTURETYPE_2D;
+                desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+                desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                desc.width = ssr_surface_width = w;
+                desc.height = ssr_surface_height = h;
+                desc.layer_count_or_depth = desc.num_levels = 1;
+                ssr_surface_target = SDL_CreateGPUTexture(device, &desc);
+                if (!ssr_surface_target) throw std::runtime_error(SDL_GetError());
+                ssr_surface_source = nullptr;
+            }
         }
         clear_ssr_surface = ssr_surface_source != color_target || ssr_surface_depth != depth_target;
         ssr_surface_source = color_target;
