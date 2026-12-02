@@ -168,11 +168,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         // Keep the immediate road and cars right in front of the camera crisp and clear;
         // directional sunbeams ramp in cleanly past the foreground so bridges, gantries,
         // and trackside trees carve unmistakable 3D shadow volumes through lit air.
-        float mieRamp = smoothstep(10.0, 36.0, distMeters);
+        // Smoothly taper the integrand to zero at maxRange so distant terrain beyond maxRange
+        // lands seamlessly with C1 continuity into the horizon haze plateau.
+        float farTaper = 1.0 - smoothstep(maxRange * 0.68, maxRange, z);
+        float mieRamp = smoothstep(10.0, 36.0, distMeters) * farTaper;
         mieAccum += visibility * mieRamp * weight;
         // Skylight Rayleigh / aerial perspective builds smoothly with distance toward the
         // horizon, illuminated by the whole sky dome with subtle contrast in deep shadows.
-        float skyRamp = smoothstep(22.0, 95.0, distMeters);
+        float skyRamp = smoothstep(22.0, 95.0, distMeters) * farTaper;
         skyAccum += (0.55 + 0.45 * visibility) * skyRamp * weight;
 
         z0 = z1;

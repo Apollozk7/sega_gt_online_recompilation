@@ -165,7 +165,7 @@ bool UiUpscaler::ensure_ready(SDL_GPUCommandBuffer* cmd)
 
     try
     {
-        const auto weights_path = cache_directory() / "assets/realesr-animevideov3.bin";
+        const auto weights_path = cache_directory() / "assets/ui_sr_4x_compact_pretrain.bin";
         std::ifstream file(weights_path, std::ios::binary);
         std::vector<uint8_t> weights_data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         if (weights_data.size() != k_weights_bytes)

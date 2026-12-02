@@ -34,9 +34,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 #ifdef XBOX_SHAFTS
     if (inShaftMirror(uv)) return color;
     float rawDepth = sceneDepth.SampleLevel(depthSampler, uv, 0);
-    float z = shaftDepth(rawDepth);
     float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
-    bool isSky = rawDepth <= 0.0 || rawDepth >= 1.0 || z >= maxRange - 0.5;
+    float zLinear = shaftLinearDepth(rawDepth);
+    float z = min(zLinear, maxRange);
+    bool isClearedSky = rawDepth <= 0.0 || rawDepth >= 1.0 || zLinear >= shaftSkyDepth * 0.5;
+    float farPlane = sunRadiance.w > maxRange ? sunRadiance.w : 1600.0;
+    // Keep full aerial perspective on all distant course terrain (cliffs, trees, grandstands)
+    // beyond maxRange, fading smoothly only near the far clip / skybox dome radius so no
+    // sharp cutoff line can ever appear across the horizon.
+    float farSkyStart = max(maxRange * 1.5, farPlane * 0.72);
+    float farSkyEnd = max(farSkyStart + 120.0, farPlane * 0.94);
+    float skyMask = isClearedSky ? 1.0 : smoothstep(farSkyStart, farSkyEnd, zLinear);
     uint flags = uint(viewSign.w + 0.5);
     bool hdr = (flags & 4u) != 0u;
 
@@ -79,7 +87,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     sunBeamBase = lerp(sunBeamBase, aerialMatched, 0.22 * farFrac);
 
     float airmassBoost = isNight ? 1.0 : lerp(1.0, 1.55, lowSun);
-    float skyMieMask = isSky ? (isNight ? 0.20 : lerp(0.30, 0.58, lowSun)) : 1.0;
+    float skyMieBase = isNight ? 0.20 : lerp(0.30, 0.58, lowSun);
+    float skyMieMask = lerp(1.0, skyMieBase, skyMask);
     float mieIntensity = (isNight ? 0.12 : (lerp(0.26, 0.48, sunStrength) * airmassBoost)) * skyMieMask;
     float3 mieColor = sunBeamBase * mieIntensity;
 #else
@@ -127,7 +136,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     //    Near geometry stays crisp (T ~ 1); far scenery softly attenuates into cool sky-IBL
     //    aerial perspective while sky pixels keep T = 1 and receive only subtle sun glow.
     float aerialStrength = isNight ? 0.32 : lerp(0.65, 1.05, sunStrength);
-    float aerialTau = isSky ? 0.0 : (resolvedScatter.y * aerialStrength);
+    float aerialTau = (1.0 - skyMask) * (resolvedScatter.y * aerialStrength);
     float transmittance = exp(-aerialTau);
     float3 rayleighLight = aerialColor * (1.0 - transmittance);
     float3 mieLight = mieColor * resolvedScatter.x;

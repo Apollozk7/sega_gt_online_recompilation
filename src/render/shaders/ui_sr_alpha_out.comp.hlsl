@@ -59,6 +59,25 @@ void main(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID, uint3 tid : SV_
     uint2 packedBase = inRgba.Load2(pixelIdx * 8u);
     float baseA = unpack2(packedBase.y).y;
 
+    // If the source pixel and all 8 neighbours are fully transparent, the 4x
+    // alpha block is exactly zero — skip the conv so transparent regions stay
+    // perfectly clean (no DC lift around text or badge cutouts).
+    bool anyOpaque = false;
+    [unroll] for (int ny = -1; ny <= 1 && !anyOpaque; ++ny)
+    {
+        [unroll] for (int nx = -1; nx <= 1 && !anyOpaque; ++nx)
+        {
+            int2 nc = clamp(int2(tid.xy) + int2(nx, ny), int2(0, 0), maxCoord);
+            float na = unpack2(inRgba.Load2((uint(nc.y) * width + uint(nc.x)) * 8u + 4u).x).y;
+            anyOpaque = na > 0.0;
+        }
+    }
+    if (!anyOpaque)
+    {
+        alphaOut.Store4(pixelIdx * 16u, uint4(0u, 0u, 0u, 0u));
+        return;
+    }
+
     float4 sum0 = 0.0;
     float4 sum1 = 0.0;
     float4 sum2 = 0.0;

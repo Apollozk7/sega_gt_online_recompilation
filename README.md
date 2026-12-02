@@ -81,7 +81,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |
 | **Frame rate & V-Sync** | 30–1000 FPS cap (or `0` = uncapped) with live V-Sync; game physics stay locked at 60 Hz |
 | **HD fonts** | 4× traced and re-rasterized bitmap UI fonts for crisp high-DPI text |
-| **HD UI textures** | Live-toggleable 4× GPU AI super-resolution (Real-ESRGAN AnimeVideo-v3 + neural alpha reconstruction) for menus, badges, logos, panels, and HUD |
+| **HD UI textures** | Live-toggleable 4× shape-faithful super-resolution (non-GAN, text-preserving) for menus, badges, logos, panels, and HUD |
 | **Spatial 3D audio** | Native SDL3 mixer with HRTF 3D spatialization and Xbox custom soundtrack (`MUSIC` / `ST.DB`) support |
 
 ### Controls

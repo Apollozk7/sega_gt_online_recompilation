@@ -5,10 +5,11 @@
 
 namespace sgt::host
 {
-// Native GPU compute upscaler for Xbox UI bitmap textures using
-// Real-ESRGAN AnimeVideo-v3 (SRVGGNetCompact, 4x, 64 channels, 16 body convs, FP16 weights).
-// Runs directly on SDL_GPU (Direct3D 12 and Vulkan) with zero CPU readbacks and
-// reconstructs both RGB (with alpha-aware border color bleed) and smooth 4x alpha masks.
+// Native GPU compute upscaler for Xbox UI bitmap textures using the
+// 4x-Compact-Pretrain model (SRVGGNetCompact, 4x, 64 channels, 16 body convs,
+// pure pixel/PSNR loss, zero GAN). Runs directly on SDL_GPU (Direct3D 12 and
+// Vulkan) with zero CPU readbacks and reconstructs both RGB (with alpha-aware
+// border color bleed) and smooth 4x alpha masks.
 class UiUpscaler
 {
 public:

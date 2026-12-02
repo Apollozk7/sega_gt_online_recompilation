@@ -5,7 +5,7 @@ cbuffer ShaftSettings : register(b0, space3)
     float4 viewSign;          // sign(m0), sign(m5), sign(m11), flags (bit0=hasCSM, bit1=hasPlayer, bit2=hdrOutput, bit3=isNight)
     float4 sunWorldDir;       // xyz = world-space unit dir TOWARD sun/moon, w = sunStrength (0..1)
     float4 sunViewDir;        // xyz = positive-Z view-space unit dir TOWARD sun/moon, w = sunElevation (sin(elev))
-    float4 sunRadiance;       // rgb = un-premultiplied linear stage sun diffuse radiance, w = directShare (0..1)
+    float4 sunRadiance;       // rgb = un-premultiplied linear stage sun diffuse radiance, w = skyFarDepth
     float4 mirrorRect;        // normalized UV rect (x0, y0, x1, y1) of rear-view mirror
     float4 invViewRow0;       // eye -> world row 0 (w = camWorld.x)
     float4 invViewRow1;       // eye -> world row 1 (w = camWorld.y)
@@ -24,13 +24,19 @@ bool inShaftMirror(float2 uv)
     return mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw);
 }
 
-static const float shaftRange = 260.0;
+static const float shaftRange = 320.0;
+static const float shaftSkyDepth = 1e6;
+
+float shaftLinearDepth(float d)
+{
+    if (d <= 0.0 || d >= 1.0) return shaftSkyDepth;
+    float denom = d * clipZW.y - clipZW.x;
+    if (abs(denom) <= 1e-7) return shaftSkyDepth;
+    return abs((clipZW.z - d * clipZW.w) / denom);
+}
 
 float shaftDepth(float d)
 {
     float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
-    if (d <= 0.0 || d >= 1.0) return maxRange;
-    float denom = d * clipZW.y - clipZW.x;
-    if (abs(denom) <= 1e-7) return maxRange;
-    return min(maxRange, abs((clipZW.z - d * clipZW.w) / denom));
+    return min(maxRange, shaftLinearDepth(d));
 }

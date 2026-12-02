@@ -4725,8 +4725,18 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 const auto& sr = depth_image->second.sun_radiance;
                 radiance = {sr[0], sr[1], sr[2], kl[3]};
             }
+            const float near_z = std::abs(m[10]) > 1e-6f ? std::abs(m[14] / m[10]) : 0.1f;
+            float far_z = std::abs(m[10] - m[11]) > 1e-6f ? std::abs(m[14] / (m[10] - m[11])) : 1600.f;
+            if (!(near_z > 0.f) || !(far_z > near_z) || !std::isfinite(near_z) || !std::isfinite(far_z))
+                far_z = 1600.f;
+            float sky_far_depth = far_z;
+            if (stage_lighting.valid && stage_lighting.fog_valid && std::isfinite(stage_lighting.fog_end) && stage_lighting.fog_end > 400.f)
+                sky_far_depth = (std::min)(far_z, (std::max)(stage_lighting.fog_end * 1.15f, 1600.f));
+            else
+                sky_far_depth = (std::min)(far_z, 3000.f);
+            radiance[3] = sky_far_depth;
             std::array<float, 4> sun_up_range = frame_shadows.sun_up;
-            sun_up_range[3] = 260.f;
+            sun_up_range[3] = 320.f;
             const std::array<float, 4> uniforms[]{
                 depth_image->second.projection,
                 focal,

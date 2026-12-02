@@ -94,7 +94,7 @@ const Presentation presentation[]{
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
-    {"game", "high_quality_ui", interface_section, L"HD UI textures", "4x AI upscaled menus, badges and HUD"},
+    {"game", "high_quality_ui", interface_section, L"HD UI textures", "4x shape-faithful upscaling for menus, badges and HUD"},
     {"game", "speedometer_mph", interface_section, L"MPH speedometer", "Display speed in MPH instead of km/h"},
     {"game", "hide_car_scene_ui_on_idle", interface_section, L"Hide idle UI", "Hide menus after 10s idle in car views"},
     {"game", "garage_sorting_favourites", interface_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
