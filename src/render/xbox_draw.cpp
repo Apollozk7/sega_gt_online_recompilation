@@ -1434,7 +1434,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         wheel_curr_uv0 = curr_uv_row0;
         wheel_curr_uv1 = curr_uv_row1;
         wheel_curr_w = curr_w_row;
-        const bool is_car = indexed_car && original_material && indexed_mesh.owner < 16;
+        const bool is_car = indexed_motion_car && original_material && indexed_motion_mesh.owner < 16;
         interp_is_car = is_car;
         const bool has_mv = current_camera.valid &&
             (model_view[0][15] != 0.f || model_view[0][0] != 0.f || model_view[0][5] != 0.f || model_view[0][10] != 0.f);
@@ -1447,8 +1447,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 ex * current_inv_view[1] + ey * current_inv_view[5] + ez * current_inv_view[9] + current_inv_view[13],
                 ex * current_inv_view[2] + ey * current_inv_view[6] + ez * current_inv_view[10] + current_inv_view[14]};
         }
-        if (is_car && has_mv && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX &&
-            !curr_car_worlds[indexed_mesh.owner].valid)
+        if (is_car && has_mv && !indexed_motion_mesh.rotating_wheel() && indexed_motion_mesh.corner == UINT32_MAX &&
+            !curr_car_worlds[indexed_motion_mesh.owner].valid)
         {
             using namespace DirectX;
             XMFLOAT4X4 mv_t(model_view[0].data()), inv_v(current_inv_view.data());
@@ -1457,20 +1457,20 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             {
                 XMFLOAT4X4 w;
                 XMStoreFloat4x4(&w, world_m);
-                std::memcpy(curr_car_worlds[indexed_mesh.owner].world.data(), &w, sizeof(w));
-                curr_car_worlds[indexed_mesh.owner].valid = true;
+                std::memcpy(curr_car_worlds[indexed_motion_mesh.owner].world.data(), &w, sizeof(w));
+                curr_car_worlds[indexed_motion_mesh.owner].valid = true;
             }
         }
         DrawMotionKey base_key{};
         if (is_car)
         {
             base_key.a = (1ull << 63) |
-                (uint64_t(indexed_mesh.owner & 0xffu) << 55) |
-                (uint64_t(indexed_mesh.corner & 0xfu) << 51) |
-                (uint64_t(indexed_mesh.wheel & 0xfu) << 47) |
-                (uint64_t(indexed_mesh.caller & 0x7fffu) << 32) |
+                (uint64_t(indexed_motion_mesh.owner & 0xffu) << 55) |
+                (uint64_t(indexed_motion_mesh.corner & 0xfu) << 51) |
+                (uint64_t(indexed_motion_mesh.wheel & 0xfu) << 47) |
+                (uint64_t(indexed_motion_mesh.caller & 0x7fffu) << 32) |
                 uint64_t(indexed_material);
-            base_key.b = (uint64_t(indexed_mesh.model & 0xffffu) << 48) |
+            base_key.b = (uint64_t(indexed_motion_mesh.model & 0xffffu) << 48) |
                 (uint64_t(input_count & 0xffffu) << 32) |
                 uint64_t(vertex_offsets[0]);
         }
@@ -1584,12 +1584,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
             }
             if (!resolved && is_car && has_mv && previous_vp980_valid &&
-                curr_car_worlds[indexed_mesh.owner].valid && prev_car_worlds[indexed_mesh.owner].valid)
+                curr_car_worlds[indexed_motion_mesh.owner].valid && prev_car_worlds[indexed_motion_mesh.owner].valid)
             {
                 using namespace DirectX;
                 XMFLOAT4X4 mv_t(model_view[0].data()), inv_v(current_inv_view.data());
-                XMFLOAT4X4 cw(curr_car_worlds[indexed_mesh.owner].world.data());
-                XMFLOAT4X4 pw(prev_car_worlds[indexed_mesh.owner].world.data());
+                XMFLOAT4X4 cw(curr_car_worlds[indexed_motion_mesh.owner].world.data());
+                XMFLOAT4X4 pw(prev_car_worlds[indexed_motion_mesh.owner].world.data());
                 XMFLOAT4X4 pvp(previous_vp980.data());
                 const auto prev_comp_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v) *
                     XMMatrixInverse(nullptr, XMLoadFloat4x4(&cw)) * XMLoadFloat4x4(&pw) * XMLoadFloat4x4(&pvp);
@@ -1626,9 +1626,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             wheel_motion_resolved = true;
             constants.motion_jitter[3] = is_car
-                ? (indexed_mesh.rotating_wheel()
-                    ? float(32u + indexed_mesh.owner * 4u + (indexed_mesh.corner & 3u))
-                    : float(2u + indexed_mesh.owner))
+                ? (indexed_motion_mesh.rotating_wheel()
+                    ? float(32u + indexed_motion_mesh.owner * 4u + (indexed_motion_mesh.corner & 3u))
+                    : float(2u + indexed_motion_mesh.owner))
                 : 1.f;
         }
     }
@@ -1767,6 +1767,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // Bitmap sprites and glyphs use the SDK screen program with a single asset texture.
     const bool ui_texture = !fixed && !preview && !projected_texture && !points && !pitched &&
         !sampled_target && !unit.texture && material.sampler_count == 1 && !material.projector_only;
+    const bool ui_upscale_candidate = (ui_texture || (pitched && !fixed && !preview && !projected_texture &&
+        !points && !sampled_target && !unit.texture && material.sampler_count == 1 &&
+        !material.projector_only && !material.four_tap)) && high_quality_ui;
     const bool ui_bilinear = ui_texture && anisotropic_filtering;
     if (ui_texture && logged_ui_filter != int(ui_bilinear))
     {
@@ -1774,7 +1777,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             << ", original filter 0x" << std::hex << unit.filter << std::dec << ".\n" << std::flush;
         logged_ui_filter = int(ui_bilinear);
     }
-    const auto sampler_for = [&](const TextureUnit& t, bool aniso) {
+    const auto sampler_for = [&](const TextureUnit& t, bool aniso, bool hd_ui_mip = false) {
         const unsigned minify = (t.filter >> 16) & 255;
         // Each Xbox texture stage owns its minification filter. In particular a
         // point-sampled mask must stay point-sampled beside a filtered base map.
@@ -1783,7 +1786,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         // Each 2D image or cube face uses U/V. W only addresses slices on a
         // volume. The replay retains its previous volume's W border mode.
         const uint32_t address = black_border_reflection(t) ? 0x030303 : (t.format & 0xf0) == 0x20 ? (t.address_mode & ~0xf0000u) | 0x10000 : t.address_mode;
-        const std::array<uint32_t, 3> key{address, t.filter, unsigned(aniso) | (unsigned(ui_bilinear) << 1)};
+        const std::array<uint32_t, 3> key{address, t.filter, unsigned(aniso) | (unsigned(ui_bilinear) << 1) | (unsigned(hd_ui_mip) << 2)};
         const uint32_t shash = ((key[0] * 31u + key[1]) * 31u + key[2]) * 2654435761u;
         auto& last = recent_samplers[shash >> 24];
         if (last && last->first == key)
@@ -1796,9 +1799,15 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         auto& sampler = entry->second;
         if (sampler) return sampler;
         SDL_GPUSamplerCreateInfo desc{};
-        desc.min_filter = ui_bilinear || !(minify & 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-        desc.mag_filter = ui_bilinear || (t.filter >> 24) == 2 ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-        if (mipmapped)
+        desc.min_filter = hd_ui_mip || ui_bilinear || !(minify & 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        desc.mag_filter = hd_ui_mip || ui_bilinear || (t.filter >> 24) == 2 ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        if (hd_ui_mip)
+        {
+            desc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+            desc.mip_lod_bias = -0.35f;
+            desc.max_lod = 2.f;
+        }
+        else if (mipmapped)
         {
             desc.mipmap_mode = minify >= 5 ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
             const int bias = int(t.filter & 0xfff) - int(t.filter & 0x1000);
@@ -1828,6 +1837,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         return sampler;
     };
     SDL_GPUTexture* texture = nullptr;
+    bool used_hd_ui = false;
     if (!material.diffuse && !material.reflection_only && !material.projector_only)
     {
         if (sampled_target && swizzled_target->second == color_target) texture = color_target;
@@ -1835,7 +1845,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         else
         {
             const auto glyph = (ui_texture && !glyph_offsets.empty()) ? glyph_offsets.find(unit.offset) : glyph_offsets.end();
-            texture = upload_guest_texture(cpu, unit, glyph != glyph_offsets.end());
+            texture = upload_guest_texture(cpu, unit, glyph != glyph_offsets.end(), ui_upscale_candidate, &used_hd_ui);
             if (glyph != glyph_offsets.end() && SDL_getenv("SGT_VERIFY_SCENES"))
             {
                 static bool reported = false;
@@ -1900,7 +1910,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             interp_tex0_filtered = true;
     }
     if ((gaussian_ramp || material.projector_only) && !screen_pipeline) create_screen_pipeline();
-    SDL_GPUTextureSamplerBinding bindings[4]{{texture, material.diffuse ? nullptr : (gaussian_ramp || material.projector_only) ? screen_sampler : sampler_for(unit, anisotropic)}};
+    SDL_GPUTextureSamplerBinding bindings[4]{{texture, material.diffuse ? nullptr : (gaussian_ramp || material.projector_only) ? screen_sampler : sampler_for(unit, anisotropic, used_hd_ui)}};
     if (material.projector)
     {
         const auto& t = texture_units[0];
@@ -2103,22 +2113,22 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         color_format == rgba_target_format;
     WheelFrame* wheel = nullptr;
     unsigned wheel_id = 0;
-    const bool track_wheel = indexed_mesh.rotating_wheel() && original_material &&
+    const bool track_wheel = indexed_motion_mesh.rotating_wheel() && original_material &&
         course_renderer_entered && fixed && !mirror_active && !count_visibility &&
         (use_motion_blur || interp_recording_active() || (check_geometry && !verified_wheel));
     if (track_wheel)
     {
-        wheel_id = 1 + indexed_mesh.owner * 4 + indexed_mesh.wheel;
+        wheel_id = 1 + indexed_motion_mesh.owner * 4 + indexed_motion_mesh.wheel;
         wheel = &wheel_frames[wheel_id - 1];
         if (wheel->frame != guest_frame)
         {
-            const bool consecutive = wheel->frame + 1 == guest_frame && wheel->model == indexed_mesh.model;
+            const bool consecutive = wheel->frame + 1 == guest_frame && wheel->model == indexed_motion_mesh.model;
             float delta = 0.f;
             if (consecutive)
             {
                 constexpr float k_pi = 3.14159265358979323846f;
                 constexpr float k_two_pi = 2.f * k_pi;
-                delta = indexed_mesh.spin - wheel->spin;
+                delta = indexed_motion_mesh.spin - wheel->spin;
                 if (wheel->has_prev_delta)
                 {
                     delta += k_two_pi * std::round((wheel->delta - delta) / k_two_pi);
@@ -2128,7 +2138,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     delta -= k_two_pi * std::round(delta / k_two_pi);
                 }
             }
-            *wheel = {guest_frame, indexed_mesh.model, indexed_mesh.spin, delta, consecutive, consecutive};
+            *wheel = {guest_frame, indexed_motion_mesh.model, indexed_motion_mesh.spin, delta, consecutive, consecutive};
         }
     }
     const bool check_wheel = check_geometry && !verified_wheel && wheel && wheel->history && std::abs(wheel->delta) > 1e-6f &&
@@ -3591,8 +3601,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.has_prev_mv = interp_has_prev_mv;
         op.is_static_world = interp_is_static_world;
         op.is_car = interp_is_car;
-        op.car_owner = interp_is_car ? uint8_t(indexed_mesh.owner) : 0xffu;
-        op.is_wheel = interp_is_car && indexed_mesh.rotating_wheel();
+        op.car_owner = interp_is_car ? uint8_t(indexed_motion_mesh.owner) : 0xffu;
+        op.is_wheel = interp_is_car && indexed_motion_mesh.rotating_wheel();
         op.wheel_slot = (op.is_wheel && wheel_id > 0 && wheel_id <= 64) ? uint8_t(wheel_id - 1) : 0xffu;
         op.wheel_delta_spin = (wheel && wheel->history) ? wheel->delta : 0.f;
         if (op.is_wheel && op.wheel_slot < 64)

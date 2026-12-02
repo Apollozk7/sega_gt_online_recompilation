@@ -1012,6 +1012,12 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             g.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(g.renderer), std::memory_order_relaxed);
             g.use_mirror = sgt::host::renderer_graphics_upgrades(g.renderer);
             g.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(g.renderer), "sgt.high_quality_fonts", true);
+            {
+                bool ui_on = SDL_GetBooleanProperty(SDL_GetRendererProperties(g.renderer), "sgt.high_quality_ui", true);
+                if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
+                    ui_on = env_ui[0] != '0';
+                g.high_quality_ui = ui_on;
+            }
             g.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(g.renderer);
             g.playstation_prompts = sgt::host::active_prompt_style == sgt::host::PromptStyle::playstation &&
                                     sgt::host::renderer_qol(g.renderer, "modern_controls") &&

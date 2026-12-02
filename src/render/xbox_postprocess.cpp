@@ -4826,15 +4826,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     std::vector<WheelCandidate> candidates;
                     candidates.reserve(24);
 
-                    for (const auto& w : frame_wheel_hubs)
+                    for (const auto& wh : frame_wheel_hubs)
                     {
-                        if (!w.active || w.motion_layer < 32u)
+                        if (!wh.active || wh.motion_layer < 32u)
                             continue;
-                        float angle = w.delta_spin / (std::max)(interp_blur_scale, 0.25f);
+                        float angle = wh.delta_spin / (std::max)(interp_blur_scale, 0.25f);
                         if (!std::isfinite(angle) || std::fabs(angle) < 0.0001f)
                             continue;
 
-                        const auto& mv = w.model_view;
+                        const auto& mv = wh.model_view;
                         const std::array<float, 3> c0{mv[0] * sx, mv[4] * sy, mv[8] * sz};
                         const std::array<float, 3> c1{mv[1] * sx, mv[5] * sy, mv[9] * sz};
                         const std::array<float, 3> c2{mv[2] * sx, mv[6] * sy, mv[10] * sz};
@@ -4861,7 +4861,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                             angle = -angle;
                         }
 
-                        const float cx = w.has_bounds ? 0.5f * (w.local_min[0] + w.local_max[0]) : 0.f;
+                        const float cx = wh.has_bounds ? 0.5f * (wh.local_min[0] + wh.local_max[0]) : 0.f;
                         const std::array<float, 3> pivot{
                             origin[0] + c0[0] * cx,
                             origin[1] + c0[1] * cx,
@@ -4869,13 +4869,13 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
 
                         float radius = 0.f;
                         float half_width = 0.f;
-                        if (w.has_bounds)
+                        if (wh.has_bounds)
                         {
-                            const float cy = 0.5f * (w.local_min[1] + w.local_max[1]);
-                            const float cz = 0.5f * (w.local_min[2] + w.local_max[2]);
-                            const float ex = 0.5f * (w.local_max[0] - w.local_min[0]);
-                            const float ey = 0.5f * (w.local_max[1] - w.local_min[1]);
-                            const float ez = 0.5f * (w.local_max[2] - w.local_min[2]);
+                            const float cy = 0.5f * (wh.local_min[1] + wh.local_max[1]);
+                            const float cz = 0.5f * (wh.local_min[2] + wh.local_max[2]);
+                            const float ex = 0.5f * (wh.local_max[0] - wh.local_min[0]);
+                            const float ey = 0.5f * (wh.local_max[1] - wh.local_min[1]);
+                            const float ez = 0.5f * (wh.local_max[2] - wh.local_min[2]);
                             for (int face = 0; face < 6; ++face)
                             {
                                 const float lx = cx + (face == 0 ? ex : face == 1 ? -ex : 0.f);
@@ -4903,16 +4903,16 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                             continue;
 
                         std::array<float, 2> travel{0.f, 0.f};
-                        if (w.has_prev_uv)
+                        if (wh.has_prev_uv)
                         {
-                            const float cw = w.curr_w_row[0] * cx + w.curr_w_row[3];
-                            const float pw = w.prev_w_row[0] * cx + w.prev_w_row[3];
+                            const float cw = wh.curr_w_row[0] * cx + wh.curr_w_row[3];
+                            const float pw = wh.prev_w_row[0] * cx + wh.prev_w_row[3];
                             if (cw > 1e-4f && pw > 1e-4f)
                             {
-                                const float cu = (w.curr_uv_row0[0] * cx + w.curr_uv_row0[3]) / cw;
-                                const float cv = (w.curr_uv_row1[0] * cx + w.curr_uv_row1[3]) / cw;
-                                const float pu = (w.prev_uv_row0[0] * cx + w.prev_uv_row0[3]) / pw;
-                                const float pv = (w.prev_uv_row1[0] * cx + w.prev_uv_row1[3]) / pw;
+                                const float cu = (wh.curr_uv_row0[0] * cx + wh.curr_uv_row0[3]) / cw;
+                                const float cv = (wh.curr_uv_row1[0] * cx + wh.curr_uv_row1[3]) / cw;
+                                const float pu = (wh.prev_uv_row0[0] * cx + wh.prev_uv_row0[3]) / pw;
+                                const float pv = (wh.prev_uv_row1[0] * cx + wh.prev_uv_row1[3]) / pw;
                                 if (std::isfinite(pu - cu) && std::isfinite(pv - cv))
                                 {
                                     travel = {pu - cu, pv - cv};
@@ -4939,7 +4939,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                             coverage = reach;
                         }
 
-                        candidates.push_back({pivot, axis, angle, radius, half_width, w.motion_layer, travel, wb, coverage});
+                        candidates.push_back({pivot, axis, angle, radius, half_width, wh.motion_layer, travel, wb, coverage});
                     }
 
                     constexpr size_t k_max_hubs = 8;

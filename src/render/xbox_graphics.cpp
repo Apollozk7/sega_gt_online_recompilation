@@ -1104,6 +1104,12 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             f.graphics.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(f.renderer), std::memory_order_relaxed);
             f.mirror = sgt::host::renderer_graphics_upgrades(f.renderer);
             f.graphics.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(f.renderer), "sgt.high_quality_fonts", true);
+            {
+                bool ui_on = SDL_GetBooleanProperty(SDL_GetRendererProperties(f.renderer), "sgt.high_quality_ui", true);
+                if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
+                    ui_on = env_ui[0] != '0';
+                f.graphics.high_quality_ui = ui_on;
+            }
             f.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(f.renderer);
             f.graphics.playstation_prompts = sgt::host::active_prompt_style == sgt::host::PromptStyle::playstation &&
                                              sgt::host::renderer_qol(f.renderer, "modern_controls") &&
@@ -1521,6 +1527,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     prev_car_worlds = curr_car_worlds;
     curr_car_worlds = {};
     frame_wheel_hubs = {};
+    deferred_car_meshes = {};
+    end_deferred_car_material();
     previous_headlights = sampled_headlights;
     sampled_headlights = {};
     frame_headlights = {};
@@ -1660,6 +1668,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     }
     flip_pending = true;
     flip_read = (flip_read + 1) % flip_modulo;
+    ++hd_ui_frame_index;
+    hd_ui_frame_pixels = 0;
     if (!logged_present)
     {
         log << "SDL presented Xbox scanout at 0x" << std::hex << address << std::dec << std::endl;
@@ -1796,7 +1806,9 @@ XboxGraphics::~XboxGraphics()
         if (entry.second.texture) SDL_ReleaseGPUTexture(device, entry.second.texture);
         if (entry.second.glyph) SDL_ReleaseGPUTexture(device, entry.second.glyph);
         if (entry.second.hd_sprite) SDL_ReleaseGPUTexture(device, entry.second.hd_sprite);
+        if (entry.second.hd_ui) SDL_ReleaseGPUTexture(device, entry.second.hd_ui);
     }
+    ui_upscaler.destroy();
     for (const auto& entry : greek_font_atlases)
     {
         if (entry.second.gpu) SDL_ReleaseGPUTexture(device, entry.second.gpu);

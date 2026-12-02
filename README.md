@@ -62,7 +62,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Reflections (SSR)** | Live car environment reflections plus screen-space reflections of track scenery and nearby cars |
 | **Volumetric sun shafts** | Filtered, shadowed volumetric sunlight shafts during races |
 | **HDR & GT7 tone mapping** | 16-bit linear HDR rendering & Windows HDR display output, Gran Turismo 7 highlight roll-off curve, and percentile auto-exposure |
-| **Bloom & motion blur** | Multiscale glow on headlights/highlights plus depth-aware camera, car, and spinning-wheel motion blur (keeping HUD sharp) |
+| **Bloom & motion blur** | Multiscale glow on headlights/highlights plus depth-aware camera/car motion blur and curved radial wheel motion blur around each spinning wheel's 3D hub (keeping tires, fenders, calipers, and HUD sharp) |
 | **Sharpening & filtering** | AMD FidelityFX CAS sharpening, 16× anisotropic filtering on 3D surfaces, and smooth UI filtering |
 
 ### Display & Audio
@@ -76,6 +76,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |
 | **Frame rate & V-Sync** | 30–1000 FPS cap (or `0` = uncapped) with live V-Sync; game physics stay locked at 60 Hz |
 | **HD fonts** | 4× traced and re-rasterized bitmap UI fonts for crisp high-DPI text |
+| **HD UI textures** | Live-toggleable 4× GPU AI super-resolution (Real-ESRGAN AnimeVideo-v3 + neural alpha reconstruction) for menus, badges, logos, panels, and HUD |
 | **Spatial 3D audio** | Native SDL3 mixer with HRTF 3D spatialization and Xbox custom soundtrack (`MUSIC` / `ST.DB`) support |
 
 ### Controls

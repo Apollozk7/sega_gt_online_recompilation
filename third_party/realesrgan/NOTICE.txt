@@ -1,0 +1,8 @@
+Real-ESRGAN AnimeVideo-v3 (SRVGGNetCompact, 4x, 64 channels, 16 body convolutions)
+Source: https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0
+Upstream file: realesr-animevideov3.pth
+Upstream SHA-256: b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d
+License: BSD 3-Clause License (Copyright (c) 2021, Xintao Wang)
+
+realesr-animevideov3.bin contains the exact model weights repackaged into
+IEEE-754 float16 layout for direct GPU compute shader inference in SDL3 GPU.

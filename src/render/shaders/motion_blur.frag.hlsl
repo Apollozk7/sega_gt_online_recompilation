@@ -618,8 +618,8 @@ float4 main(Input input) : SV_Target0
     float spinNoise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
     spinner s       = (spinner)0;
     float3 anchor   = 0.0;
-    bool spinning   = false;
-    bool swept      = false;
+    bool spinning    = false;
+    bool swept       = false;
     bool hasSpinners = exposure.x > 0.0 && jitterUV.w > 0.5 &&
                        all(uv >= radialBounds.xy) && all(uv <= radialBounds.zw);
     if (hasSpinners)

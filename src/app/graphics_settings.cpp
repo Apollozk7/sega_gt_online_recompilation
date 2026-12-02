@@ -251,6 +251,9 @@ bool apply_lighting_switches(SDL_Renderer* renderer, const GraphicsSettings& set
     if (!SDL_HasProperty(properties, "sgt.high_quality_fonts") &&
         !SDL_SetBooleanProperty(properties, "sgt.high_quality_fonts", settings.high_quality_fonts))
         return false;
+    if (!SDL_HasProperty(properties, "sgt.high_quality_ui") &&
+        !SDL_SetBooleanProperty(properties, "sgt.high_quality_ui", settings.high_quality_ui))
+        return false;
     if (!SDL_SetBooleanProperty(properties, "sgt.track_lighting", settings.track_lighting))
         return false;
     if (!SDL_SetBooleanProperty(properties, "sgt.headlight_illumination",
@@ -568,6 +571,12 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: HD fonts updated.");
         }
+        if (next.high_quality_ui != previous.high_quality_ui)
+        {
+            if (!SDL_SetBooleanProperty(props, "sgt.high_quality_ui", next.high_quality_ui))
+                throw std::runtime_error(SDL_GetError());
+            std::puts("Settings: HD UI textures updated.");
+        }
         if (next.widescreen != previous.widescreen || next.ultrawide != previous.ultrawide)
         {
             if (!apply_aspect_ratio(renderer, SDL_GetRenderWindow(renderer), next.widescreen, next.ultrawide, true))
@@ -834,6 +843,13 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
             if (!seen_flags.insert(key).second)
                 fail("Duplicate " + key);
             result.graphics.high_quality_fonts = parse_boolean(key, value, fail);
+            continue;
+        }
+        if (section == "game" && key == "high_quality_ui")
+        {
+            if (!seen_flags.insert(key).second)
+                fail("Duplicate " + key);
+            result.graphics.high_quality_ui = parse_boolean(key, value, fail);
             continue;
         }
         // Retired option: menus always use the original presentation.

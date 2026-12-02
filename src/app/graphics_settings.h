@@ -79,6 +79,7 @@ struct GraphicsSettings
 {
     bool graphics_upgrades = true;
     bool high_quality_fonts = true;
+    bool high_quality_ui = true;
     GameplaySettings gameplay;
     WheelSettings wheel;
     OcclusionSettings occlusion;

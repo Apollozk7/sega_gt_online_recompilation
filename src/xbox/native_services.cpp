@@ -3503,6 +3503,29 @@ uint32_t prepare_material_flags(Cpu& cpu, XboxFiles& files, XboxGraphics* graphi
 uint32_t begin_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* graphics, XboxInput* input,
                              XboxAudio& audio, std::ostream& log)
 {
+    const uint32_t deferred_ret_pc = cpu.rd32(cpu.r[4]);
+    const bool from_deferred_queue = (deferred_ret_pc == 0x1728fau || deferred_ret_pc == 0x172936u);
+    if (graphics)
+    {
+        if (from_deferred_queue)
+        {
+            const uint32_t entry_ptr = cpu.r[6];
+            if (entry_ptr >= 0x5f5f48u && entry_ptr < 0x5f5f48u + 1500u * 0x74u &&
+                (entry_ptr - 0x5f5f48u) % 0x74u == 0)
+            {
+                const uint32_t slot = (entry_ptr - 0x5f5f48u) / 0x74u;
+                graphics->begin_deferred_car_material(cpu, slot, cpu.rd32(cpu.r[4] + 4));
+            }
+            else
+            {
+                graphics->end_deferred_car_material();
+            }
+        }
+        else
+        {
+            graphics->end_deferred_car_material();
+        }
+    }
     cpu.r[4] -= 8;
     cpu.r[0] = cpu.rd32(0x214dfc);
     cpu.push32(cpu.r[6]);
@@ -3586,7 +3609,10 @@ uint32_t begin_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* graphics,
     cpu.eip = prepare_material_flags(cpu, files, graphics, input, audio, log);
     if (cpu.eip != 0x172023) return cpu.eip;
     if (graphics) graphics->consume_commands_inline(cpu, log);
-    return finish_material_draw(cpu, files, graphics, input, audio, log);
+    const uint32_t finish_pc = finish_material_draw(cpu, files, graphics, input, audio, log);
+    if (graphics && from_deferred_queue && finish_pc == deferred_ret_pc)
+        graphics->end_deferred_car_material();
+    return finish_pc;
 }
 
 uint32_t mesh_shading(Cpu&, XboxFiles&, XboxGraphics*, XboxInput*, XboxAudio&, std::ostream&);
@@ -4626,6 +4652,7 @@ uint32_t transparent_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* gra
             cpu.r[0] &= ~0xffu;
             return cpu.pop32();
         }
+        if (graphics) graphics->record_deferred_car_mesh(cpu, uint32_t(count), material);
         bool pushed_world = false;
         if (cpu.rd32(0x5f5f40) == 0)
         {

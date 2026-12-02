@@ -63,6 +63,9 @@ files += [
     ("libxess.dll", xess / "bin/libxess.dll"),
     ("licenses/intel-xess/LICENSE.txt", xess / "LICENSE.txt"),
     ("assets/sssr-blue-noise.bin", root / "third_party/fidelityfx/blue_noise.bin"),
+    ("assets/realesr-animevideov3.bin", root / "third_party/realesrgan/realesr-animevideov3.bin"),
+    ("licenses/realesrgan/LICENSE", root / "third_party/realesrgan/LICENSE"),
+    ("licenses/realesrgan/NOTICE.txt", root / "third_party/realesrgan/NOTICE.txt"),
     ("licenses/cortao/LICENSE", root / "third_party/cortao/LICENSE"),
     ("licenses/spartan/LICENSE.md", root / "third_party/spartan/LICENSE.md"),
 ]

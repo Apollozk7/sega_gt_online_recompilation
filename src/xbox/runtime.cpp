@@ -2797,11 +2797,13 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             car_render_stack = c.r[4];
             car_render_thread = c.fs_base;
             car_render_return = c.rd32(c.r[4]);
+            if (graphics) graphics->set_active_car_context(car_render_stack, car_render_thread, car_mesh);
         }
         else if (c.eip == car_render_return && c.fs_base == car_render_thread && c.r[4] > car_render_stack)
         {
             car_render_stack = 0;
             car_render_return = 0;
+            if (graphics) graphics->clear_active_car_context();
         }
         if (!interrupted && car_render_stack && c.fs_base == car_render_thread)
         {
@@ -2824,6 +2826,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                     // 0x3fd52 submits the auxiliary wheel/caliper mesh for corner EBP.
                     car_mesh.corner = c.r[5];
                 }
+                if (graphics) graphics->set_active_car_mesh(car_mesh);
                 if (!c.rd8(0x4bba14))
                 {
                     const auto slot = c.rd32(0x4bba00);
@@ -2845,6 +2848,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                         if (queued.model == car_mesh.model && queued.owner == car_mesh.owner)
                             car_mesh = queued;
                     }
+                    if (graphics) graphics->set_active_car_mesh(car_mesh);
                 }
             }
         }

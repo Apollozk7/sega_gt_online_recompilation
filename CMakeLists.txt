@@ -68,6 +68,7 @@ add_executable(sega_gt_online
     src/render/xbox_road_markings.cpp
     src/render/font_rasterizer.cpp
     src/render/ui_text.cpp
+    src/render/ui_upscaler.cpp
     src/render/controller_icons.cpp
 
     # Audio engine & HRTF spatialization
@@ -319,6 +320,11 @@ compile_shader(ssr_intersect            comp "${SHADER_SRC_DIR}/ssr_intersect.co
 compile_shader(ssr_reproject            comp "${SHADER_SRC_DIR}/ssr_reproject.comp.hlsl"            PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=rgba16f u2=r16f u3=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
 compile_shader(ssr_prefilter            comp "${SHADER_SRC_DIR}/ssr_prefilter.comp.hlsl"            PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
 compile_shader(ssr_temporal             comp "${SHADER_SRC_DIR}/ssr_temporal.comp.hlsl"             PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+compile_shader(ui_sr_prep               comp "${SHADER_SRC_DIR}/ui_sr_prep.comp.hlsl"               PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
+compile_shader(ui_sr_in                 comp "${SHADER_SRC_DIR}/ui_sr_in.comp.hlsl"                 PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
+compile_shader(ui_sr_conv               comp "${SHADER_SRC_DIR}/ui_sr_conv.comp.hlsl"               PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
+compile_shader(ui_sr_alpha_out          comp "${SHADER_SRC_DIR}/ui_sr_alpha_out.comp.hlsl"          PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
+compile_shader(ui_sr_out                comp "${SHADER_SRC_DIR}/ui_sr_out.comp.hlsl"                PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba8)
 
 add_custom_target(compiled_shaders DEPENDS ${COMPILED_SHADERS})
 add_dependencies(sega_gt_online compiled_shaders)
@@ -351,6 +357,9 @@ if(WIN32)
             "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/LICENSE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/NOTICE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/blue_noise.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/realesrgan/realesr-animevideov3.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/realesrgan/LICENSE"
+            "${CMAKE_SOURCE_DIR}/third_party/realesrgan/NOTICE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/bend/LICENSE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/bend/NOTICE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/spartan/LICENSE.md"

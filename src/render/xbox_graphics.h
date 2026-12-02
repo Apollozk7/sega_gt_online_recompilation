@@ -6,6 +6,7 @@
 #include "render/frame_generation.h"
 #include "render/contact_shadows.h"
 #include "render/screen_space_reflections.h"
+#include "render/ui_upscaler.h"
 #include "render/xbox_interpolation.h"
 #include "render/xbox_stage_lighting.h"
 #include <SDL3/SDL.h>
@@ -318,6 +319,19 @@ class XboxGraphics
     const bool check_road_paint = SDL_getenv("SGT_VERIFY_ROAD_PAINT") != nullptr;
     std::set<unsigned> observed_paint;
     XboxCarMesh indexed_mesh;
+    bool indexed_motion_car = false;
+    XboxCarMesh indexed_motion_mesh;
+    struct DeferredCarMesh
+    {
+        bool active = false;
+        uint32_t material = 0;
+        XboxCarMesh mesh{};
+    };
+    XboxCarMesh active_car_mesh;
+    uint32_t active_car_stack = 0, active_car_thread = 0;
+    std::array<DeferredCarMesh, 1500> deferred_car_meshes{};
+    XboxCarMesh deferred_motion_mesh;
+    uint32_t deferred_motion_stack = 0, deferred_motion_thread = 0, deferred_motion_material = 0;
     struct WheelFrame
     {
         uint64_t frame = 0;
@@ -691,6 +705,12 @@ class XboxGraphics
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUTexture* glyph = nullptr;
         SDL_GPUTexture* hd_sprite = nullptr;
+        SDL_GPUTexture* hd_ui = nullptr;
+        uint32_t hd_ui_bytes = 0;
+        uint64_t hd_ui_last_frame = 0;
+        uint64_t hd_ui_upload_frame = 0;
+        uint32_t hd_ui_uploads = 0;
+        bool hd_ui_dynamic = false;
         unsigned hd_sprite_id = 0;
         bool hd_sprite_greek = false;
         std::vector<uint8_t> pixels;
@@ -1120,6 +1140,14 @@ class XboxGraphics
     std::atomic<float> active_camera_aspect{4.f / 3.f};
     std::atomic<bool> active_speedometer_mph{false};
     bool high_quality_fonts = false;
+    bool high_quality_ui = false;
+    sgt::host::UiUpscaler ui_upscaler;
+    uint64_t hd_ui_vram_bytes = 0;
+    uint64_t hd_ui_frame_index = 0;
+    uint32_t hd_ui_frame_pixels = 0;
+    bool hd_ui_logged = false;
+    void evict_hd_ui_cache();
+    SDL_GPUTexture* hd_ui_texture(SampledTexture& image, unsigned width, unsigned height, bool has_alpha);
     std::map<uint32_t, unsigned> glyph_offsets;
     bool greek_language = false;
     bool sprite_offsets_refreshed = false;
@@ -1137,7 +1165,7 @@ class XboxGraphics
     SDL_GPUTexture* rasterized_glyph(SampledTexture& image, unsigned width, unsigned height);
     SDL_GPUTexture* hd_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height);
     SDL_GPUTexture* prompt_texture(unsigned id);
-    SDL_GPUTexture* upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph = false);
+    SDL_GPUTexture* upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph = false, bool ui_upscale = false, bool* out_used_hd_ui = nullptr);
     bool logged_textured_draw = false;
     bool verified_linear_texture = false;
     void draw_textured_vertices(Cpu& cpu, std::ostream& log, const PackedSpan* direct = nullptr);
@@ -1301,6 +1329,53 @@ public:
     void reserve_push_buffer(Cpu& cpu, XboxVirtualMemory& memory);
     void reset_course_paint() { paint_strips.clear(); }
     void begin_indexed_material(Cpu& cpu, bool car, const XboxCarMesh& mesh);
+    void set_active_car_context(uint32_t stack, uint32_t thread, const XboxCarMesh& mesh)
+    {
+        active_car_stack = stack;
+        active_car_thread = thread;
+        active_car_mesh = mesh;
+    }
+    void clear_active_car_context()
+    {
+        active_car_stack = 0;
+        active_car_thread = 0;
+        active_car_mesh = {};
+    }
+    void set_active_car_mesh(const XboxCarMesh& mesh)
+    {
+        active_car_mesh = mesh;
+    }
+    void record_deferred_car_mesh(const Cpu& cpu, uint32_t slot, uint32_t material)
+    {
+        if (slot == 0) deferred_car_meshes = {};
+        if (slot >= deferred_car_meshes.size()) return;
+        const bool in_car = active_car_stack && cpu.fs_base == active_car_thread && cpu.r[4] < active_car_stack;
+        deferred_car_meshes[slot] = in_car ? DeferredCarMesh{true, material, active_car_mesh} : DeferredCarMesh{};
+    }
+    void begin_deferred_car_material(const Cpu& cpu, uint32_t slot, uint32_t material)
+    {
+        deferred_motion_stack = 0;
+        deferred_motion_thread = 0;
+        deferred_motion_material = 0;
+        deferred_motion_mesh = {};
+        if (slot >= deferred_car_meshes.size()) return;
+        auto& entry = deferred_car_meshes[slot];
+        if (entry.active && entry.material == material)
+        {
+            deferred_motion_stack = cpu.r[4];
+            deferred_motion_thread = cpu.fs_base;
+            deferred_motion_material = material;
+            deferred_motion_mesh = entry.mesh;
+        }
+        entry = {};
+    }
+    void end_deferred_car_material()
+    {
+        deferred_motion_stack = 0;
+        deferred_motion_thread = 0;
+        deferred_motion_material = 0;
+        deferred_motion_mesh = {};
+    }
     uint32_t read_completion(Cpu& cpu, std::ostream& log);
     void retire_visibility(Cpu&, std::ostream&, bool wait);
     void record_busy_visibility() { if (profile_end_ms) ++profile_busy_reports; }
@@ -1619,6 +1694,10 @@ public:
         active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(host), std::memory_order_relaxed);
         const auto settings = SDL_GetRendererProperties(host);
         high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
+        high_quality_ui = SDL_GetBooleanProperty(settings, "sgt.high_quality_ui", true);
+        if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
+            high_quality_ui = env_ui[0] != '0';
+        ui_upscaler.init(device);
         temporal_provider = SDL_GetStringProperty(settings, "sgt.upscaler", "off");
         if (temporal_provider == "auto")
             temporal_provider = SDL_GetBooleanProperty(settings, "sgt.dlss.enabled", true) ? "dlss" : "off";
