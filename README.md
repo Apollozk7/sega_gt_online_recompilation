@@ -1,6 +1,6 @@
 # Sega GT Online — PC Recompilation
 
-![Sega GT Online PC Recompilation — Ford Mustang GT Showroom](docs/media/compare-showroom-on.png)
+![Sega GT Online PC Recompilation — Mitsubishi Lancer Evolution VI Showroom](docs/media/compare-showroom-on.png)
 
 A complete, standalone native Windows recompilation of **Sega GT Online** (Original Xbox).
 
@@ -20,19 +20,19 @@ A complete, standalone native Windows recompilation of **Sega GT Online** (Origi
 
 Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off live.
 
-### Car Showroom — PBR Paint, IBL & Ambient Occlusion
-*Clear-coated PBR car paint, CORTAO ambient occlusion with indirect light bounce, and grounded floor reflections.*
+### Car Showroom — True Paint Color, Clear-Coat PBR & IBL
+*Look at the selected violet-blue swatch on the left: the original fixed-function renderer washes the Lancer Evolution VI into flat slate-teal, while the enhanced PBR renderer restores its **true intended metallic paint color** — with clear-coat reflections, live IBL, CORTAO ambient occlusion with indirect bounce, and grounded floor reflections.*
 
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
-| ![Ford Mustang GT showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Ford Mustang GT showroom with upgrades on](docs/media/compare-showroom-on.png) |
+| ![Mitsubishi Lancer Evolution VI showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Mitsubishi Lancer Evolution VI showroom with upgrades on](docs/media/compare-showroom-on.png) |
 
-### Starting Grid — Volumetric Sun Shafts, Shadows & GT7 Tone Mapping
-*Filtered volumetric sunset shafts, cascaded sun shadows, PBR car lighting, and Gran Turismo 7 highlight roll-off.*
+### Starting Grid — Volumetric Sun Shafts, Cascaded Shadows & GT7 Tone Mapping
+*Filtered volumetric sunset shafts, full-track cascaded sun shadows, PBR car paint & chrome reflections, and Gran Turismo 7 highlight roll-off.*
 
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
-| ![Toyota Levin TE27 starting grid with upgrades off](docs/media/compare-race-off.png) | ![Toyota Levin TE27 starting grid with upgrades on](docs/media/compare-race-on.png) |
+| ![Toyota Celica 1600GT starting grid with upgrades off](docs/media/compare-race-off.png) | ![Toyota Celica 1600GT starting grid with upgrades on](docs/media/compare-race-on.png) |
 
 ### Feature Highlights
 
