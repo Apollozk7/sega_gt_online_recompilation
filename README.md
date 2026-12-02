@@ -93,7 +93,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **9 Xbox Live prize cars** | Originally locked behind discontinued Xbox Live competitions (Mustang GT Coupe Concept, Corvette C1, '69 Camaro Z28, Silvia Spec.R S15, Lancer Evo VIII GSR, Alfa Romeo 156 GTA, Mercedes-Benz SSK, Jaguar XKR, and Firebird Trans Am Ram Air) — now purchasable inside their original retail manufacturers by default (live toggle in the launcher) |
 | **11 unreleased cars** | Optional toggle unlocking 11 cut cars in the shop (`U` / `X` / `Square` from the manufacturer list → *Unreleased & unfinished*) |
 | **Cameras** | Chassis-mounted hood camera added to the camera cycle plus smooth 360° right-stick exterior orbit |
-| **Showroom & garage** | Turntable, pause/rotate/zoom/hide-UI inspect controls, stock spec comparison, 360° goods previews, garage sorting & favourites, and idle UI auto-hide |
+| **Showroom & garage** | Car showroom turntable, pause/rotate/zoom/hide-UI inspect controls, stock spec comparison, two-sided 360° Used Parts Shop goods previews, garage sorting & favourites, and idle UI auto-hide |
 | **Race & career QoL** | Quick race retry from results, adjustable AI difficulty (`Auto` or `1–5`), Skip Intro, 3-slot rotating save backups, Sega GT 2002 save import, and optional developer race cheats (`F9`/`F10`) |
 | **System Link multiplayer** | UDP multiplayer (port `37680`) for up to 6 PCs via LAN, direct IPv4 peers, or an optional room directory server |
 | **Languages** | All 6 original European languages plus Greek localization |

@@ -64,6 +64,18 @@ public:
     float active_turntable_yaw();
     static void rotate_world_matrix_y(Cpu& c, uint32_t world_matrix_addr, float yaw);
 
+    // Used Parts Shop Goods 360-degree two-sided culling helpers (opaque + deferred transparent).
+    bool is_goods_cull_override_active() const
+    {
+        return goods_cull_override_active;
+    }
+    void clear_goods_deferred_materials()
+    {
+        goods_deferred_material_count = 0;
+    }
+    void record_goods_deferred_material(uint32_t material);
+    bool should_disable_goods_culling(uint32_t caller, uint32_t material) const;
+
     // Publish transient prompt from XboxInput (e.g. Unused Cars on maker grid, Quick Retry on results).
     void set_action_prompt(const char* action_tag, bool active, uint64_t now_ms);
 
@@ -163,10 +175,14 @@ private:
     int pending_sort_delta = 0;
     bool pending_toggle_fav = false;
 
-    // Goods 360 rotation.
+    // Goods 360 rotation and two-sided preview culling override.
     float goods_degrees = 0.f;
     uint32_t last_goods_item = UINT32_MAX;
     uint64_t last_goods_ms = 0;
+    bool goods_cull_override_active = false;
+    uint32_t goods_cull_saved_flags = 0;
+    std::array<uint32_t, 64> goods_deferred_materials{};
+    size_t goods_deferred_material_count = 0;
 
     // Garage sorting & favourites.
     uint64_t change_car_active_ms = 0;

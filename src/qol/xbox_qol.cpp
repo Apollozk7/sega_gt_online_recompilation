@@ -866,6 +866,24 @@ void XboxQol::update_showroom_camera(Cpu& c)
     c.wrf32(c.r[4] + 12u, ez - tz);
 }
 
+void XboxQol::record_goods_deferred_material(uint32_t material)
+{
+    if (!goods_cull_override_active || !material) return;
+    for (size_t i = 0; i < goods_deferred_material_count; ++i)
+        if (goods_deferred_materials[i] == material) return;
+    if (goods_deferred_material_count < goods_deferred_materials.size())
+        goods_deferred_materials[goods_deferred_material_count++] = material;
+}
+
+bool XboxQol::should_disable_goods_culling(uint32_t caller, uint32_t material) const
+{
+    if (goods_cull_override_active) return true;
+    if (caller != 0x1719a0u || !material) return false;
+    for (size_t i = 0; i < goods_deferred_material_count; ++i)
+        if (goods_deferred_materials[i] == material) return true;
+    return false;
+}
+
 void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log)
 {
     const uint64_t now = SDL_GetTicks();
@@ -873,6 +891,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     // 1. Goods 360-degree continuous preview rotation.
     if (c.eip == 0x97ca0)
     {
+        goods_deferred_material_count = 0;
         const uint32_t obj = c.r[1];
         const uint32_t item = c.rd32(obj + 0x14u);
         const float hz = float((std::max)(1u, c.rd32(0x4e4320)));
@@ -900,6 +919,32 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
             const float scale = c.rdf32(0x29ac4c) * c.rdf32(0x29ac5c);
             if (std::abs(scale) > 0.001f)
                 c.st(0) = double(goods_degrees / scale);
+        }
+        return;
+    }
+    if (c.eip == 0x97fc0)
+    {
+        bool enabled = false;
+        {
+            std::lock_guard guard(lock);
+            enabled = settings.goods_360;
+        }
+        if (enabled)
+        {
+            const uint32_t flags = c.rd32(0x5ee23cu);
+            goods_cull_saved_flags = flags;
+            goods_cull_override_active = true;
+            c.wr32(0x5ee23cu, (flags & ~6u) | 2u);
+        }
+        return;
+    }
+    if (c.eip == 0x98552)
+    {
+        if (goods_cull_override_active)
+        {
+            const uint32_t flags = c.rd32(0x5ee23cu);
+            c.wr32(0x5ee23cu, (flags & ~6u) | (goods_cull_saved_flags & 6u));
+            goods_cull_override_active = false;
         }
         return;
     }

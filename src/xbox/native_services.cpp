@@ -2885,7 +2885,7 @@ uint32_t write_cull_mode(Cpu& cpu, XboxGraphics& graphics)
     return caller;
 }
 
-uint32_t mesh_culling(Cpu& cpu, XboxFiles&, XboxGraphics* graphics, XboxInput*, XboxAudio&, std::ostream& log)
+uint32_t mesh_culling(Cpu& cpu, XboxFiles&, XboxGraphics* graphics, XboxInput* input, XboxAudio&, std::ostream& log)
 {
     if (!graphics) return cpu.stop(cpu.eip, "Xbox mesh culling without SDL");
     if (cpu.eip == 0x204620)
@@ -2904,7 +2904,9 @@ uint32_t mesh_culling(Cpu& cpu, XboxFiles&, XboxGraphics* graphics, XboxInput*, 
         graphics->consume_commands(cpu, log);
         return next;
     }
-    const auto view = cpu.rd32(0x5ee23c) & 6;
+    const bool force_two_sided =
+        input && input->qol && input->qol->should_disable_goods_culling(cpu.rd32(cpu.r[4]), cpu.r[7]);
+    const auto view = force_two_sided ? 2u : (cpu.rd32(0x5ee23c) & 6);
     uint32_t mode = 0;
     if (view != 2)
     {
@@ -2913,7 +2915,7 @@ uint32_t mesh_culling(Cpu& cpu, XboxFiles&, XboxGraphics* graphics, XboxInput*, 
             mode = 0x900u + ((cpu.r[1] == 3) == (view == 4));
     }
     const auto previous = cpu.rd32(0x631d34);
-    if (previous != mode)
+    if (previous != mode || (force_two_sided && cpu.rd32(0x214f3c) != 0))
     {
         if (!graphics->is_checking_geometry() && !graphics->is_fragmented_strip())
         {
@@ -4613,6 +4615,12 @@ uint32_t transparent_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* gra
     if (sort_mode != 0)
     {
         const int32_t count = int32_t(cpu.rd32(0x6206f8));
+        if (input && input->qol)
+        {
+            if (count == 0) input->qol->clear_goods_deferred_materials();
+            if (input->qol->is_goods_cull_override_active())
+                input->qol->record_goods_deferred_material(material);
+        }
         if (count >= 0x5dc)
         {
             cpu.r[0] &= ~0xffu;

@@ -92,7 +92,8 @@ const Presentation presentation[]{
     {"game", "modern_controls", gameplay_section, L"Modern controls", "GT7 gamepad layout (RT gas, LT brake/reverse)"},
     {"game", "ps5_controller", gameplay_section, L"DualSense support", "Adaptive triggers, haptics and PS5 glass icons"},
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
-    {"game", "showroom_inspection_controls", gameplay_section, L"Showroom upgrades", "Turntable, inspect, spec compare and 360\xC2\xB0 goods"},
+    {"game", "showroom_inspection_controls", gameplay_section, L"Car showroom", "Turntable, manual inspect and car spec compare"},
+    {"game", "goods_preview_360_rotation", gameplay_section, L"360\u00B0 garage goods", "Full 360\xC2\xB0 two-sided preview in Used Parts Shop"},
     {"game", "garage_sorting_favourites", gameplay_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
@@ -335,6 +336,11 @@ std::vector<Field> restore()
                 const bool ssgi_on = it_ssgi == values.end() || it_ssgi->second != "false";
                 f.value = (gtao_on || ssgi_on) ? "true" : "false";
             }
+        }
+        else if (f.section == "game" && f.key == "goods_preview_360_rotation")
+        {
+            if (auto it_showroom = values.find("game.showroom_inspection_controls"); it_showroom != values.end())
+                f.value = it_showroom->second;
         }
         if (f.key == "upscaler" && f.value == "auto")
             f.value = "fsr";
