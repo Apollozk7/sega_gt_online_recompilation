@@ -24,7 +24,7 @@ class XboxInput
     };
     sgt::host::GameInput& input;
     SDL_Renderer* renderer;
-    bool hood_enabled = false, orbit_enabled = false, modern_controls_enabled = true, wheel_pedals = false;
+    bool hood_enabled = false, orbit_enabled = true, modern_controls_enabled = true, wheel_pedals = false;
     bool wheel_ffb_available = false, wheel_ffb_active = false;
     bool prev_wheel_shift_up = false, prev_wheel_shift_down = false;
     sgt::host::WheelInput::State latest_wheel{};
@@ -50,8 +50,8 @@ class XboxInput
     uint32_t hood_list = 0;
     uint32_t hood_visibility_actor = 0;
     bool verify_camera = false, hood_reported = false, orbit_reported = false;
-    float orbit_angle = 0;
-    uint32_t orbit_actor = 0;
+    std::array<float, 4> orbit_angle{};
+    std::array<uint32_t, 4> orbit_actor{};
     std::mutex lock;
     std::array<Pad, 4> ports{};
     std::map<uint32_t, unsigned> handles;

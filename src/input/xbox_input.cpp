@@ -1275,18 +1275,42 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
 void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
 {
     const auto actor = cpu.r[6];
-    if (!actor || actor != cpu.rd32(0x4aad78) || cpu.rd32(0x52326c) == 5 ||
-        cpu.rd32(0x4e42e8) != 0 || cpu.rd32(actor + 0x1e8) != cpu.rd32(0x4e3f38)) return;
-    bool hood, orbit;
-    int16_t axes[2];
+    if (!actor || cpu.rd32(0x52326cu) == 5u) return;
+    const uint32_t split = cpu.rd32(0x4e42e8u);
+    const uint32_t players = cpu.rd32(0x523270u);
+    const uint32_t max_slots = split == 0u ? 1u : (std::min)(players, 4u);
+    uint32_t slot = 4u;
+    for (uint32_t i = 0; i < max_slots; ++i)
+    {
+        if (actor == cpu.rd32(0x4aad78u + i * 4u))
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 4u) return;
+    const uint32_t body = cpu.rd32(actor + 0x1e8u);
+    uint32_t expected_slot = slot;
+    if (split == 0u && (cpu.rd32(0x4e4300u) & 0x200u) != 0u)
+    {
+        const int8_t local_slot = static_cast<int8_t>(cpu.rd8(0x59af3cu));
+        if (local_slot >= 0 && local_slot < 16)
+        {
+            expected_slot = static_cast<uint32_t>(local_slot);
+        }
+    }
+    if (!body || body != cpu.rd32(0x4e3f38u + expected_slot * 4u)) return;
+    bool hood = false, orbit = false;
+    int16_t axes[2]{};
     {
         std::lock_guard guard(lock);
         hood = hood_enabled;
         orbit = orbit_enabled;
-        std::memcpy(axes, ports[0].report.data() + 14, sizeof(axes));
+        std::memcpy(axes, ports[slot].report.data() + 14, sizeof(axes));
     }
     if (cpu.eip == 0x15655)
     {
+        if (split != 0u || slot != 0u) return;
         if (hood)
         {
             if (!hood_list)
@@ -1317,15 +1341,13 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
     // 0x16a70 has published the eye and angles. Its next update rebuilds
     // these fields from the original camera, so offsets never accumulate.
     const auto mode = cpu.rd32(actor + 0x770);
-    const auto body = cpu.rd32(actor + 0x1e8);
-    if (!body) return;
-    if (hood && mode == 1 && cpu.rd32(actor + 0x774) == 3)
+    if (split == 0u && slot == 0u && hood && mode == 1 && cpu.rd32(actor + 0x774) == 3)
     {
         const auto basis = sgt::driver_camera_vectors({int(cpu.rd32(actor + 0x1c)),
             int(cpu.rd32(actor + 0x20)), int(cpu.rd32(actor + 0x24))});
         const float front_z = cpu.rdf32(body + 0x44c);
-        const uint32_t slot = cpu.rd32(actor + 0x1e0);
-        const uint32_t car_id = slot < 16u ? cpu.rd32(0x523338u + slot * 4u) : 0u;
+        const uint32_t car_slot = cpu.rd32(actor + 0x1e0);
+        const uint32_t car_id = car_slot < 16u ? cpu.rd32(0x523338u + car_slot * 4u) : 0u;
         const auto read_driver_offset = [&](uint32_t id) -> std::array<float, 3>
         {
             const uint32_t meta = cpu.rd32(0x2adc50u + id * 4u);
@@ -1364,28 +1386,32 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
             hood_reported = true;
         }
     }
-    if (!orbit || orbit_actor != actor || (mode != 2 && mode != 3)) orbit_angle = 0;
-    orbit_actor = actor;
+    if (!orbit || orbit_actor[slot] != actor || (mode != 2 && mode != 3)) orbit_angle[slot] = 0;
+    orbit_actor[slot] = actor;
     if (!orbit || (mode != 2 && mode != 3)) return;
     const float x = axes[0] / 32767.f, y = axes[1] / 32767.f;
     const float weight = std::clamp((std::hypot(x, y) - .15f) / .85f, 0.f, 1.f);
     constexpr float tau = 6.28318530718f;
     const float target = weight ? -std::atan2(x, y) * weight : 0;
     const float dt = 1.f / std::max(1u, cpu.rd32(0x4e4320));
-    orbit_angle = std::remainder(orbit_angle + std::remainder(target - orbit_angle, tau) *
-                                 (1.f - std::exp(-18.f * dt)), tau);
-    if (std::abs(orbit_angle) < .00001f) { orbit_angle = 0; return; }
-    if (verify_camera && !orbit_reported && std::abs(orbit_angle) > .1f)
+    orbit_angle[slot] = std::remainder(orbit_angle[slot] + std::remainder(target - orbit_angle[slot], tau) *
+                                       (1.f - std::exp(-18.f * dt)), tau);
+    if (std::abs(orbit_angle[slot]) < .00001f)
     {
-        log << "Right stick rotated the exterior camera by " << orbit_angle << " radians.\n" << std::flush;
+        orbit_angle[slot] = 0;
+        return;
+    }
+    if (verify_camera && !orbit_reported && std::abs(orbit_angle[slot]) > .1f)
+    {
+        log << "Right stick rotated the exterior camera by " << orbit_angle[slot] << " radians.\n" << std::flush;
         orbit_reported = true;
     }
     const float cx = cpu.rdf32(body + 0x2c0), cz = cpu.rdf32(body + 0x2c8);
     const float dx = cpu.rdf32(actor + 0x10) - cx, dz = cpu.rdf32(actor + 0x18) - cz;
-    const float sine = std::sin(orbit_angle), cosine = std::cos(orbit_angle);
+    const float sine = std::sin(orbit_angle[slot]), cosine = std::cos(orbit_angle[slot]);
     cpu.wrf32(actor + 0x10, cx + cosine * dx + sine * dz);
     cpu.wrf32(actor + 0x18, cz - sine * dx + cosine * dz);
-    cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle * 65536.f / tau)));
+    cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle[slot] * 65536.f / tau)));
 }
 
 void XboxInput::car_visibility(Cpu& cpu, std::ostream&)
@@ -1735,4 +1761,123 @@ void verify_xbox_input(std::ostream& log)
     if (ds5_probe.effect[0] != 0x0c || ds5_probe.effect[10] != 0x05 || ds5_probe.effect[21] != 0x05)
         throw std::runtime_error("DualSense trigger release did not send 0x05 off packet");
     log << "DualSense rumble, progressive/vibrating adaptive triggers and clean release verified.\n";
+
+    // Verify right-stick exterior camera orbit in single-screen, Drag Race (split-screen 1P), and 2P split-screen.
+    {
+        const auto attach_orbit_pad = [](const char* name) {
+            SDL_VirtualJoystickDesc d{};
+            SDL_INIT_INTERFACE(&d);
+            d.name = name;
+            d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            const auto jid = SDL_AttachVirtualJoystick(&d);
+            if (!jid) throw std::runtime_error(SDL_GetError());
+            return jid;
+        };
+        const std::array<SDL_JoystickID, 4> cam_ids{
+            attach_orbit_pad("Sega GT Orbit P1"),
+            attach_orbit_pad("Sega GT Orbit P2"),
+            0, 0
+        };
+        struct DetachOrbitPads
+        {
+            std::array<SDL_JoystickID, 4> ids;
+            ~DetachOrbitPads()
+            {
+                for (auto jid : ids)
+                {
+                    if (jid) SDL_DetachVirtualJoystick(jid);
+                }
+            }
+        } detach_orbit{cam_ids};
+
+        sgt::host::GameInput cam_host(cam_ids);
+        XboxInput cam_input(cam_host);
+        XboxVirtualMemory cam_mem;
+        std::vector<uint8_t> mem(0x600000, 0);
+        Cpu ccpu;
+        ccpu.mem = mem.data();
+        ccpu.eip = 0x17657;
+        ccpu.wr32(0x4e4320u, 60u);
+        ccpu.wr32(0x52326cu, 1u);
+
+        constexpr uint32_t actor0 = 0x100000u, actor1 = 0x101000u;
+        constexpr uint32_t body0 = 0x102000u, body1 = 0x103000u;
+        ccpu.wr32(0x4aad78u, actor0);
+        ccpu.wr32(0x4aad7cu, actor1);
+        ccpu.wr32(0x4e3f38u, body0);
+        ccpu.wr32(0x4e3f3cu, body1);
+        ccpu.wr32(actor0 + 0x1e8u, body0);
+        ccpu.wr32(actor1 + 0x1e8u, body1);
+        ccpu.wrf32(body0 + 0x2c0u, 0.f);
+        ccpu.wrf32(body0 + 0x2c8u, 0.f);
+        ccpu.wrf32(body1 + 0x2c0u, 10.f);
+        ccpu.wrf32(body1 + 0x2c8u, 0.f);
+
+        auto reset_actor = [&](uint32_t a, float cx, uint32_t mode) {
+            ccpu.wr32(a + 0x770u, mode);
+            ccpu.wrf32(a + 0x10u, cx);
+            ccpu.wrf32(a + 0x18u, -5.f);
+            ccpu.wr32(a + 0x20u, 0u);
+        };
+        auto pump_pads = [&](Sint16 p1_rx, Sint16 p2_rx) {
+            SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(cam_ids[0]), SDL_GAMEPAD_AXIS_RIGHTX, p1_rx);
+            SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(cam_ids[1]), SDL_GAMEPAD_AXIS_RIGHTX, p2_rx);
+            SDL_UpdateGamepads();
+            std::array<uint32_t, 4> edges{};
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) cam_host.event(ev, edges);
+            cam_input.sample();
+        };
+
+        // 1) Drag Race (split == 1, players == 1): P1 exterior orbits, AI opponent slot 1 untouched.
+        ccpu.wr32(0x4e42e8u, 1u);
+        ccpu.wr32(0x523270u, 1u);
+        pump_pads(24000, -24000);
+        for (int i = 0; i < 10; ++i)
+        {
+            reset_actor(actor0, 0.f, 2u);
+            ccpu.r[6] = actor0;
+            cam_input.camera(ccpu, cam_mem, log);
+            reset_actor(actor1, 10.f, 2u);
+            ccpu.r[6] = actor1;
+            cam_input.camera(ccpu, cam_mem, log);
+        }
+        if (std::abs(ccpu.rdf32(actor0 + 0x10u)) < 1.f || ccpu.rd32(actor0 + 0x20u) == 0u)
+            throw std::runtime_error("Drag Race player exterior camera did not orbit with right stick");
+        if (std::abs(ccpu.rdf32(actor1 + 0x10u) - 10.f) > 1e-4f || ccpu.rd32(actor1 + 0x20u) != 0u)
+            throw std::runtime_error("Drag Race AI opponent camera should not orbit");
+
+        // 2) 2P split-screen (split == 1, players == 2): both players orbit independently in opposite directions.
+        ccpu.wr32(0x523270u, 2u);
+        for (int i = 0; i < 10; ++i)
+        {
+            reset_actor(actor0, 0.f, 2u);
+            ccpu.r[6] = actor0;
+            cam_input.camera(ccpu, cam_mem, log);
+            reset_actor(actor1, 10.f, 2u);
+            ccpu.r[6] = actor1;
+            cam_input.camera(ccpu, cam_mem, log);
+        }
+        const float p1_dx = ccpu.rdf32(actor0 + 0x10u);
+        const float p2_dx = ccpu.rdf32(actor1 + 0x10u) - 10.f;
+        if (std::abs(p1_dx) < 1.f || std::abs(p2_dx) < 1.f || (p1_dx * p2_dx) >= 0.f)
+            throw std::runtime_error("2P split-screen cameras did not orbit independently");
+
+        // 3) Bumper view (mode == 1) and Watch mode (0x52326c == 5) must stay untouched.
+        reset_actor(actor0, 0.f, 1u);
+        ccpu.r[6] = actor0;
+        cam_input.camera(ccpu, cam_mem, log);
+        if (std::abs(ccpu.rdf32(actor0 + 0x10u)) > 1e-4f || ccpu.rd32(actor0 + 0x20u) != 0u)
+            throw std::runtime_error("Bumper view camera should not orbit");
+        ccpu.wr32(0x52326cu, 5u);
+        reset_actor(actor0, 0.f, 2u);
+        ccpu.r[6] = actor0;
+        cam_input.camera(ccpu, cam_mem, log);
+        if (std::abs(ccpu.rdf32(actor0 + 0x10u)) > 1e-4f || ccpu.rd32(actor0 + 0x20u) != 0u)
+            throw std::runtime_error("Watch mode camera should not orbit");
+
+        log << "Right-stick exterior camera orbit verified for Drag Race and split-screen.\n";
+    }
 }

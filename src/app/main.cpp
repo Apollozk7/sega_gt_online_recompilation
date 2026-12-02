@@ -38,7 +38,9 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
     std::filesystem::current_path(cache);
     SDL_SetMainReady();
     const char* local_players = SDL_getenv("SGT_CHECK_LOCAL_PLAYERS");
-    const bool verify_camera = SDL_getenv("SGT_VERIFY_GAMEPLAY_CAMERA") != nullptr;
+    const auto* verify_camera_env = SDL_getenv("SGT_VERIFY_GAMEPLAY_CAMERA");
+    const bool verify_camera = verify_camera_env != nullptr;
+    const bool delayed_camera = verify_camera && std::string_view(verify_camera_env) == "delayed";
     if (local_players || verify_camera) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     // Enable DualSense extended HID reports so adaptive triggers and fine haptics work over both USB and Bluetooth.
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
@@ -144,12 +146,12 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         if (!SDL_SetGamepadMapping(test_pads[0], config.c_str())) throw std::runtime_error(SDL_GetError());
     }
     host::GameInput input(test_pads);
-    if (verify_camera && !SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(test_pads[0]), SDL_GAMEPAD_AXIS_RIGHTX, 23000))
+    if (verify_camera && !delayed_camera && !SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(test_pads[0]), SDL_GAMEPAD_AXIS_RIGHTX, 23000))
         throw std::runtime_error(SDL_GetError());
     if (verify_camera)
     {
         if (!input.gamepad(0) || SDL_GetGamepadType(input.gamepad(0)) != SDL_GAMEPAD_TYPE_PS5 ||
-            !SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(test_pads[0]), SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 24000))
+            (!delayed_camera && !SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(test_pads[0]), SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 24000)))
             throw std::runtime_error("Virtual DualSense pedal setup failed");
     }
     const bool automated_run = verify_camera || SDL_getenv("SGT_VERIFY_QUICK_RACE") ||
@@ -209,7 +211,7 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
                 auto expected = RaceCheat::ready;
                 race_cheat.compare_exchange_strong(expected, event.key.key == SDLK_F9 ? RaceCheat::finish : RaceCheat::win);
             }
-            if (verify_camera && event.type == SDL_EVENT_KEY_UP)
+            if (verify_camera && event.type == SDL_EVENT_KEY_UP && (!delayed_camera || event.key.key == SDLK_F8))
             {
                 // Return control to the virtual pad after scripted menu navigation.
                 auto* pad = SDL_GetJoystickFromID(test_pads[0]);
