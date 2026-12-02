@@ -644,6 +644,54 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
     SDL_EndGPUComputePass(pass);
 }
 
+void XboxGraphics::record_radial_wheel_hub(unsigned slot, uint32_t motion_layer, float delta_spin,
+                                           const std::array<float, 16>& mv,
+                                           const std::array<float, 4>& curr_uv0, const std::array<float, 4>& curr_uv1,
+                                           const std::array<float, 4>& curr_w,
+                                           bool has_prev_uv,
+                                           const std::array<float, 4>& prev_uv0, const std::array<float, 4>& prev_uv1,
+                                           const std::array<float, 4>& prev_w,
+                                           bool has_bounds,
+                                           const std::array<float, 3>& local_min, const std::array<float, 3>& local_max)
+{
+    if (slot >= frame_wheel_hubs.size() || !std::isfinite(delta_spin))
+        return;
+    auto& hub = frame_wheel_hubs[slot];
+    if (!hub.active)
+    {
+        hub.active = true;
+        hub.motion_layer = motion_layer;
+        hub.delta_spin = delta_spin;
+        hub.model_view = mv;
+        hub.curr_uv_row0 = curr_uv0;
+        hub.curr_uv_row1 = curr_uv1;
+        hub.curr_w_row = curr_w;
+        hub.has_prev_uv = has_prev_uv;
+        hub.prev_uv_row0 = prev_uv0;
+        hub.prev_uv_row1 = prev_uv1;
+        hub.prev_w_row = prev_w;
+        hub.has_bounds = false;
+        hub.local_min = {FLT_MAX, FLT_MAX, FLT_MAX};
+        hub.local_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    }
+    else if (has_prev_uv && !hub.has_prev_uv)
+    {
+        hub.has_prev_uv = true;
+        hub.prev_uv_row0 = prev_uv0;
+        hub.prev_uv_row1 = prev_uv1;
+        hub.prev_w_row = prev_w;
+    }
+    if (has_bounds)
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            if (local_min[k] < hub.local_min[k]) hub.local_min[k] = local_min[k];
+            if (local_max[k] > hub.local_max[k]) hub.local_max[k] = local_max[k];
+        }
+        hub.has_bounds = true;
+    }
+}
+
 // Filter a rendered 3D source before the Xbox composites it with the interface.
 // Keep the original surface intact for later draws and guest readback.
 void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
@@ -4718,11 +4766,214 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                                        current_jitter[1] / float(temporal->render_height()), 0, 0}
                 : std::array<float, 4>{};
             const float tick_rate = current_camera.tick_rate ? float(current_camera.tick_rate) : 60.f;
-            const std::array<float, 4> settings[]{
-                {float(blur_vel_w), float(blur_vel_h), float(width), float(height)},
-                {(tick_rate / 240.f) * interp_blur_scale, 32.f, (filter == &camera_blur && temporal_fused_into_blur) ? 1.f : 0.f, float(hdr_output)}, jitter_uv, depth_image->second.projection,
-                frame_mirror_rect};
-            SDL_PushGPUFragmentUniformData(cmd, 0, settings, sizeof(settings[0]) * (filter == &camera_blur ? 5 : 4));
+            const float blur_exposure = (tick_rate / 240.f) * interp_blur_scale;
+            if (filter == &camera_blur)
+            {
+                struct CameraBlurSettings
+                {
+                    std::array<float, 4> dimensions;
+                    std::array<float, 4> exposure;
+                    std::array<float, 4> jitter_uv;
+                    std::array<float, 4> xbox_projection;
+                    std::array<float, 4> mirror_rect;
+                    std::array<float, 4> camera_focal;
+                    std::array<float, 4> radial_bounds;
+                    std::array<std::array<float, 4>, 8> radial_hubs;
+                    std::array<std::array<float, 4>, 8> radial_axes;
+                    std::array<std::array<float, 4>, 8> radial_extents;
+                } cb{};
+                const float subframe_dt = 1.0f / (std::max)(tick_rate * interp_blur_scale, 1.0f);
+                cb.dimensions = {float(blur_vel_w), float(blur_vel_h), float(width), float(height)};
+                cb.exposure = {blur_exposure, 32.f, temporal_fused_into_blur ? 1.f : 0.f, float(hdr_output)};
+                cb.jitter_uv = {jitter_uv[0], jitter_uv[1], subframe_dt, 0.f};
+                cb.xbox_projection = depth_image->second.projection;
+                cb.mirror_rect = frame_mirror_rect;
+                cb.radial_bounds = {1.f, 1.f, 0.f, 0.f};
+
+                if (has_scene_velocity && current_camera.valid &&
+                    current_camera.projection[0] != 0.f && current_camera.projection[5] != 0.f && current_camera.projection[11] != 0.f)
+                {
+                    const auto& m = current_camera.projection;
+                    const float sx = std::copysign(1.f, m[0]);
+                    const float sy = std::copysign(1.f, m[5]);
+                    const float sz = std::copysign(1.f, m[11]);
+                    const float focal_x = std::abs(m[0] / m[11]);
+                    const float focal_y = std::abs(m[5] / m[11]);
+                    const float focal_ox = m[8] / m[11] + vp_ndc_x;
+                    const float focal_oy = m[9] / m[11] + vp_ndc_y;
+                    cb.camera_focal = {focal_x, focal_y, focal_ox, focal_oy};
+
+                    const float near_z = (std::abs(m[10]) > 1e-6f)
+                        ? std::clamp(std::abs(m[14] / m[10]), 0.05f, 2.0f)
+                        : 0.1f;
+                    const float margin_x = 8.0f / (std::max)(float(width), 1.0f);
+                    const float margin_y = 8.0f / (std::max)(float(height), 1.0f);
+                    const float max_travel_uv_x = (32.f * (float(width) / (std::max)(float(blur_vel_w), 1.f))) / (std::max)(float(width), 1.f);
+                    const float max_travel_uv_y = (32.f * (float(height) / (std::max)(float(blur_vel_h), 1.f))) / (std::max)(float(height), 1.f);
+
+                    struct WheelCandidate
+                    {
+                        std::array<float, 3> pivot;
+                        std::array<float, 3> axis;
+                        float angle;
+                        float radius;
+                        float half_width;
+                        uint32_t motion_layer;
+                        std::array<float, 2> travel_uv;
+                        std::array<float, 4> bounds;
+                        float coverage;
+                    };
+                    std::vector<WheelCandidate> candidates;
+                    candidates.reserve(24);
+
+                    for (const auto& w : frame_wheel_hubs)
+                    {
+                        if (!w.active || w.motion_layer < 32u)
+                            continue;
+                        float angle = w.delta_spin / (std::max)(interp_blur_scale, 0.25f);
+                        if (!std::isfinite(angle) || std::fabs(angle) < 0.0001f)
+                            continue;
+
+                        const auto& mv = w.model_view;
+                        const std::array<float, 3> c0{mv[0] * sx, mv[4] * sy, mv[8] * sz};
+                        const std::array<float, 3> c1{mv[1] * sx, mv[5] * sy, mv[9] * sz};
+                        const std::array<float, 3> c2{mv[2] * sx, mv[6] * sy, mv[10] * sz};
+                        const std::array<float, 3> origin{mv[3] * sx, mv[7] * sy, mv[11] * sz};
+
+                        const float c0_len = std::sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+                        if (!(c0_len > 1e-5f) || !std::isfinite(c0_len))
+                            continue;
+
+                        // Handedness of local->canonical-camera transform determines the Rodrigues cross-product sign.
+                        const float crx = c0[1] * c1[2] - c0[2] * c1[1];
+                        const float cry = c0[2] * c1[0] - c0[0] * c1[2];
+                        const float crz = c0[0] * c1[1] - c0[1] * c1[0];
+                        const float det = crx * c2[0] + cry * c2[1] + crz * c2[2];
+                        const float det_sign = det >= 0.f ? 1.f : -1.f;
+                        std::array<float, 3> axis{
+                            (c0[0] / c0_len) * det_sign,
+                            (c0[1] / c0_len) * det_sign,
+                            (c0[2] / c0_len) * det_sign};
+
+                        if (angle < 0.f)
+                        {
+                            axis = {-axis[0], -axis[1], -axis[2]};
+                            angle = -angle;
+                        }
+
+                        const float cx = w.has_bounds ? 0.5f * (w.local_min[0] + w.local_max[0]) : 0.f;
+                        const std::array<float, 3> pivot{
+                            origin[0] + c0[0] * cx,
+                            origin[1] + c0[1] * cx,
+                            origin[2] + c0[2] * cx};
+
+                        float radius = 0.f;
+                        float half_width = 0.f;
+                        if (w.has_bounds)
+                        {
+                            const float cy = 0.5f * (w.local_min[1] + w.local_max[1]);
+                            const float cz = 0.5f * (w.local_min[2] + w.local_max[2]);
+                            const float ex = 0.5f * (w.local_max[0] - w.local_min[0]);
+                            const float ey = 0.5f * (w.local_max[1] - w.local_min[1]);
+                            const float ez = 0.5f * (w.local_max[2] - w.local_min[2]);
+                            for (int face = 0; face < 6; ++face)
+                            {
+                                const float lx = cx + (face == 0 ? ex : face == 1 ? -ex : 0.f);
+                                const float ly = cy + (face == 2 ? ey : face == 3 ? -ey : 0.f);
+                                const float lz = cz + (face == 4 ? ez : face == 5 ? -ez : 0.f);
+                                const float tx = (origin[0] + c0[0] * lx + c1[0] * ly + c2[0] * lz) - pivot[0];
+                                const float ty = (origin[1] + c0[1] * lx + c1[1] * ly + c2[1] * lz) - pivot[1];
+                                const float tz = (origin[2] + c0[2] * lx + c1[2] * ly + c2[2] * lz) - pivot[2];
+                                const float along = tx * axis[0] + ty * axis[1] + tz * axis[2];
+                                const float rx = tx - axis[0] * along;
+                                const float ry = ty - axis[1] * along;
+                                const float rz = tz - axis[2] * along;
+                                radius = (std::max)(radius, std::sqrt(rx * rx + ry * ry + rz * rz));
+                                half_width = (std::max)(half_width, std::fabs(along));
+                            }
+                        }
+                        if (!(radius > 1e-3f) || !std::isfinite(radius))
+                        {
+                            radius = 0.32f;
+                            half_width = 0.12f;
+                        }
+
+                        const float reach_world = radius + half_width;
+                        if (pivot[2] + reach_world < near_z || pivot[2] > 35.0f)
+                            continue;
+
+                        std::array<float, 2> travel{0.f, 0.f};
+                        if (w.has_prev_uv)
+                        {
+                            const float cw = w.curr_w_row[0] * cx + w.curr_w_row[3];
+                            const float pw = w.prev_w_row[0] * cx + w.prev_w_row[3];
+                            if (cw > 1e-4f && pw > 1e-4f)
+                            {
+                                const float cu = (w.curr_uv_row0[0] * cx + w.curr_uv_row0[3]) / cw;
+                                const float cv = (w.curr_uv_row1[0] * cx + w.curr_uv_row1[3]) / cw;
+                                const float pu = (w.prev_uv_row0[0] * cx + w.prev_uv_row0[3]) / pw;
+                                const float pv = (w.prev_uv_row1[0] * cx + w.prev_uv_row1[3]) / pw;
+                                if (std::isfinite(pu - cu) && std::isfinite(pv - cv))
+                                {
+                                    travel = {pu - cu, pv - cv};
+                                }
+                            }
+                        }
+
+                        std::array<float, 4> wb{0.f, 0.f, 1.f, 1.f};
+                        float coverage = FLT_MAX;
+                        if (pivot[2] - reach_world > near_z)
+                        {
+                            const float ndc_x = pivot[0] * focal_x / pivot[2] + focal_ox;
+                            const float ndc_y = pivot[1] * focal_y / pivot[2] + focal_oy;
+                            const float reach = reach_world / (pivot[2] - reach_world);
+                            const float pad_x = (std::min)(std::fabs(travel[0]) * blur_exposure, max_travel_uv_x);
+                            const float pad_y = (std::min)(std::fabs(travel[1]) * blur_exposure, max_travel_uv_y);
+                            const float extent_x = reach * (focal_x + std::fabs(ndc_x)) * 0.5f + margin_x + pad_x;
+                            const float extent_y = reach * (focal_y + std::fabs(ndc_y)) * 0.5f + margin_y + pad_y;
+                            const float uv_x = ndc_x * 0.5f + 0.5f;
+                            const float uv_y = ndc_y * -0.5f + 0.5f;
+                            wb = {uv_x - extent_x, uv_y - extent_y, uv_x + extent_x, uv_y + extent_y};
+                            if (wb[0] > 1.f || wb[1] > 1.f || wb[2] < 0.f || wb[3] < 0.f)
+                                continue;
+                            coverage = reach;
+                        }
+
+                        candidates.push_back({pivot, axis, angle, radius, half_width, w.motion_layer, travel, wb, coverage});
+                    }
+
+                    constexpr size_t k_max_hubs = 8;
+                    if (candidates.size() > k_max_hubs)
+                    {
+                        std::partial_sort(candidates.begin(), candidates.begin() + k_max_hubs, candidates.end(),
+                            [](const WheelCandidate& a, const WheelCandidate& b) { return a.coverage > b.coverage; });
+                        candidates.resize(k_max_hubs);
+                    }
+
+                    std::array<float, 4> bounds{1.f, 1.f, 0.f, 0.f};
+                    for (size_t i = 0; i < candidates.size(); ++i)
+                    {
+                        const auto& c = candidates[i];
+                        cb.radial_hubs[i] = {c.pivot[0], c.pivot[1], c.pivot[2], c.angle};
+                        cb.radial_axes[i] = {c.axis[0], c.axis[1], c.axis[2], float(c.motion_layer)};
+                        cb.radial_extents[i] = {-c.radius, c.half_width, c.travel_uv[0], c.travel_uv[1]};
+                        bounds[0] = (std::min)(bounds[0], c.bounds[0]);
+                        bounds[1] = (std::min)(bounds[1], c.bounds[1]);
+                        bounds[2] = (std::max)(bounds[2], c.bounds[2]);
+                        bounds[3] = (std::max)(bounds[3], c.bounds[3]);
+                    }
+                    cb.radial_bounds = bounds;
+                    cb.jitter_uv[3] = float(candidates.size());
+                }
+                SDL_PushGPUFragmentUniformData(cmd, 0, &cb, sizeof(cb));
+            }
+            else
+            {
+                const std::array<float, 4> settings[]{
+                    {float(blur_vel_w), float(blur_vel_h), float(width), float(height)},
+                    {blur_exposure, 32.f, 0.f, float(hdr_output)}, jitter_uv, depth_image->second.projection};
+                SDL_PushGPUFragmentUniformData(cmd, 0, settings, sizeof(settings));
+            }
         }
         else if (filter == &adapt)
         {

@@ -843,9 +843,14 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
                  cubeRadianceScale.rgb, eyePos, eyeNormal
 #endif
                  );
-    output.spec = fogColor.w != 0 ? float4(0, 0, 0, 0) : gPbrSpecOut;
+    // Alpha-blended SRCALPHA draws (e.g. translucent showroom floor, car glass) only contribute
+    // alpha * envRefl to sceneColor while pbrSpec/ssrSurface MRTs have blending disabled.
+    // Weight both auxiliary MRTs by blend alpha so SSR neither over-subtracts baseline IBL
+    // nor over-reflects on top of underlying surfaces.
+    float specAlpha = ((lightingOptions.x & 4096u) != 0u) ? saturate(output.color.a) : 1.0;
+    output.spec = fogColor.w != 0 ? float4(0, 0, 0, 0) : float4(gPbrSpecOut.rgb * specAlpha, gPbrSpecOut.a);
     output.velocity = computeVelocity(currUVClip, prevUVClip, eyePos);
-    output.ssrSurface = fogColor.w != 0 ? float4(0, 0, 0, 0) : gSsrSurfaceOut;
+    output.ssrSurface = fogColor.w != 0 ? float4(0, 0, 0, 0) : float4(gSsrSurfaceOut.rg, gSsrSurfaceOut.b * specAlpha, gSsrSurfaceOut.a);
     return output;
 }
 #elif defined(XBOX_VELOCITY_OUT)

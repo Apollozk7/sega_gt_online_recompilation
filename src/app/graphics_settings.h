@@ -58,6 +58,7 @@ struct GameplaySettings
     bool goods_preview_360_rotation = true;
     bool driving_camera_orbit = true;
     bool hood_camera = true;
+    bool speedometer_mph = false;
     bool modern_controls = true;
     bool ps5_haptics = true;
     bool car_shop_turntable = true;
@@ -170,6 +171,7 @@ bool renderer_qol(SDL_Renderer*, const char* key);
 bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer*);
 bool renderer_enable_unused_cars(SDL_Renderer*);
 bool renderer_enable_online_prize_cars(SDL_Renderer*);
+bool renderer_speedometer_mph(SDL_Renderer*);
 bool renderer_pbr(SDL_Renderer*);
 bool renderer_gtao(SDL_Renderer*);
 bool renderer_screen_space_shadows(SDL_Renderer*);

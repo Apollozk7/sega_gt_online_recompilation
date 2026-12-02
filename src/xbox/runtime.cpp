@@ -27,6 +27,7 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <map>
@@ -667,6 +668,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     float cached_stretch = 1.f, cached_inv_stretch = 1.f;
     bool wide_hud = false;
     uint64_t last_aspect_vblank = UINT64_MAX;
+    float hud_meter_speed_kmh = 0.f;
     ScopeRestore race_frame_scope{};
     ScopeRestore hud_callback_scope{};
     HudAnchor hud_callback_anchor = HudAnchor::none;
@@ -2938,6 +2940,25 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 update_hud_return_pc();
             }
 
+            if (c.eip == 0xb4980)
+            {
+                // Race HUD speedometer (FUN_000b4980): swap unit sprite ID between spr_speed_kmh2 (0x3976) and spr_speed_mph2 (0x3977)
+                // in both exterior (0x42d750+0x0c) and driver/hood (0x42d770+0x0c) HUD layout tables, and latch the float km/h speed.
+                const uint16_t unit = graphics->speedometer_mph() ? 0x3977u : 0x3976u;
+                c.wr16(0x42d75cu, unit);
+                c.wr16(0x42d77cu, unit);
+                hud_meter_speed_kmh = c.r[1] ? rd_f32(c.r[1] + 0x48u) : std::numeric_limits<float>::quiet_NaN();
+            }
+            else if (c.eip == 0xb10f0 && graphics->speedometer_mph() && c.rd32(c.r[4]) == 0xb5602u)
+            {
+                // Speedometer digit drawer (FUN_000b10f0, called from 0xb55fd -> ret 0xb5602): convert km/h to mph.
+                const float kmh = std::isfinite(hud_meter_speed_kmh)
+                    ? hud_meter_speed_kmh
+                    : static_cast<float>(static_cast<int32_t>(c.rd32(c.r[4] + 4u)));
+                const int32_t mph = static_cast<int32_t>(kmh * (1.f / 1.609344f));
+                c.wr32(c.r[4] + 4u, static_cast<uint32_t>(mph));
+            }
+
             if (wide_hud && (race_frame_scope.active() || text_draw_scope.active() || c.eip == 0x6fe80 || c.eip == 0x6f180 ||
                              (queued_hud_sprite_count && (c.eip == 0x180d40 || c.eip == 0x181040)) ||
                              (!queued_text_anchors.empty() && (c.eip == 0x183ee0 || c.eip == 0x183cf0))))
@@ -3217,7 +3238,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         0x1461au, 0x15655u, 0x17657u, 0x2cf90u, 0x2fa90u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
-        0xa46c0u, 0xa9c60u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
+        0xa46c0u, 0xa9c60u, 0xb10f0u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
         0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||

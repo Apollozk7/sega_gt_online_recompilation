@@ -755,6 +755,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     bool isWater = (lightingOptions.x & 512u) != 0u;
     bool isAsphalt = (lightingOptions.x & 1024u) != 0u;
     bool smoothSurface = isGlass || isWater;
+    bool polishedFloor = !smoothSurface && pbr.z > 0.05;
     float rough = clamp(pbr.x, 0.06, 0.96);
     float metallic = pbr.y;
 
@@ -764,7 +765,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     // Saturating the world-space gradient prevents low-res Xbox texel steps and painted
     // sponsor logos/road lines from turning flat tarmac or concrete walls into glossy blisters.
     float3 N = N_flat;
-    if (!smoothSurface)
+    if (!smoothSurface && !polishedFloor)
     {
         float bumpFade = (1.0 - smoothstep(12.0, 55.0, dist)) * smoothstep(0.08, 0.35, NoV_flat);
         if (bumpFade > 0.001)
@@ -871,6 +872,10 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     {
         envScale = 1.25;
     }
+    else if (polishedFloor)
+    {
+        envScale = saturate(pbr.z);
+    }
     else
     {
         float skyFacing = lerp(0.20, 1.0, saturate(dot(N_flat, worldUp) * 0.5 + 0.5));
@@ -902,7 +907,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     float3 envSheen = envSky * envBrdf * envScale;
     float3 shadedLin = max((bakedLin + nightAmbFill) * microRelief * (1.0 - metallic * 0.25) + envSheen + specAdd, 0);
     gPbrSpecOut = float4(max((envSheen + specAdd * 0.35) * distFade, 0), max(rough, 0.04));
-    bool allowSsrUnlit = smoothSurface || (metallic > 0.5 && rough < 0.35);
+    bool allowSsrUnlit = smoothSurface || polishedFloor || (metallic > 0.5 && rough < 0.35);
     float ssrWeightUnlit = allowSsrUnlit ? saturate(max(envBrdf.r, max(envBrdf.g, envBrdf.b)) * envScale * distFade) : 0.0;
     // Negative alpha distinguishes flat unlit baked geometry from positive smooth lit vertex normals
     // for downstream shadow/AO passes while SSR uses abs(alpha) as roughness.

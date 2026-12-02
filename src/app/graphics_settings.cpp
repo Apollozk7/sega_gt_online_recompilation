@@ -36,6 +36,7 @@ struct GameplayFlag
 
 constexpr GameplayFlag qol_flags[]{
     {"hood_camera", &GameplaySettings::hood_camera},
+    {"speedometer_mph", &GameplaySettings::speedometer_mph},
     {"modern_controls", &GameplaySettings::modern_controls},
     {"shop_car_comparison", &GameplaySettings::shop_car_comparison},
     {"garage_sorting_favourites", &GameplaySettings::garage_sorting_favourites},
@@ -648,6 +649,10 @@ void poll_graphics_settings(SDL_Renderer* renderer)
         }
         if (!apply_qol(props, next.gameplay))
             throw std::runtime_error(SDL_GetError());
+        if (next.gameplay.speedometer_mph != previous.gameplay.speedometer_mph)
+        {
+            std::printf("Settings: speedometer units updated (%s).\n", next.gameplay.speedometer_mph ? "MPH" : "km/h");
+        }
         apply_wheel_settings(next.wheel);
         previous = next;
     }
@@ -1621,6 +1626,12 @@ bool renderer_enable_online_prize_cars(SDL_Renderer* renderer)
 {
     return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
                                   "sgt.enable_online_prize_cars", true);
+}
+
+bool renderer_speedometer_mph(SDL_Renderer* renderer)
+{
+    return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.speedometer_mph",
+                                  false);
 }
 
 bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer* renderer)

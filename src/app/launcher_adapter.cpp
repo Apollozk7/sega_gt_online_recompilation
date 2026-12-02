@@ -92,12 +92,13 @@ const Presentation presentation[]{
     {"game", "modern_controls", gameplay_section, L"Modern controls", "GT7 gamepad layout (RT gas, LT brake/reverse)"},
     {"game", "ps5_controller", gameplay_section, L"DualSense support", "Adaptive triggers, haptics and PS5 glass icons"},
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
-    {"game", "showroom_inspection_controls", gameplay_section, L"Car showroom", "Turntable, manual inspect and car spec compare"},
-    {"game", "goods_preview_360_rotation", gameplay_section, L"360\u00B0 garage goods", "Full 360\xC2\xB0 two-sided preview in Used Parts Shop"},
-    {"game", "garage_sorting_favourites", gameplay_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
+    {"game", "speedometer_mph", interface_section, L"MPH speedometer", "Display speed in MPH instead of km/h"},
     {"game", "hide_car_scene_ui_on_idle", interface_section, L"Hide idle UI", "Hide menus after 10s idle in car views"},
+    {"game", "garage_sorting_favourites", interface_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
+    {"game", "showroom_inspection_controls", interface_section, L"Car showroom", "Turntable, manual inspect and car spec compare"},
+    {"game", "goods_preview_360_rotation", interface_section, L"360\u00B0 garage goods", "Full 360\xC2\xB0 two-sided preview in Used Parts Shop"},
     {"game", "system_link_peer", online_section, L"System Link peers", "Comma-separated IPv4 addresses"},
     {"game", "online_name", online_section, L"Player name", "Name shown in online rankings"},
     {"game", "online_directory", online_section, L"Room directory", "Optional room server URL"},
@@ -623,6 +624,7 @@ int verify_launcher()
     }
     const auto parsed = launch_settings(overrides);
     if (parsed.console_language != 7) throw std::runtime_error("Launcher lost the selected game language");
+    if (!parsed.graphics.gameplay.speedometer_mph) throw std::runtime_error("Launcher lost the MPH speedometer setting");
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
     for (const auto& field : profile)
     {

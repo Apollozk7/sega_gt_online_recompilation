@@ -198,7 +198,11 @@ struct XboxInterpDrawOp
     bool is_car = false;
     bool is_wheel = false;
     uint8_t car_owner = 0xff;
+    uint8_t wheel_slot = 0xff;
     float wheel_delta_spin = 0.0f;
+    bool has_wheel_bounds = false;
+    std::array<float, 3> wheel_local_min{};
+    std::array<float, 3> wheel_local_max{};
     bool rev_z = false;
     bool has_proj_z = false;
     float depth_scale = 1.0f;

@@ -324,8 +324,32 @@ class XboxGraphics
         uint32_t model = UINT32_MAX;
         float spin = 0, delta = 0;
         bool history = false;
+        bool has_prev_delta = false;
     };
     std::array<WheelFrame, 64> wheel_frames{};
+    struct RadialBlurWheel
+    {
+        bool active = false;
+        bool has_bounds = false;
+        bool has_prev_uv = false;
+        uint32_t motion_layer = 0;
+        float delta_spin = 0.f;
+        std::array<float, 16> model_view{};
+        std::array<float, 4> curr_uv_row0{}, curr_uv_row1{}, curr_w_row{};
+        std::array<float, 4> prev_uv_row0{}, prev_uv_row1{}, prev_w_row{};
+        std::array<float, 3> local_min{FLT_MAX, FLT_MAX, FLT_MAX};
+        std::array<float, 3> local_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    };
+    std::array<RadialBlurWheel, 64> frame_wheel_hubs{};
+    void record_radial_wheel_hub(unsigned slot, uint32_t motion_layer, float delta_spin,
+                                 const std::array<float, 16>& mv,
+                                 const std::array<float, 4>& curr_uv0, const std::array<float, 4>& curr_uv1,
+                                 const std::array<float, 4>& curr_w,
+                                 bool has_prev_uv,
+                                 const std::array<float, 4>& prev_uv0, const std::array<float, 4>& prev_uv1,
+                                 const std::array<float, 4>& prev_w,
+                                 bool has_bounds,
+                                 const std::array<float, 3>& local_min, const std::array<float, 3>& local_max);
     uint64_t guest_frame = 1;
     bool verified_wheel = false;
     bool reported_car_role = false;
@@ -1094,6 +1118,7 @@ class XboxGraphics
     std::map<unsigned, PromptImage> prompt_images;
     std::map<uint32_t, unsigned> prompt_offsets;
     std::atomic<float> active_camera_aspect{4.f / 3.f};
+    std::atomic<bool> active_speedometer_mph{false};
     bool high_quality_fonts = false;
     std::map<uint32_t, unsigned> glyph_offsets;
     bool greek_language = false;
@@ -1591,6 +1616,7 @@ public:
     {
         update_hdr_display();
         active_camera_aspect.store(sgt::host::renderer_camera_aspect(host), std::memory_order_relaxed);
+        active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(host), std::memory_order_relaxed);
         const auto settings = SDL_GetRendererProperties(host);
         high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
         temporal_provider = SDL_GetStringProperty(settings, "sgt.upscaler", "off");
@@ -1650,6 +1676,7 @@ public:
     void check_local_grid(unsigned players) { local_grid_players = players; }
     void set_display_mode(uint32_t mode, uint32_t format, uint32_t pitch, uint32_t address);
     float camera_aspect() const { return active_camera_aspect.load(std::memory_order_relaxed); }
+    bool speedometer_mph() const { return active_speedometer_mph.load(std::memory_order_relaxed); }
     XboxVirtualMemory* memory() const { return guest_memory; }
     void set_greek_language(bool enabled) { greek_language = enabled; }
     bool is_greek_language() const { return greek_language; }

@@ -12,7 +12,12 @@ cbuffer Settings : register(b0, space3)
     // 64 wheels cover the player and rivals without a silhouette-based guess.
 #ifdef XBOX_CAMERA_MOTION
     float4 xboxProjection;
-    float4 mirrorRect; // normalized UV rect (x0, y0, x1, y1) of rear-view mirror
+    float4 mirrorRect;        // normalized UV rect (x0, y0, x1, y1) of rear-view mirror
+    float4 cameraFocal;       // xy = abs(m0/m11), abs(m5/m11); zw = unjittered principal point offset
+    float4 radialBounds;      // uv rectangle around every spinning wheel on screen (1,1,0,0 when empty)
+    float4 radialHubs[8];     // xyz = current pivot in canonical camera space, w = unwrapped radians/subframe
+    float4 radialAxes[8];     // xyz = unit rotation axis in canonical camera space, w = velocity.w motion layer ID
+    float4 radialExtents[8];  // x = outer radius (negative for a tire), y = half width, zw = pivot screen UV travel (prev - curr)
 #else
     float4 wheelProjection[192];
 #endif

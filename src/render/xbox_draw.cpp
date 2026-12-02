@@ -1160,19 +1160,20 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
                 if (inferred.confidence) reviewed_texture = response.inputs.texture;
                 constants.pbr = {p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness};
-                // The Xbox showroom floor is alpha-blended over an already-rendered upside-down
-                // planar mirror reflection of the car. Keep clean floor normals for shadows/AO/SSGI
-                // with satin tile shading, and keep isScenery set so SSR does not double-reflect
-                // the car or over-subtract unblended clearcoat IBL on top of the planar reflection.
+                // The Xbox showroom floor is alpha-blended over an upside-down planar mirror copy
+                // of the car. Use calibrated polished tile roughness and alpha-weighted PBR/SSR
+                // MRTs so walls and overhead lights reflect cleanly at grazing angles without
+                // over-subtracting unblended IBL or overpowering the planar car reflection.
                 if (showroom_floor_pass)
-                    constants.pbr = {0.42f, 0.0f, 0.0f, 0.35f};
+                    constants.pbr = {0.16f, 0.0f, 0.30f, 0.14f};
                 if (!mirror_active && !preview && !projected_texture)
                 {
                     pbr_lit_flags = 32u;
                     if (p.surface == sgt::host::PbrSurface::WheelAtlas) pbr_lit_flags |= 64u;
                     if (!showroom_floor_pass && p.surface == sgt::host::PbrSurface::Glass) pbr_lit_flags |= 256u;
                     if (!showroom_floor_pass && p.surface == sgt::host::PbrSurface::Water) pbr_lit_flags |= 512u;
-                    if (!indexed_car) pbr_lit_flags |= 2048u;
+                    if (!indexed_car && !showroom_floor_pass) pbr_lit_flags |= 2048u;
+                    if (blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) pbr_lit_flags |= 4096u;
                 }
                 if (!reported_pbr || (inferred.confidence && !reported_inference))
                 {
@@ -1189,11 +1190,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     else if (use_pbr && showroom_floor_pass && !lighting && texture_table && !material.diffuse)
     {
-        // Keep floor normals in gSsrSurfaceOut for shadows/AO/SSGI without enabling mirror-glass
-        // SSR (flag 256u) on top of the Xbox's planar car reflection.
+        // Polished showroom floor tiles: pbr.z (0.55) enables calibrated floor SSR in pbrShadeUnlit
+        // without isGlass's 1.25 overboost, and flag 4096u weights pbrSpec/ssrSurface by blend alpha.
         unlit_pbr = true;
-        unlit_pbr_flags = 128u;
-        unlit_pbr_params = {0.42f, 0.0f, 0.0f, 0.35f};
+        unlit_pbr_flags = 128u | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
+        unlit_pbr_params = {0.14f, 0.0f, 0.55f, 0.14f};
         if (stage_lighting.valid)
         {
             unlit_sun_dir = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.direct_share};
@@ -1222,7 +1223,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             const auto& p = um.inferred.material;
             unlit_pbr = true;
-            unlit_pbr_flags = 128u | (is_glass ? 256u : 0u) | (is_water ? 512u : 0u) | (is_asphalt ? 1024u : 0u);
+            unlit_pbr_flags = 128u | (is_glass ? 256u : 0u) | (is_water ? 512u : 0u) | (is_asphalt ? 1024u : 0u) |
+                ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
             unlit_pbr_params = {p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness};
             auto sd = scene_depths.find(color_target);
             if (stage_lighting.valid)
@@ -1396,6 +1398,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     bool interp_is_car = false;
     std::array<float, 16> interp_prev_mv{};
     std::array<float, 16> interp_prev_comp{};
+    std::array<float, 4> wheel_curr_uv0{}, wheel_curr_uv1{}, wheel_curr_w{};
+    bool wheel_motion_resolved = false;
     if (full_3d)
     {
         current_viewport_offset = viewport_offset;
@@ -1427,6 +1431,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         std::array<float, 4> curr_uv_row0{}, curr_uv_row1{}, curr_w_row{};
         uv_rows_from_comp(composite_matrix, current_viewport_offset, current_size_scale, current_raster_origin,
                           curr_uv_row0, curr_uv_row1, curr_w_row);
+        wheel_curr_uv0 = curr_uv_row0;
+        wheel_curr_uv1 = curr_uv_row1;
+        wheel_curr_w = curr_w_row;
         const bool is_car = indexed_car && original_material && indexed_mesh.owner < 16;
         interp_is_car = is_car;
         const bool has_mv = current_camera.valid &&
@@ -1616,11 +1623,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
         }
         if (resolved)
+        {
+            wheel_motion_resolved = true;
             constants.motion_jitter[3] = is_car
                 ? (indexed_mesh.rotating_wheel()
                     ? float(32u + indexed_mesh.owner * 4u + (indexed_mesh.corner & 3u))
                     : float(2u + indexed_mesh.owner))
                 : 1.f;
+        }
     }
     if (projected_texture)
     {
@@ -2093,19 +2103,35 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         color_format == rgba_target_format;
     WheelFrame* wheel = nullptr;
     unsigned wheel_id = 0;
-    if (check_geometry && !verified_wheel && indexed_mesh.rotating_wheel() && original_material &&
-        course_renderer_entered && fixed && !mirror_active && !count_visibility)
+    const bool track_wheel = indexed_mesh.rotating_wheel() && original_material &&
+        course_renderer_entered && fixed && !mirror_active && !count_visibility &&
+        (use_motion_blur || interp_recording_active() || (check_geometry && !verified_wheel));
+    if (track_wheel)
     {
         wheel_id = 1 + indexed_mesh.owner * 4 + indexed_mesh.wheel;
         wheel = &wheel_frames[wheel_id - 1];
         if (wheel->frame != guest_frame)
         {
             const bool consecutive = wheel->frame + 1 == guest_frame && wheel->model == indexed_mesh.model;
-            *wheel = {guest_frame, indexed_mesh.model, indexed_mesh.spin,
-                      consecutive ? indexed_mesh.spin - wheel->spin : 0.f, consecutive};
+            float delta = 0.f;
+            if (consecutive)
+            {
+                constexpr float k_pi = 3.14159265358979323846f;
+                constexpr float k_two_pi = 2.f * k_pi;
+                delta = indexed_mesh.spin - wheel->spin;
+                if (wheel->has_prev_delta)
+                {
+                    delta += k_two_pi * std::round((wheel->delta - delta) / k_two_pi);
+                }
+                else if (std::abs(delta) > k_pi)
+                {
+                    delta -= k_two_pi * std::round(delta / k_two_pi);
+                }
+            }
+            *wheel = {guest_frame, indexed_mesh.model, indexed_mesh.spin, delta, consecutive, consecutive};
         }
     }
-    const bool check_wheel = wheel && wheel->history && std::abs(wheel->delta) > 1e-6f &&
+    const bool check_wheel = check_geometry && !verified_wheel && wheel && wheel->history && std::abs(wheel->delta) > 1e-6f &&
         depth_target && draw_depth.enable_depth_write && !draw_raster.enable_depth_bias &&
         !surface_clip.x && !surface_clip.y && cpu.rd32(0x51fc60) == 3;
     const bool check_color_strip = check_geometry && packed_color && !verified_color_strip && !mirror_active && !count_visibility && !surface_clip.x && !surface_clip.y;
@@ -3567,7 +3593,54 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.is_car = interp_is_car;
         op.car_owner = interp_is_car ? uint8_t(indexed_mesh.owner) : 0xffu;
         op.is_wheel = interp_is_car && indexed_mesh.rotating_wheel();
+        op.wheel_slot = (op.is_wheel && wheel_id > 0 && wheel_id <= 64) ? uint8_t(wheel_id - 1) : 0xffu;
         op.wheel_delta_spin = (wheel && wheel->history) ? wheel->delta : 0.f;
+        if (op.is_wheel && op.wheel_slot < 64)
+        {
+            if (static_expanded_entry && static_expanded_entry->pos_w_one)
+            {
+                op.wheel_local_min = {static_expanded_entry->pos_min_x, static_expanded_entry->pos_min_y, static_expanded_entry->pos_min_z};
+                op.wheel_local_max = {static_expanded_entry->pos_max_x, static_expanded_entry->pos_max_y, static_expanded_entry->pos_max_z};
+                op.has_wheel_bounds = true;
+            }
+            else if (direct && direct->has_bounds)
+            {
+                op.wheel_local_min = direct->pos_min;
+                op.wheel_local_max = direct->pos_max;
+                op.has_wheel_bounds = true;
+            }
+            else
+            {
+                std::array<float, 3> mn{FLT_MAX, FLT_MAX, FLT_MAX}, mx{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+                bool any_v = false;
+                auto accum = [&](const float* p) {
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        if (p[k] < mn[k]) mn[k] = p[k];
+                        if (p[k] > mx[k]) mx[k] = p[k];
+                    }
+                    any_v = true;
+                };
+                if (packed_normal && !normal_vertices.empty())
+                {
+                    for (const auto& v : normal_vertices) accum(v.position.data());
+                }
+                else if (packed_color && !color_vertices.empty())
+                {
+                    for (const auto& v : color_vertices) accum(v.position.data());
+                }
+                else if (!vertices.empty())
+                {
+                    for (const auto& v : vertices) accum(v[0].data());
+                }
+                if (any_v)
+                {
+                    op.wheel_local_min = mn;
+                    op.wheel_local_max = mx;
+                    op.has_wheel_bounds = true;
+                }
+            }
+        }
         op.rev_z = rev_z;
         op.has_proj_z = interp_rev_z_built_from_mv;
         op.depth_scale = interp_rev_z_dscale;
@@ -3590,6 +3663,51 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         interp_recorded_draw_index = uint32_t(rec.draws.size());
         rec.draws.push_back(op);
         rec.ops.push_back({XboxInterpOpKind::Draw, interp_recorded_draw_index});
+    }
+    if (!record_interp && use_motion_blur && wheel && wheel->history && wheel_id > 0 && wheel_id <= 64 &&
+        full_3d && !mirror_active && !count_visibility && wheel_motion_resolved && constants.motion_jitter[3] >= 32.f)
+    {
+        std::array<float, 3> wheel_min{FLT_MAX, FLT_MAX, FLT_MAX}, wheel_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        bool wheel_has_bounds = false;
+        if (static_expanded_entry && static_expanded_entry->pos_w_one)
+        {
+            wheel_min = {static_expanded_entry->pos_min_x, static_expanded_entry->pos_min_y, static_expanded_entry->pos_min_z};
+            wheel_max = {static_expanded_entry->pos_max_x, static_expanded_entry->pos_max_y, static_expanded_entry->pos_max_z};
+            wheel_has_bounds = true;
+        }
+        else if (direct && direct->has_bounds)
+        {
+            wheel_min = direct->pos_min;
+            wheel_max = direct->pos_max;
+            wheel_has_bounds = true;
+        }
+        else
+        {
+            auto accum = [&](const float* p) {
+                for (int k = 0; k < 3; ++k)
+                {
+                    if (p[k] < wheel_min[k]) wheel_min[k] = p[k];
+                    if (p[k] > wheel_max[k]) wheel_max[k] = p[k];
+                }
+                wheel_has_bounds = true;
+            };
+            if (packed_normal && !normal_vertices.empty())
+            {
+                for (const auto& v : normal_vertices) accum(v.position.data());
+            }
+            else if (packed_color && !color_vertices.empty())
+            {
+                for (const auto& v : color_vertices) accum(v.position.data());
+            }
+            else if (!vertices.empty())
+            {
+                for (const auto& v : vertices) accum(v[0].data());
+            }
+        }
+        record_radial_wheel_hub(wheel_id - 1, uint32_t(constants.motion_jitter[3] + 0.5f), wheel->delta,
+                                model_view[0], wheel_curr_uv0, wheel_curr_uv1, wheel_curr_w,
+                                true, constants.prev_uv_row0, constants.prev_uv_row1, constants.prev_w_row,
+                                wheel_has_bounds, wheel_min, wheel_max);
     }
     if (!skip_guest_gpu)
     {

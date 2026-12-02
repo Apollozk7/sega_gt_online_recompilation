@@ -1009,6 +1009,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             g.update_hdr_display();
             sgt::host::poll_graphics_settings(g.renderer);
             g.active_camera_aspect.store(sgt::host::renderer_camera_aspect(g.renderer), std::memory_order_relaxed);
+            g.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(g.renderer), std::memory_order_relaxed);
             g.use_mirror = sgt::host::renderer_graphics_upgrades(g.renderer);
             g.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(g.renderer), "sgt.high_quality_fonts", true);
             g.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(g.renderer);
@@ -1276,6 +1277,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         FrameHeadlights saved_headlights, saved_frame_headlights;
         std::vector<ShadowCasterDraw> saved_shadow_casters;
         SDL_GPUTexture* saved_shadow_casters_target;
+        std::array<RadialBlurWheel, 64> saved_wheel_hubs;
         std::map<SDL_GPUTexture*, SceneDepth> saved_scene_depths;
         SDL_GPUTexture* saved_filtered_source;
         SDL_GPUTexture* saved_filtered_output;
@@ -1326,6 +1328,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
               saved_frame_headlights(graphics.frame_headlights),
               saved_shadow_casters(std::move(graphics.shadow_casters)),
               saved_shadow_casters_target(graphics.shadow_casters_target),
+              saved_wheel_hubs(graphics.frame_wheel_hubs),
               saved_scene_depths(std::move(graphics.scene_depths)),
               saved_filtered_source(graphics.filtered_scene_source),
               saved_filtered_output(graphics.filtered_scene_output),
@@ -1376,6 +1379,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.active_dlss_guest_w = g.active_dlss_guest_h = 0;
             g.active_dlss_scene_w = g.active_dlss_scene_h = 0;
             g.shadow_casters.clear();
+            g.frame_wheel_hubs = {};
             g.scene_depths.clear();
             g.filtered_scene_source = nullptr;
             g.filtered_scene_output = nullptr;
@@ -1408,6 +1412,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.frame_headlights = saved_frame_headlights;
             g.shadow_casters = std::move(saved_shadow_casters);
             g.shadow_casters_target = saved_shadow_casters_target;
+            g.frame_wheel_hubs = saved_wheel_hubs;
             g.scene_depths = std::move(saved_scene_depths);
             g.filtered_scene_source = saved_filtered_source;
             g.filtered_scene_output = saved_filtered_output;
@@ -2594,17 +2599,20 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
                 if (op.want_velocity)
                 {
+                    bool has_prev_sub_uv = false;
                     if (same_rec && interp.last_subframe_valid[draw_idx])
                     {
                         p_uv0 = interp.last_subframe_uv0[draw_idx];
                         p_uv1 = interp.last_subframe_uv1[draw_idx];
                         p_w = interp.last_subframe_w[draw_idx];
                         motion_layer = op.motion_layer;
+                        has_prev_sub_uv = true;
                     }
                     else if (op.has_prev_mv && can_interp_cam)
                     {
                         uv_rows_from_comp(op.prev_comp, op.viewport_offset, op.size_scale, op.raster_origin, p_uv0, p_uv1, p_w);
                         motion_layer = op.motion_layer;
+                        has_prev_sub_uv = true;
                     }
                     else if (op.motion_layer != 0.0f)
                     {
@@ -2612,6 +2620,14 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                         p_uv1 = c_uv1;
                         p_w = c_w;
                         motion_layer = op.motion_layer;
+                    }
+                    if (use_motion_blur && op.is_wheel && op.wheel_slot < 64 && motion_layer >= 32.0f &&
+                        std::fabs(op.wheel_delta_spin) > 1e-5f)
+                    {
+                        record_radial_wheel_hub(op.wheel_slot, uint32_t(motion_layer + 0.5f), op.wheel_delta_spin,
+                                                interp_mv, c_uv0, c_uv1, c_w,
+                                                has_prev_sub_uv, p_uv0, p_uv1, p_w,
+                                                op.has_wheel_bounds, op.wheel_local_min, op.wheel_local_max);
                     }
                 }
             }

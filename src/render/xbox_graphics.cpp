@@ -1101,6 +1101,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             f.graphics.update_hdr_display();
             sgt::host::poll_graphics_settings(f.renderer);
             f.graphics.active_camera_aspect.store(sgt::host::renderer_camera_aspect(f.renderer), std::memory_order_relaxed);
+            f.graphics.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(f.renderer), std::memory_order_relaxed);
             f.mirror = sgt::host::renderer_graphics_upgrades(f.renderer);
             f.graphics.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(f.renderer), "sgt.high_quality_fonts", true);
             f.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(f.renderer);
@@ -1519,6 +1520,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     ++curr_motion_epoch;
     prev_car_worlds = curr_car_worlds;
     curr_car_worlds = {};
+    frame_wheel_hubs = {};
     previous_headlights = sampled_headlights;
     sampled_headlights = {};
     frame_headlights = {};
