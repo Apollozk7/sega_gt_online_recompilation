@@ -1058,29 +1058,35 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         uint64_t probe_frame_index = 0;
         int xbox_probe_non_black = -1;
         int xbox_probe_total = 0;
+        uint32_t xbox_probe_sample = 0;
         bool presented = false;
         std::string error;
     } frame{renderer, scanout_blanked ? nullptr : display_textures[slot], frame_stats, sgt::host::FrameStats::cpu_time(),
             next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
-    if (!scanout_blanked && surfaces[slot] && (presented_frame_count == 60 || presented_frame_count == 180))
+    if (!scanout_blanked && surfaces[slot] &&
+        (presented_frame_count == 60 || presented_frame_count == 180 || presented_frame_count == 360))
     {
         const auto extent = surface_extents[slot];
         const int sw = int((extent & 4095) + 1);
         const int sh = int(((extent >> 12) & 4095) + 1);
-        const int pw = (std::min)(128, sw);
-        const int ph = (std::min)(64, sh);
-        if (pw > 0 && ph > 0)
+        if (sw > 0 && sh > 0)
         {
-            const auto patch = read_target(surfaces[slot], pw, ph, false, 1, unsigned((sw - pw) / 2), unsigned((sh - ph) / 2));
+            const auto patch = read_target(surfaces[slot], sw, sh, false, 1, 0, 0);
             int non_black = 0;
+            uint32_t sample_px = 0;
             for (uint32_t px : patch)
             {
-                if ((px & 0x00ffffffu) != 0) ++non_black;
+                if ((px & 0x00ffffffu) != 0)
+                {
+                    ++non_black;
+                    if (!sample_px) sample_px = px;
+                }
             }
             frame.probe_pixels = true;
             frame.probe_frame_index = presented_frame_count;
             frame.xbox_probe_non_black = non_black;
             frame.xbox_probe_total = int(patch.size());
+            frame.xbox_probe_sample = sample_px;
         }
     }
     const auto display = [](void* data)
@@ -1334,8 +1340,9 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         {
             int out_w = 0, out_h = 0;
             SDL_GetCurrentRenderOutputSize(f.renderer, &out_w, &out_h);
-            const int rw = (std::min)(128, out_w);
-            const int rh = (std::min)(64, out_h);
+            const int rw = (std::min)(512, out_w) & ~63;
+            const int rh = (std::min)(256, out_h);
+            const auto dev_props = SDL_GetGPUDeviceProperties(f.graphics.device);
             if (rw > 0 && rh > 0)
             {
                 const SDL_Rect rect{(out_w - rw) / 2, (out_h - rh) / 2, rw, rh};
@@ -1345,8 +1352,15 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                 {
                     f.log << "Frame " << f.probe_frame_index << " pixel probe: xbox_surface="
                           << f.xbox_probe_non_black << "/" << f.xbox_probe_total
-                          << " non-black, sdl_backbuffer=READ_FAILED (" << SDL_GetError()
-                          << "), out=" << out_w << "x" << out_h << ".\n" << std::flush;
+                          << " (sample=0x" << std::hex << f.xbox_probe_sample << std::dec
+                          << "), sdl_backbuffer=READ_FAILED (" << SDL_GetError()
+                          << "), out=" << out_w << "x" << out_h
+                          << ", present_ok=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.present_ok", 0)
+                          << ", present_fail=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.present_fail", 0)
+                          << ", last_hr=0x" << std::hex << SDL_GetNumberProperty(dev_props, "sgt.d3d12.last_present_hr", 0) << std::dec
+                          << ", upload_realigns=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.upload_realigns", 0)
+                          << ", upload_directs=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.upload_directs", 0)
+                          << ".\n" << std::flush;
                 }
                 else
                 {
@@ -1380,9 +1394,16 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                     }
                     f.log << "Frame " << f.probe_frame_index << " pixel probe: xbox_surface="
                           << f.xbox_probe_non_black << "/" << f.xbox_probe_total
-                          << " non-black, sdl_backbuffer=" << non_black << "/" << total
-                          << " non-black (fmt=" << SDL_GetPixelFormatName(snap->format)
-                          << ", out=" << out_w << "x" << out_h << ").\n" << std::flush;
+                          << " (sample=0x" << std::hex << f.xbox_probe_sample << std::dec
+                          << "), sdl_backbuffer=" << non_black << "/" << total
+                          << " (fmt=" << SDL_GetPixelFormatName(snap->format)
+                          << ", out=" << out_w << "x" << out_h
+                          << ", present_ok=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.present_ok", 0)
+                          << ", present_fail=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.present_fail", 0)
+                          << ", last_hr=0x" << std::hex << SDL_GetNumberProperty(dev_props, "sgt.d3d12.last_present_hr", 0) << std::dec
+                          << ", upload_realigns=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.upload_realigns", 0)
+                          << ", upload_directs=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.upload_directs", 0)
+                          << ").\n" << std::flush;
                 }
             }
         }
@@ -2043,6 +2064,15 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
             << ", output_colorspace=" << out_cs
             << ", gpu_upload_heap=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.gpu_upload_heap", false))
             << ", unrestricted_copy_pitch=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.unrestricted_copy_pitch", false))
+            << ", blit_shaders_ok=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.blit_shaders_ok", false))
+            << ", tearing=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.supports_tearing", false))
+            << ", sc=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_width", 0)
+            << "x" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_height", 0)
+            << " dxgi_fmt=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_dxgi_fmt", -1)
+            << " bufs=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_buffers", 0)
+            << " effect=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_effect", -1)
+            << " flags=0x" << std::hex << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_flags", 0) << std::dec
+            << " pmode=" << SDL_GetNumberProperty(dev_props, "sgt.d3d12.sc_present_mode", -1)
             << ".\n" << std::flush;
     }
     const unsigned warm_w = (std::max)(request.desc[0].width, request.desc[3].width) * render_scale;

@@ -1023,6 +1023,63 @@ if "// SGT D3D12 diagnostics v1" not in s:
     s = s.replace(cap_old, cap_new, 1)
     p.write_text("// SGT D3D12 diagnostics v1\n" + s)
 
+# Expose swapchain descriptor, blit shader status, Present counts, and upload realignment counts.
+s = p.read_text()
+if "// SGT D3D12 diagnostics v2" not in s:
+    fields_old = "    Uint64 sgtFrequency, sgtNanoseconds, sgtPresents, sgtRootSignatureReuses;"
+    fields_new = "    Uint64 sgtFrequency, sgtNanoseconds, sgtPresents, sgtRootSignatureReuses;\n    Uint64 sgtPresentOk, sgtPresentFail, sgtUploadRealigns, sgtUploadDirects;\n    Sint64 sgtLastPresentHR;"
+    sc_desc_old = "    windowData->frameCounter = 0;\n    windowData->width = swapchainDesc.Width;\n    windowData->height = swapchainDesc.Height;"
+    sc_desc_new = """    windowData->frameCounter = 0;
+    windowData->width = swapchainDesc.Width;
+    windowData->height = swapchainDesc.Height;
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_width", (Sint64)swapchainDesc.Width);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_height", (Sint64)swapchainDesc.Height);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_dxgi_fmt", (Sint64)swapchainDesc.Format);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_buffers", (Sint64)swapchainDesc.BufferCount);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_effect", (Sint64)swapchainDesc.SwapEffect);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_flags", (Sint64)swapchainDesc.Flags);
+    SDL_SetNumberProperty(renderer->props, "sgt.d3d12.sc_present_mode", (Sint64)presentMode);
+    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.supports_tearing", renderer->supportsTearing);
+    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.blit_shaders_ok", renderer->blitVertexShader != NULL && renderer->blitFrom2DShader != NULL);"""
+    present_track_old = """        res = IDXGISwapChain_Present(
+            windowData->swapchain,
+            syncInterval,
+            presentFlags);
+        if (FAILED(res)) {
+            D3D12_INTERNAL_SetError(renderer, "IDXGISwapChain::Present failed!", res);
+            result = false;
+        }"""
+    present_track_new = """        res = IDXGISwapChain_Present(
+            windowData->swapchain,
+            syncInterval,
+            presentFlags);
+        renderer->sgtLastPresentHR = (Sint64)(Uint32)res;
+        if (FAILED(res)) {
+            ++renderer->sgtPresentFail;
+            D3D12_INTERNAL_SetError(renderer, "IDXGISwapChain::Present failed!", res);
+            result = false;
+        } else {
+            ++renderer->sgtPresentOk;
+        }
+        SDL_SetNumberProperty(renderer->props, "sgt.d3d12.present_ok", (Sint64)renderer->sgtPresentOk);
+        SDL_SetNumberProperty(renderer->props, "sgt.d3d12.present_fail", (Sint64)renderer->sgtPresentFail);
+        SDL_SetNumberProperty(renderer->props, "sgt.d3d12.last_present_hr", renderer->sgtLastPresentHR);"""
+    up_realign_old = "    if (needsRealignment) {\n        temporaryBuffer = D3D12_INTERNAL_CreateBuffer("
+    up_realign_new = "    if (needsRealignment) {\n        ++renderer->sgtUploadRealigns;\n        SDL_SetNumberProperty(renderer->props, \"sgt.d3d12.upload_realigns\", (Sint64)renderer->sgtUploadRealigns);\n        temporaryBuffer = D3D12_INTERNAL_CreateBuffer("
+    up_direct_old = "    } else {\n        sourceLocation.pResource = transferBufferContainer->activeBuffer->handle;"
+    up_direct_new = "    } else {\n        ++renderer->sgtUploadDirects;\n        SDL_SetNumberProperty(renderer->props, \"sgt.d3d12.upload_directs\", (Sint64)renderer->sgtUploadDirects);\n        sourceLocation.pResource = transferBufferContainer->activeBuffer->handle;"
+    for old, new in [
+        (fields_old, fields_new),
+        (sc_desc_old, sc_desc_new),
+        (present_track_old, present_track_new),
+        (up_realign_old, up_realign_new),
+        (up_direct_old, up_direct_new),
+    ]:
+        if s.count(old) != 1:
+            raise RuntimeError(f"Unexpected D3D12 diagnostics v2 anchor: {old[:70]!r}")
+        s = s.replace(old, new, 1)
+    p.write_text("// SGT D3D12 diagnostics v2\n" + s)
+
 render_gpu_path = Path(sys.argv[1]) / "src/render/gpu/SDL_render_gpu.c"
 rg = render_gpu_path.read_text()
 if "// SGT render_gpu diagnostics v1" not in rg:
