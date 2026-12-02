@@ -46,34 +46,42 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float sunElev = saturate(sunViewDir.w);
     float3 sunLin = stageIblValid(ibl) ? ibl.sunDiffuseLin : max(sunRadiance.rgb, 0);
 
-    // Low-angle sunsets pass through a longer atmospheric airmass: give sunsets a rich
-    // warm boost while keeping midday crisp, airy, and readable.
+    // Distance factor toward the horizon (0 in foreground, 1 in far distance).
+    float farFrac = smoothstep(35.0, 220.0, z);
     float lowSun = 1.0 - smoothstep(0.25, 0.72, sunElev);
-    float airmassBoost = isNight ? 1.0 : lerp(1.0, 1.95, lowSun);
 
-    // Tint directional Mie shafts by BOTH the authoritative directional light (sun/moon)
-    // and the live sampled sun-side skylight so blue-sky days feel crisp, sunsets glow
-    // warm amber/gold, overcast stays muted, and night stays subtle cool moonlight.
-    float3 skySunRef = min(ibl.liveValid > 0.05 ? lerp(ibl.skyHorizon, ibl.skySunDir, 0.65) : ibl.skyHorizon, 1.0);
-    float skySunLuma = dot(skySunRef, float3(0.2126, 0.7152, 0.0722));
-    float3 skyChroma = skySunLuma > 0.01 ? clamp(skySunRef / skySunLuma, 0.45, 2.20) : float3(1.0, 1.0, 1.0);
-    float3 tintedSun = lerp(sunLin, sunLin * skyChroma, 0.58 * ibl.liveValid);
-    float3 directSkyGlow = skySunRef * (0.20 * ibl.liveValid);
-    float skyMieMask = isSky ? (isNight ? 0.35 : lerp(0.45, 0.80, lowSun)) : 1.0;
-    float mieIntensity = (isNight ? 0.18 : (lerp(0.42, 0.78, sunStrength) * airmassBoost)) * skyMieMask;
-    float3 mieColor = (tintedSun + directSkyGlow) * mieIntensity;
+    // 1) Sky-IBL Rayleigh aerial perspective: driven by the live sky horizon + zenith
+    //    gradient, shifting naturally cooler/bluer with distance toward the horizon
+    //    (Rayleigh lambda^-4 scattering) while inheriting the real stage sky color.
+    float skyVert = saturate(1.0 - uv.y * 1.45);
+    float zenithMix = saturate(skyVert * 0.35 + farFrac * 0.45);
+    float3 iblSky = min(lerp(ibl.skyHorizon, ibl.skyZenith, zenithMix), 1.25);
+    // Luminance-neutral Rayleigh wavelength tilt: stronger blue scatter at longer paths.
+    const float3 rayleighSpectrum = float3(0.76, 0.94, 1.24);
+    float rayleighShift = isNight
+        ? (0.25 * farFrac)
+        : (lerp(0.26, 0.52, farFrac) * lerp(0.55, 1.0, sunStrength));
+    float3 aerialColor = lerp(iblSky, iblSky * rayleighSpectrum, rayleighShift);
+    float aerialLuma = dot(aerialColor, float3(0.2126, 0.7152, 0.0722));
+    if (aerialLuma > 0.55)
+        aerialColor *= (0.55 + (aerialLuma - 0.55) * 0.35) / aerialLuma;
 
-    // Skylight Rayleigh / aerial in-scattering blends live horizon and zenith skylight along
-    // the vertical view direction so distant air inherits the real sky gradient without
-    // double-brightening the already-authored sky dome itself.
-    float skyGrad = saturate(1.0 - uv.y * 1.45);
-    float3 skyAir = min(lerp(ibl.skyHorizon, ibl.skyZenith, skyGrad * 0.55), 1.0);
-    float skyAirLuma = dot(skyAir, float3(0.2126, 0.7152, 0.0722));
-    float skyRayleighMask = isSky ? 0.10 : 1.0;
-    float rayleighScale = (isNight
-        ? 0.06
-        : (0.095 * lerp(0.50, 1.0, sunStrength) * lerp(1.0, 1.45, lowSun))) * skyRayleighMask;
-    float3 rayleighColor = skyAir * (rayleighScale * saturate(skyAirLuma * 4.0 + 0.18));
+    // 2) Directional Mie sunbeams: combine the authoritative directional sun/moon light
+    //    with the live sun-side sky IBL via luminance-matched color mixing (never multiplying
+    //    warm chromas together, which artificially saturated daylight & sunset fog yellow).
+    float3 skySunRef = min(ibl.liveValid > 0.05 ? lerp(ibl.skyHorizon, ibl.skySunDir, 0.55) : ibl.skyHorizon, 1.0);
+    float sunLuma = max(dot(sunLin, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float skyRefLuma = max(dot(skySunRef, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float3 skyHueMatched = skySunRef * (sunLuma / skyRefLuma);
+    float3 sunBeamBase = lerp(sunLin, skyHueMatched, 0.42 * ibl.liveValid);
+    // Distant Mie beams mix gently with sky-lit aerial perspective over long paths.
+    float3 aerialMatched = aerialLuma > 0.02 ? (aerialColor * (sunLuma / aerialLuma)) : sunBeamBase;
+    sunBeamBase = lerp(sunBeamBase, aerialMatched, 0.22 * farFrac);
+
+    float airmassBoost = isNight ? 1.0 : lerp(1.0, 1.55, lowSun);
+    float skyMieMask = isSky ? (isNight ? 0.20 : lerp(0.30, 0.58, lowSun)) : 1.0;
+    float mieIntensity = (isNight ? 0.12 : (lerp(0.26, 0.48, sunStrength) * airmassBoost)) * skyMieMask;
+    float3 mieColor = sunBeamBase * mieIntensity;
 #else
     float depth = sceneDepth.Load(int3(pixel, 0));
     float z = min(projection.z / max(1 - depth, 1e-7), dimensions.w);
@@ -113,39 +121,47 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         resolvedScatter = weights > 1e-5 ? max(scatter / weights, 0) : 0;
     }
     if (resolvedScatter.x + resolvedScatter.y <= 1e-5) return color;
-    float3 light = mieColor * resolvedScatter.x + rayleighColor * resolvedScatter.y;
 
-    // Hue-preserving volumetric luminance rolloff: lets daylight & sunset shafts read cleanly
-    // across bridges, stands, and trees without washing out the track ahead.
-    float maxVeil = isNight ? 0.07 : lerp(0.26, 0.44, lowSun);
-    float lightLuma = dot(light, float3(0.2126, 0.7152, 0.0722));
-    if (lightLuma > 1e-5)
-        light *= maxVeil / (maxVeil + lightLuma);
+    // 3) Physically energy-conserving radiative transfer:
+    //    L_out = L_scene * T + L_rayleigh_aerial + L_mie_shafts
+    //    Near geometry stays crisp (T ~ 1); far scenery softly attenuates into cool sky-IBL
+    //    aerial perspective while sky pixels keep T = 1 and receive only subtle sun glow.
+    float aerialStrength = isNight ? 0.32 : lerp(0.65, 1.05, sunStrength);
+    float aerialTau = isSky ? 0.0 : (resolvedScatter.y * aerialStrength);
+    float transmittance = exp(-aerialTau);
+    float3 rayleighLight = aerialColor * (1.0 - transmittance);
+    float3 mieLight = mieColor * resolvedScatter.x;
+
+    // Soft luminance shoulder on directional Mie so sunlit shafts stay airy without clipping.
+    float maxMieVeil = isNight ? 0.05 : lerp(0.20, 0.30, lowSun);
+    float mieLuma = dot(mieLight, float3(0.2126, 0.7152, 0.0722));
+    if (mieLuma > 1e-5)
+        mieLight *= maxMieVeil / (maxMieVeil + mieLuma);
 
     // The pre-tonemap scene buffer is always sRGB-encoded (extended sRGB in R16G16B16A16F
     // when HDR is enabled), matching xbox_ao_apply, xbox_ssr_apply, and xbox_headlights_apply.
     float3 baseLin = decodeSRGBFastHdr(max(color.rgb, 0.0));
-    float basePeak = max(baseLin.r, max(baseLin.g, baseLin.b));
+    float3 attenuatedBase = baseLin * transmittance;
+    float basePeak = max(attenuatedBase.r, max(attenuatedBase.g, attenuatedBase.b));
     if (hdr)
     {
-        light *= 1.0 / (1.0 + basePeak * 0.40);
-        color.rgb = encodeSRGBFastHdr(max(baseLin + light, 0.0));
+        mieLight *= 1.0 / (1.0 + basePeak * 0.45);
+        color.rgb = encodeSRGBFastHdr(max(attenuatedBase + rayleighLight + mieLight, 0.0));
     }
     else
     {
-        // Softly roll off added volumetric light as scene approaches SDR white so
-        // warm sunset shafts keep their golden-amber hue instead of clipping R first.
+        float3 totalAdd = rayleighLight + mieLight;
         float headroom = saturate(1.0 - basePeak);
-        light *= lerp(0.22, 1.0, sqrt(headroom));
-        float3 linearColor = baseLin + light;
+        totalAdd *= lerp(0.30, 1.0, sqrt(headroom));
+        float3 linearColor = attenuatedBase + totalAdd;
         float peak = max(linearColor.r, max(linearColor.g, linearColor.b));
         if (peak > 1.0)
         {
-            float maxAdd = max(light.r, max(light.g, light.b));
+            float maxAdd = max(totalAdd.r, max(totalAdd.g, totalAdd.b));
             if (maxAdd > 1e-5)
             {
                 float safeScale = saturate((1.0 - basePeak) / maxAdd);
-                linearColor = baseLin + light * safeScale;
+                linearColor = attenuatedBase + totalAdd * safeScale;
             }
         }
         color.rgb = encodeSRGBFastHdr(saturate(linearColor));

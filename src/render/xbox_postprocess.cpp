@@ -564,7 +564,8 @@ void XboxGraphics::upload_stage_lighting(bool seed_sky)
     SDL_EndGPUCopyPass(copy_pass);
 }
 
-void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth, unsigned motion_w, unsigned motion_h)
+void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth,
+                                        const std::array<float, 4>& clip_zw, unsigned motion_w, unsigned motion_h)
 {
     ensure_stage_ibl_resources();
     if (!sky_ibl_pipeline)
@@ -599,9 +600,10 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         {stage_lighting.sun_world_dir[0], stage_lighting.sun_world_dir[1], stage_lighting.sun_world_dir[2], has_env_cube ? 1.0f : 0.0f},
         {stage_lighting.sun_eye_dir[0] * sx, stage_lighting.sun_eye_dir[1] * sy, stage_lighting.sun_eye_dir[2] * sz, blend_alpha},
         {stage_lighting.fallback_sky_linear[0], stage_lighting.fallback_sky_linear[1], stage_lighting.fallback_sky_linear[2], stage_lighting.sun_strength},
-        {stage_lighting.fallback_ground_linear[0], stage_lighting.fallback_ground_linear[1], stage_lighting.fallback_ground_linear[2], float(hdr_output)},
+        {stage_lighting.fallback_ground_linear[0], stage_lighting.fallback_ground_linear[1], stage_lighting.fallback_ground_linear[2], float(extended_scene_active())},
         mirror_rect,
-        {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), (scene_color && depth_tex && race_depth) ? (display_reversed_depth() ? 2.0f : 1.0f) : 0.0f, stage_lighting.is_night ? 1.0f : 0.0f}};
+        {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), (scene_color && depth_tex && race_depth) ? (display_reversed_depth() ? 2.0f : 1.0f) : 0.0f, stage_lighting.is_night ? 1.0f : 0.0f},
+        clip_zw};
 
     auto* cmd = draw_commands();
     const SDL_GPUStorageBufferReadWriteBinding output{stage_ibl_buffer, false};
@@ -3728,7 +3730,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     if (do_gpu_prof) prof_mark("00_3d_scene_and_prior");
     if ((use_pbr || ao || indirect || shafts || headlights_ready) && depth_image != scene_depths.end() && current_camera.valid && current_camera.projection[11])
     {
-        update_stage_sky_ibl(source, depth_image->second.texture, race_depth, width, height);
+        update_stage_sky_ibl(source, depth_image->second.texture, race_depth, depth_image->second.projection, width, height);
         if (do_gpu_prof) prof_mark("01_sky_ibl");
     }
     const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
@@ -4881,7 +4883,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     filter->verified = true;
                 }
             }
-            else if (filter == &ssgi_apply || filter == &shafts_apply || filter == &headlights_apply)
+            else if (filter == &ssgi_apply || filter == &headlights_apply)
             {
                 size_t brighter = 0;
                 for (size_t i = 0; i < before.size(); ++i)
@@ -4898,9 +4900,28 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 if (brighter >= 16)
                 {
                     filter->verified = true;
-                    log << (filter == &shafts_apply ? "Race volumetric sun shafts brightened "
-                          : filter == &headlights_apply ? "Race multi-car headlights brightened "
+                    log << (filter == &headlights_apply ? "Race multi-car headlights brightened "
                           : "Race indirect lighting brightened ") << brighter << " RGB pixels.\n" << std::flush;
+                }
+            }
+            else if (filter == &shafts_apply)
+            {
+                size_t changed = 0;
+                for (size_t i = 0; i < before.size(); ++i)
+                {
+                    for (unsigned shift : {0, 8, 16})
+                    {
+                        if (std::abs(int((after[i] >> shift) & 255) - int((before[i] >> shift) & 255)) > 2)
+                        {
+                            ++changed;
+                            break;
+                        }
+                    }
+                }
+                if (changed >= 16)
+                {
+                    filter->verified = true;
+                    log << "Race volumetric atmosphere updated " << changed << " RGB pixels.\n" << std::flush;
                 }
             }
             else if (filter == &camera_blur || filter == &ssr_apply)

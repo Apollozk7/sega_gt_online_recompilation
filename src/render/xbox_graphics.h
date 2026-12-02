@@ -832,7 +832,8 @@ class XboxGraphics
     bool stage_ibl_seeded = false;
     void ensure_stage_ibl_resources();
     void upload_stage_lighting(bool seed_sky);
-    void update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth, unsigned motion_w, unsigned motion_h);
+    void update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth,
+                              const std::array<float, 4>& clip_zw, unsigned motion_w, unsigned motion_h);
     SceneFilter ao_geometry, ao_trace, ao_resolve, ao_temporal, ao_apply;
     SceneFilter ssgi_trace, ssgi_resolve, ssgi_temporal, old_ssgi_temporal, ssgi_apply, shafts_trace, shafts_apply;
     SceneFilter old_ao_geometry, old_ao_temporal;

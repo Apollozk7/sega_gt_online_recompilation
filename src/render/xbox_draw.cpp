@@ -314,15 +314,20 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000;
     const uint32_t original_tex_key = original_textured_material ? cpu.rd32(indexed_material + 0x90) : 0u;
     bool emissive_only_material = false;
-    if (original_material && fixed && lighting && (color_material & 0xfcu) == 0u)
+    std::array<float, 3> material_emissive_rgb{0.f, 0.f, 0.f};
+    if (original_material && fixed && lighting && (color_material & 0x0fu) == 0u)
     {
         float d3d_mat[16]{};
         std::memcpy(d3d_mat, cpu.host(indexed_material + 0x34), sizeof(d3d_mat));
-        const bool no_diff = d3d_mat[0] == 0.f && d3d_mat[1] == 0.f && d3d_mat[2] == 0.f;
-        const bool no_amb = d3d_mat[4] == 0.f && d3d_mat[5] == 0.f && d3d_mat[6] == 0.f;
-        const bool no_spec = d3d_mat[8] == 0.f && d3d_mat[9] == 0.f && d3d_mat[10] == 0.f;
-        const bool has_emis = d3d_mat[12] != 0.f || d3d_mat[13] != 0.f || d3d_mat[14] != 0.f;
-        emissive_only_material = no_diff && no_amb && no_spec && has_emis;
+        material_emissive_rgb = {(std::max)(0.f, d3d_mat[12]), (std::max)(0.f, d3d_mat[13]), (std::max)(0.f, d3d_mat[14])};
+        if ((color_material & 0xfcu) == 0u)
+        {
+            const bool no_diff = d3d_mat[0] == 0.f && d3d_mat[1] == 0.f && d3d_mat[2] == 0.f;
+            const bool no_amb = d3d_mat[4] == 0.f && d3d_mat[5] == 0.f && d3d_mat[6] == 0.f;
+            const bool no_spec = d3d_mat[8] == 0.f && d3d_mat[9] == 0.f && d3d_mat[10] == 0.f;
+            const bool has_emis = d3d_mat[12] != 0.f || d3d_mat[13] != 0.f || d3d_mat[14] != 0.f;
+            emissive_only_material = no_diff && no_amb && no_spec && has_emis;
+        }
     }
     const bool effect_afs_material = original_textured_material && (original_tex_key >> 20) == 0x2fu;
     const bool translucent_particle = fixed && blend.enable_blend && !indexed_car && !count_visibility &&
@@ -3075,8 +3080,23 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
             entry.lighting_options = constants.lighting_options;
-            if (pbr_lit_flags && (refl_table || (table && (indexed_car || track_lighting))))
+            const int pbr_comb = int(fragment[0][3]);
+            const bool unlit_pbr_combiner = refl_table
+                ? (int(fragment[9][2]) == 5)
+                : (!material.diffuse && (table_mix ? (pbr_comb == 24) : (pbr_comb == 1 || pbr_comb == 11 || pbr_comb == 21)));
+            if (pbr_lit_flags && !unlit_pbr_combiner && (refl_table || (table && (indexed_car || track_lighting || showroom_floor_pass))))
+            {
                 entry.lighting_options[0] |= pbr_lit_flags;
+                if ((color_material & 0x0fu) == 0u &&
+                    (material_emissive_rgb[0] > 0.f || material_emissive_rgb[1] > 0.f || material_emissive_rgb[2] > 0.f))
+                {
+                    for (unsigned c = 0; c < 3; ++c)
+                    {
+                        entry.material[c] = material_emissive_rgb[c];
+                        entry.scene_ambient[c] = (std::max)(0.f, entry.scene_ambient[c] - material_emissive_rgb[c]);
+                    }
+                }
+            }
             else if (unlit_pbr && table)
                 entry.lighting_options[0] |= unlit_pbr_flags;
             entry.alpha_test = fragment[0];
@@ -3445,8 +3465,23 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
             entry.lighting_options = constants.lighting_options;
-            if (pbr_lit_flags && (rec_refl_table || (rec_table && (indexed_car || track_lighting))))
+            const int rec_pbr_comb = int(fragment[0][3]);
+            const bool rec_unlit_pbr_combiner = rec_refl_table
+                ? (int(fragment[9][2]) == 5)
+                : (!material.diffuse && (op.table_mix ? (rec_pbr_comb == 24) : (rec_pbr_comb == 1 || rec_pbr_comb == 11 || rec_pbr_comb == 21)));
+            if (pbr_lit_flags && !rec_unlit_pbr_combiner && (rec_refl_table || (rec_table && (indexed_car || track_lighting || showroom_floor_pass))))
+            {
                 entry.lighting_options[0] |= pbr_lit_flags;
+                if ((color_material & 0x0fu) == 0u &&
+                    (material_emissive_rgb[0] > 0.f || material_emissive_rgb[1] > 0.f || material_emissive_rgb[2] > 0.f))
+                {
+                    for (unsigned c = 0; c < 3; ++c)
+                    {
+                        entry.material[c] = material_emissive_rgb[c];
+                        entry.scene_ambient[c] = (std::max)(0.f, entry.scene_ambient[c] - material_emissive_rgb[c]);
+                    }
+                }
+            }
             else if (unlit_pbr && rec_table)
                 entry.lighting_options[0] |= unlit_pbr_flags;
             entry.alpha_test = fragment[0];

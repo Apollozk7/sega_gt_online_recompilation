@@ -605,16 +605,28 @@ inline XboxStageLighting read_xbox_stage_lighting(Cpu& cpu, const std::array<flo
         out.scenery_diffuse_linear = out.sun_diffuse_linear;
         if (camera_view) out.sun_eye_dir = transform_world_dir_to_eye(out.sun_world_dir, *camera_view);
         else out.sun_eye_dir = out.sun_world_dir;
+        const auto scene_amb_lin = srgb_to_linear_rgb(out.scene_ambient);
+        std::array<float, 3> local_fill_lin{0.0f, 0.0f, 0.0f};
+        for (uint32_t li = 0; li < out.local_light_count; ++li)
+        {
+            for (unsigned c = 0; c < 3; ++c)
+                local_fill_lin[c] = (std::max)(local_fill_lin[c], out.local_lights[li].diffuse_linear[c]);
+        }
+        const float dir_strength = luma_rgb(out.sun_diffuse_linear) * 1.15f;
+        const float indoor_strength = luma_rgb(local_fill_lin) * 0.75f + luma_rgb(scene_amb_lin) * 0.65f;
         out.direct_share = (best_luma > 0.001f && total_luma > 1e-4f) ? std::clamp(best_luma / total_luma, 0.12f, 0.90f) : 0.0f;
-        out.sun_strength = std::clamp(luma_rgb(out.sun_diffuse_linear) * 1.15f, 0.12f, 1.0f);
+        out.sun_strength = std::clamp((std::max)(dir_strength, indoor_strength), 0.12f, 1.0f);
         out.scenery_strength = out.sun_strength;
         finalize_local_lights(out, total_luma);
-        if (out.local_light_count > 0 && best_luma < 0.25f && out.local_lights[0].luma > best_luma * 1.3f)
+        // Only tag genuinely dark non-course stages as night; bright point-lit showrooms/garages are indoor lit studios.
+        if (out.local_light_count > 0 && best_luma < 0.25f && indoor_strength < 0.22f && out.local_lights[0].luma > best_luma * 1.3f)
             out.is_night = true;
         for (unsigned c = 0; c < 3; ++c)
         {
-            out.fallback_sky_linear[c] = out.sun_ambient_linear[c] * 1.2f + out.sun_diffuse_linear[c] * 0.25f;
-            out.fallback_ground_linear[c] = out.fallback_sky_linear[c] * 0.35f;
+            const float dir_sky = out.sun_ambient_linear[c] * 1.2f + out.sun_diffuse_linear[c] * 0.25f;
+            const float indoor_sky = scene_amb_lin[c] * 0.95f + local_fill_lin[c] * 0.45f;
+            out.fallback_sky_linear[c] = (std::max)(dir_sky, indoor_sky);
+            out.fallback_ground_linear[c] = out.fallback_sky_linear[c] * 0.40f;
         }
     }
     return out;

@@ -478,7 +478,9 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         float authoredStrength = saturate(max((dotFactor.a + dotFactor.b) * 2.0, 0.35));
         float envMask = saturate(reflectionMask.Sample(maskSampler, maskUV.xy / maskUV.z).r) * authoredStrength;
 #else
-        bool hasTexAlbedo = (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
+        bool blendTexAfterLit = (reflectionBlend.z == 1 || reflectionBlend.z == 2 || reflectionBlend.z == 3);
+        bool hasTexAlbedo = !blendTexAfterLit &&
+                            (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
                              alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 5 || reflectionBlend.z == 6);
         bool additiveCube = (alphaTest.w == 3 && (reflectionBlend.x == 0 || reflectionBlend.y == 0)) ||
                             alphaTest.w == 14 || alphaTest.w == 25 || alphaTest.w == 36;
@@ -486,10 +488,22 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
             ? 1.0
             : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 1.9, 0.35))
                            : saturate(max((dotFactor.a + dotFactor.b) * 2.1, 0.40));
+        // Combiners 6/10/14 multiply cubemap reflection by texel.rgb; mask non-glass dark cutouts.
+        if ((alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14) && (lightingOptions.x & 256u) == 0u)
+        {
+            float texMaskLuma = dot(texel.rgb, float3(0.2126, 0.7152, 0.0722));
+            envMask *= lerp(0.15, 1.0, smoothstep(0.02, 0.20, texMaskLuma));
+        }
 #endif
         float litAlpha = 1;
         float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, hasTexAlbedo,
                                     firstCube.rgb, secondCube.rgb, true, envMask, fogColor.rgb, litAlpha);
+#ifndef XBOX_REFLECTION_MASK
+        if (reflectionBlend.z == 1)
+            pbrLin = lerp(pbrLin, decodeSRGBFast(texel.rgb), dotFactor.a);
+        else if (reflectionBlend.z == 2 || reflectionBlend.z == 3)
+            pbrLin = max(pbrLin + decodeSRGBFast(saturate(texel.rgb - (reflectionBlend.z == 2 ? 0.5 : 0.0))), 0);
+#endif
         float outA = hasTexAlbedo ? (reflectionBlend.z == 5 ? texel.a : saturate(litAlpha * texel.a)) : litAlpha;
         if (alphaTest.w == 4) outA *= saturate(secondaryColor.a + secondCube.a);
         else if (alphaTest.w == 10) outA *= secondaryColor.a;
@@ -604,7 +618,13 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         if ((lightingOptions.x & 32u) != 0u)
         {
             float litAlpha = 1;
-            float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, pbrTexRgb, true, 0, 0, false, 1, fogColor.rgb, litAlpha);
+            bool unlitDetailBlend = (alphaTest.w == 8 || alphaTest.w == 22);
+            float3 shadeTex = unlitDetailBlend ? base.rgb : pbrTexRgb;
+            float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, shadeTex, true, 0, 0, false, 1, fogColor.rgb, litAlpha);
+            if (alphaTest.w == 16 || alphaTest.w == 22)
+                pbrLin *= 2.0;
+            if (unlitDetailBlend)
+                pbrLin = lerp(pbrLin, decodeSRGBFast(detail.rgb), detail.a);
             result.rgb = colorRange(encodeSRGBFastHdr(pbrLin));
             result.a = saturate(litAlpha * base.a * ((alphaTest.w == 18 || alphaTest.w == 16) ? detail.a : 1));
         }
@@ -624,7 +644,14 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         if ((lightingOptions.x & 32u) != 0u)
         {
             float litAlpha = 1;
-            float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, true, 0, 0, false, 1, fogColor.rgb, litAlpha);
+            bool texAppliedAfterLit = (alphaTest.w == 13 || alphaTest.w == 23);
+            float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, !texAppliedAfterLit, 0, 0, false, 1, fogColor.rgb, litAlpha);
+            if (alphaTest.w == 16)
+                pbrLin *= 2.0;
+            else if (alphaTest.w == 13)
+                pbrLin += decodeSRGBFast(texel.rgb);
+            else if (alphaTest.w == 23)
+                pbrLin = lerp(pbrLin, decodeSRGBFast(texel.rgb), dotFactor.a);
             float outA = saturate(litAlpha * texel.a);
             if (alphaTest.w == 19) outA *= dotFactor.a;
             if (alphaTest.w == 21) outA = texel.a;
@@ -707,9 +734,12 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         if (stageIblValid(fogIbl) && stageIblEnhancedAtmosphere(fogIbl))
         {
             float3 fogLin = decodeSRGBFast(fogColor.rgb);
-            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.15);
-            float atmoBlend = (stageIblIsNight(fogIbl) ? 0.15 : 0.42) * fogIbl.liveValid;
-            float3 atmoLin = lerp(fogLin, horizonLin, atmoBlend);
+            float3 horizonLin = lerp(fogIbl.skyHorizon, fogIbl.skyZenith, 0.28);
+            bool nightFog = stageIblIsNight(fogIbl);
+            // Distant horizon fog naturally picks up cool Rayleigh sky-scatter toward the horizon.
+            float3 rayleighHorizon = nightFog ? horizonLin : lerp(horizonLin, horizonLin * float3(0.84, 0.96, 1.15), 0.35 * fogIbl.sunStrength);
+            float atmoBlend = (nightFog ? 0.18 : 0.52) * fogIbl.liveValid;
+            float3 atmoLin = lerp(fogLin, rayleighHorizon, atmoBlend);
             if (fogIbl.sunStrength > 0.03 && dot(fogIbl.sunEyeDir, fogIbl.sunEyeDir) > 0.25)
             {
                 float3 viewRay = normalize(eyePos);
@@ -717,7 +747,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
                 float sDot = saturate(dot(viewRay, sunDir));
                 float sDot2 = sDot * sDot;
                 float sunGlow = sDot2 * sDot2 * sDot;
-                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.28);
+                atmoLin += fogIbl.sunDiffuseLin * (sunGlow * fogIbl.sunStrength * 0.18);
             }
             effectiveFog = colorRange(encodeSRGBFastHdr(atmoLin));
         }

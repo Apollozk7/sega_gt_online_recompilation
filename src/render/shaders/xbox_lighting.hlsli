@@ -356,6 +356,20 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         clearCoat = metalMask * 0.35;
         coatRough = 0.10;
     }
+    else if (hasTex && metallic > 0.01)
+    {
+        // Textured metallic car assets (emblems, wheels, grilles, exhausts) mix bright metal with
+        // dark non-metallic backing, lug wells, or recessed voids; keep dark pixels matte dielectric.
+        float texLuma = dot(texLin, float3(0.2126, 0.7152, 0.0722));
+        float texMetalMask = smoothstep(0.025, 0.18, texLuma);
+        metallic *= texMetalMask;
+        rough = lerp(max(rough, 0.72), rough, texMetalMask);
+    }
+    if (!hasEnv && hasTex && metallic > 0.01)
+    {
+        // Without a 360-degree cubemap, razor-sharp mirror roughness hides direct highlights on flat faces.
+        rough = max(rough, 0.22);
+    }
     {
         float rC = clamp(rough, 0.05, 0.96);
         float r2 = rC * rC;
@@ -370,20 +384,35 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 
     uint sources = lightingOptions.z;
     uint e = sources & 3u, a = (sources >> 2) & 3u, d = (sources >> 4) & 3u;
-    float3 vertAmb = decodeSRGBFast(saturate(a == 1u ? vColor.rgb : a == 2u ? vSecondary.rgb : 1));
+    float3 vertAmbSrgb = saturate(a == 1u ? vColor.rgb : a == 2u ? vSecondary.rgb : 1);
     float3 vertDiff = decodeSRGBFast(saturate(d == 1u ? vColor.rgb : d == 2u ? vSecondary.rgb : 1));
-    float3 baseAmb = decodeSRGBFast(sceneAmbient.rgb);
 #ifdef XBOX_REFLECTION_TABLE
     float4 matParam = dt.material;
 #else
     float4 matParam = material;
 #endif
+    // Accumulate ambient in sRGB before decoding so multi-light scenes preserve authored Xbox ambient energy,
+    // and keep self-emissive light separate so PBR shading never darkens glowing surfaces.
+    float3 totalAmbSrgb = max(sceneAmbient.rgb, 0);
+    float3 emissiveSrgb = 0;
     if (e != 0u && a != 0u)
-        baseAmb = decodeSRGBFast(e == 1u ? vColor.rgb : e == 2u ? vSecondary.rgb : 1) +
-                  vertAmb * decodeSRGBFast(matParam.rgb);
-    else if (e != 0u || a != 0u)
-        baseAmb += decodeSRGBFast((e | a) == 1u ? vColor.rgb : (e | a) == 2u ? vSecondary.rgb : 1) *
-                   decodeSRGBFast(matParam.rgb);
+    {
+        emissiveSrgb = saturate(e == 1u ? vColor.rgb : e == 2u ? vSecondary.rgb : 1);
+        totalAmbSrgb = vertAmbSrgb * max(matParam.rgb, 0);
+    }
+    else if (e != 0u)
+    {
+        emissiveSrgb = saturate(e == 1u ? vColor.rgb : e == 2u ? vSecondary.rgb : 1) * max(matParam.rgb, 0);
+    }
+    else if (a != 0u)
+    {
+        totalAmbSrgb += vertAmbSrgb * max(matParam.rgb, 0);
+    }
+    else
+    {
+        // When e == 0 && a == 0, CPU splits material.Emissive into matParam.rgb for PBR draws.
+        emissiveSrgb = max(matParam.rgb, 0);
+    }
     outAlpha = saturate(d != 0u ? (d == 1u ? vColor.a : vSecondary.a) : matParam.a);
 
     // Recover linear surface hue for conductor F0 (Xbox premultiplies material.Diffuse into lights when d == 0).
@@ -392,7 +421,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     if (metallic > 0.001 || clearCoat > 0.001)
     {
         float3 surfaceColor = texLin * vertDiff;
-        if (d == 0u && lightingOptions.w > 0u)
+        if (!hasTex && d == 0u && lightingOptions.w > 0u)
         {
             float3 peakLight = 0;
             float peakVal = 0;
@@ -405,7 +434,11 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
             if (peakVal > 0.01) surfaceColor *= peakLight / peakVal;
         }
         float scPeak = max(surfaceColor.r, max(surfaceColor.g, surfaceColor.b));
-        float3 metalF0 = scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.78 / scPeak), 0.10, 0.96) : float3(0.76, 0.78, 0.82);
+        // Preserve authored texture contrast on textured metals; only lift untextured chrome bumpers/trim.
+        float3 metalF0 = hasTex
+            ? clamp(surfaceColor, 0.04, 0.96)
+            : (scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.78 / scPeak), 0.10, 0.96)
+                              : (hasEnv ? float3(0.76, 0.78, 0.82) : float3(0.04, 0.04, 0.04)));
         float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
         // Metallic-flake automotive paint basecoat tint for clearcoated car bodies.
         paintFlakeF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.35);
@@ -442,11 +475,13 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 #endif
 
     float3 envBaseLin = hasEnv ? decodeSRGBFast(envCube) : 0;
+    float3 baseAmbGuess = decodeSRGBFast(totalAmbSrgb);
     float envLuma = hasEnv ? dot(envBaseLin, float3(0.2126, 0.7152, 0.0722))
-                           : dot(baseAmb, float3(0.2126, 0.7152, 0.0722));
+                           : dot(baseAmbGuess, float3(0.2126, 0.7152, 0.0722));
     float envHot = hasEnv ? smoothstep(0.60, 1.0, envLuma) : 0.0;
     float3 envLin = hasEnv ? envBaseLin * (1.0 + envHotBoost * envHot * envHot) : 0;
-    float3 directDiffuse = 0, directSpec = 0, indirectAmb = 0;
+    float3 directDiffuse = 0, directSpec = 0;
+    float diffMetallic = hasEnv ? metallic : metallic * (hasTex ? 0.50 : 0.70);
 
     for (uint i = 0; i < lightingOptions.w; ++i)
     {
@@ -477,8 +512,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         }
         else L = unitVector(L);
 
-        float3 lightAmbLin = decodeSRGBFast(light.ambient.rgb) * vertAmb * texLin;
-        indirectAmb += attenuation * lightAmbLin;
+        totalAmbSrgb += attenuation * max(light.ambient.rgb, 0) * vertAmbSrgb;
 
         float NoL = saturate(dot(N, L));
         if (NoL > 0.0)
@@ -487,9 +521,16 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
             float3 lightDiffLin = rawDiffLin * vertDiff * texLin;
             float3 authSpecLin = decodeSRGBFast(light.specular.rgb);
             float rawDiffMax = max(rawDiffLin.r, max(rawDiffLin.g, rawDiffLin.b));
+            float authSpecMax = max(authSpecLin.r, max(authSpecLin.g, authSpecLin.b));
             float3 specLight;
+            // Pitch-black shadow/interior void materials (zero diffuse, zero specular, no clearcoat, no cubemap)
+            // must not invent a bright synthetic specular floor.
+            if (rawDiffMax < 0.005 && authSpecMax < 0.005 && clearCoat < 0.01 && !hasEnv)
+            {
+                specLight = 0;
+            }
 #ifdef XBOX_STAGE_IBL_BOUND
-            if (isScenery)
+            else if (isScenery)
             {
                 // Lit track scenery uses Bank 0 lights directly; never inject Bank 1 car sun specular.
                 specLight = max(authSpecLin * 1.4, rawDiffLin * 0.65);
@@ -499,9 +540,11 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
                 // Use authoritative un-premultiplied stage sun specular/diffuse so dark car paint
                 // or night courses never get a fake bright warm-yellow specular floor.
                 float3 stageSpecBase = max(stageIblData.sunSpecularLin, stageIblData.sunDiffuseLin * 0.72);
-                float stageScale = lerp(stageIblIsNight(stageIblData) ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
+                float stageScale = lerp(isNightCourse ? 0.12 : 0.30, 1.55, stageIblData.sunStrength);
                 specLight = max(authSpecLin * 1.8, stageSpecBase * stageScale);
             }
+            else
+#else
             else
 #endif
             {
@@ -516,13 +559,16 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
             float coatF = clearCoat > 0.001 ? (clearCoat * fresnel(VoH, 0.04).r) : 0.0;
             float coatTrans = (1.0 - coatF) * (1.0 - coatF);
 
-            // Preserve rich diffuse contrast in linear light; metals rely on specular + IBL.
-            directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.25) * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
+            // Preserve rich diffuse contrast in linear light; non-cubemapped metals retain readable diffuse fill.
+            directDiffuse += attenuation * lightDiffLin * (isScenery ? 1.0 : 1.25) * (1.0 - diffMetallic) * (1.0 - F) * coatTrans * NoL;
             float3 lobe = microfacet(NoV, NoL, NoH, rough) * F * coatTrans;
             if (coatF > 0.0) lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF * 1.35;
             directSpec += attenuation * lobe * NoL * 3.14159265359 * specLight;
         }
     }
+
+    float3 totalAmbLin = decodeSRGBFast(totalAmbSrgb) * texLin;
+    float3 emissiveLin = decodeSRGBFast(emissiveSrgb) * texLin;
 
     // Split-sum environment BRDF for basecoat/metal and automotive clearcoat (physical polyurethane IOR ~1.5 => F0 = 0.04).
     float3 baseBrdf = envBrdfApprox(NoV, rough, paintFlakeF0);
@@ -546,6 +592,8 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         // Upward-facing hood/roof catch live sky hue & brightness; downward rocker panels fall into ground bounce.
         diffuseIblMod = isScenery ? float3(1, 1, 1) : lerp(0.68, 1.24, smoothstep(0.15, 0.85, nUp)) * lerp(float3(1, 1, 1), skyChroma, 0.25 * stageIblData.liveValid);
         hemiSpecIbl = evalStageHemisphereIbl(stageIblData, R);
+        if (!hasEnv && metallic > 0.1)
+            hemiSpecIbl = lerp(hemiSpecIbl, max(hemiSpecIbl, nSky), 0.35 * metallic);
         float iblBrightness = max(stageIblData.skyLuma, stageIblData.horizonLuma);
         sceneLightScale = clamp(max(iblBrightness * 1.6, lerp(0.18, 0.90, stageIblData.sunStrength)), 0.16, 1.05);
     }
@@ -564,7 +612,9 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         sceneLightScale = clamp(max(envLuma * 1.8, 0.50), 0.35, 1.0);
     }
     float baseReflOcc = max(baseBrdf.r, max(baseBrdf.g, baseBrdf.b)) * (1.0 - clearCoat * 0.85);
-    float3 ambientDiffuse = (baseAmb * texLin + indirectAmb) * diffuseIblMod * lerp(1.0, 0.35, metallic) * (1.0 - baseReflOcc) * coatTrans_v;
+    float ambMetalKeep = hasEnv ? lerp(1.0, 0.35, metallic) : lerp(1.0, 0.60, diffMetallic);
+    float ambOcc = hasEnv ? baseReflOcc : baseReflOcc * 0.40;
+    float3 ambientDiffuse = totalAmbLin * diffuseIblMod * ambMetalKeep * (1.0 - ambOcc) * coatTrans_v;
 
     float3 envRefl = 0;
     float3 ssrWeightRgb = 0;
@@ -609,10 +659,10 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float iblScale = hasStageIbl ? ((!isScenery && isNightCourse) ? 0.30 : 1.0) : sceneLightScale;
         if (isScenery && !isGlass && !isWater)
         {
-            float localLit = dot(baseAmb * texLin + indirectAmb + directDiffuse, float3(0.2126, 0.7152, 0.0722));
+            float localLit = dot(totalAmbLin + directDiffuse, float3(0.2126, 0.7152, 0.0722));
             float skyVis = smoothstep(0.008, 0.09, localLit) * lerp(0.25, 1.0, saturate(dot(N, worldUpVec) * 0.5 + 0.5));
 #ifdef XBOX_STAGE_IBL_BOUND
-            float stageGate = hasStageIbl ? (stageIblIsNight(stageIblData) ? 0.18 : lerp(0.30, 0.75, stageIblData.sunStrength)) : 0.55;
+            float stageGate = hasStageIbl ? (isNightCourse ? 0.18 : lerp(0.30, 0.75, stageIblData.sunStrength)) : 0.55;
 #else
             float stageGate = 0.55;
 #endif
@@ -628,7 +678,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         ssrWeightRgb = allowSsrLit ? (baseW * (1.0 - saturate(rough * rough * 1.4)) + coatW) : float3(0, 0, 0);
     }
 
-    float3 totalLin = max(ambientDiffuse + directDiffuse + envRefl + directSpec, 0);
+    float3 totalLin = max(ambientDiffuse + directDiffuse + envRefl + directSpec + emissiveLin, 0);
     float specRough = max(lerp(rough, coatRough, clearCoat * 0.6), 0.04);
     gPbrSpecOut = float4(max(envRefl, 0), specRough);
 
@@ -694,8 +744,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
 
     float NoV = max(dot(N, V), 0.001);
     float dielectricF0 = isWater ? 0.02037 : 0.04;
-    float bPeak = max(bakedLin.r, max(bakedLin.g, bakedLin.b));
-    float3 metalF0 = bPeak > 0.015 ? clamp(bakedLin * max(1.0, 0.75 / bPeak), 0.12, 0.94) : float3(0.62, 0.64, 0.68);
+    float3 metalF0 = clamp(bakedLin, 0.04, 0.94);
     float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
 
     float bakedLuma = dot(bakedLin, float3(0.2126, 0.7152, 0.0722));
@@ -707,7 +756,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
 #ifdef XBOX_STAGE_IBL_BOUND
     StageIblData stageIblData = getStageIblCached();
     bool hasStageIbl = stageIblValid(stageIblData);
-    bool isNightStage = hasStageIbl && stageIblIsNight(stageIblData);
+    bool isNightStage = hasStageIbl && stageIblIsCourse(stageIblData) && stageIblIsNight(stageIblData);
 #else
     bool hasStageIbl = false;
     bool isNightStage = false;

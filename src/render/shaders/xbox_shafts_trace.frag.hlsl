@@ -161,44 +161,48 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         }
 
         float hRel = max(0.0, worldY - baseHeight);
-        float weight = exp2(-(hRel * heightFalloff + 0.0022 * distMeters) * 1.44269504) * ds;
+        float weight = exp2(-(hRel * heightFalloff + 0.0020 * distMeters) * 1.44269504) * ds;
 
         blocked += (1.0 - visibility);
         stepCount += 1.0;
-        // Start sunshaft scattering right past the car so overhead bridges, gantries, and
-        // trackside trees carve unmistakable 3D shadow volumes through the lit air.
-        float mieRamp = smoothstep(2.0, 12.0, distMeters);
+        // Keep the immediate road and cars right in front of the camera crisp and clear;
+        // directional sunbeams ramp in cleanly past the foreground so bridges, gantries,
+        // and trackside trees carve unmistakable 3D shadow volumes through lit air.
+        float mieRamp = smoothstep(10.0, 36.0, distMeters);
         mieAccum += visibility * mieRamp * weight;
-        // Skylight aerial haze ramps in past the foreground while preserving dark shadow
-        // corridors underneath bridges, stands, and trees.
-        float skyRamp = smoothstep(10.0, 48.0, distMeters);
-        skyAccum += (0.10 + 0.90 * visibility) * skyRamp * weight;
+        // Skylight Rayleigh / aerial perspective builds smoothly with distance toward the
+        // horizon, illuminated by the whole sky dome with subtle contrast in deep shadows.
+        float skyRamp = smoothstep(22.0, 95.0, distMeters);
+        skyAccum += (0.55 + 0.45 * visibility) * skyRamp * weight;
 
         z0 = z1;
     }
 
-    // Two-lobe Henyey-Greenstein phase function in true world space:
-    // crisp forward crepuscular sunbeams + moderate broad aerosol scatter so 3D CSM
-    // shadows carve unmistakable light/dark shafts through trees, gantries, and bridges.
+    // Physically forward-peaked two-lobe Henyey-Greenstein Mie phase in true world space:
+    // crisp crepuscular sunbeams toward the sun while dropping off sharply sideways and
+    // away from the sun so non-sun directions stay clear and sky-tinted instead of yellow.
     float cosTheta = dot(rayDirWorld, sunWorld);
-    const float gSharp = 0.78;
-    const float gWide = 0.24;
-    float phaseSharp = (1.0 - gSharp * gSharp) / pow(max(0.025, 1.0 + gSharp * gSharp - 2.0 * gSharp * cosTheta), 1.5);
-    float phaseWide = (1.0 - gWide * gWide) / pow(max(0.03, 1.0 + gWide * gWide - 2.0 * gWide * cosTheta), 1.5);
-    float phase = min(4.2, 0.42 * phaseSharp + 0.58 * phaseWide);
+    const float gSharp = 0.82;
+    const float gMid = 0.45;
+    float phaseSharp = (1.0 - gSharp * gSharp) / pow(max(0.022, 1.0 + gSharp * gSharp - 2.0 * gSharp * cosTheta), 1.5);
+    float phaseMid = (1.0 - gMid * gMid) / pow(max(0.03, 1.0 + gMid * gMid - 2.0 * gMid * cosTheta), 1.5);
+    // Strong forward sunbeam cone, minimal back/side scatter (~0.06 opposite the sun).
+    float miePhase = min(3.2, 0.34 * phaseSharp + 0.16 * phaseMid);
 
-    float rawMie = mieAccum * 0.0046 * phase;
-    // Soft shoulder keeps forward sunbeams rich and readable without blowing out the track.
-    float mieOut = rawMie / (1.0 + rawMie * 0.85);
+    float rawMie = mieAccum * 0.0028 * miePhase;
+    // Soft shoulder keeps forward sunbeams airy and readable without blowing out exposure.
+    float mieOut = rawMie / (1.0 + rawMie * 1.10);
 
     float occFrac = stepCount > 0.0 ? saturate(blocked / stepCount) : 0.0;
-    float rawSky = skyAccum * 0.0022;
-    float skyOut = rawSky / (1.0 + rawSky * 1.10);
+    // Rayleigh molecular scatter is nearly isotropic with mild (1 + cos^2) lobe.
+    float rayleighPhase = 0.85 + 0.15 * cosTheta * cosTheta;
+    float rawSky = skyAccum * 0.00160 * rayleighPhase;
+    float skyOut = rawSky / (1.0 + rawSky * 0.55);
 
     // Output channels:
     //   R = Mie directional light-shaft inscatter (shadowed by 3D CSM + player shadow map)
     //   G = occluded ray sample fraction (0..1, verified by check_geometry)
-    //   B = Skylight Rayleigh/aerial optical depth modulated by shadowed air column
+    //   B = Skylight Rayleigh/aerial perspective optical depth (distance-ramped to horizon)
     //   A = zEnd (view-space depth for edge-preserving bilateral upsample)
     return float4(mieOut, occFrac, skyOut, zEnd);
 }

@@ -136,7 +136,7 @@ constexpr PbrMaterial pbr_preset(PbrSurface surface)
     case PbrSurface::Chrome:
         return {surface, 0.12f, 1, 0, 0.1f};
     case PbrSurface::ReflectiveTrim:
-        return {surface, 0.3f, 0, 0, 0.1f};
+        return {surface, 0.18f, 0.85f, 0, 0.1f};
     case PbrSurface::Plastic:
         return {surface, 0.55f, 0, 0, 0.1f};
     case PbrSurface::Dielectric:
@@ -158,9 +158,18 @@ inline PbrMaterial classify_pbr_material(bool car, bool paint, unsigned reflecti
         return pbr_preset(PbrSurface::Paint);
     if (car && (reflection_role & 2))
         return pbr_preset(PbrSurface::Glass);
-    // Role 4 includes different trim materials; it does not prove exposed metal.
+    // Role 4 is cubemapped bright trim (chrome bumpers, exhausts, mirrors, metallic bezels);
+    // keep metallic chrome when specular is authored and soften matte/unlit trim otherwise.
     if (car && (reflection_role & 4))
-        return pbr_preset(PbrSurface::ReflectiveTrim);
+    {
+        auto material = pbr_preset(PbrSurface::ReflectiveTrim);
+        if (lit && specular_strength <= 0.05f)
+        {
+            material.roughness = 0.32f;
+            material.metallic = 0.35f;
+        }
+        return material;
+    }
     // Only authored lit surfaces have usable albedo and normals. Baked track textures
     // retain their original illumination; applying the car light bank would double-light them.
     if (lit)

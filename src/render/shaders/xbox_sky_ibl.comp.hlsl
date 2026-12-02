@@ -32,7 +32,8 @@ cbuffer IblParams : register(b0, space2)
     float4 fallbackSky;        // rgb = authored fallback linear sky, a = sunStrength (0..1)
     float4 fallbackGround;     // rgb = authored fallback linear ground, a = sceneIsHdr (0/1)
     float4 mirrorRect;         // xy = min UV, zw = max UV of rear-view mirror to exclude
-    float4 focalAndFlags;      // xy = focalScale, z = hasSceneSky (0/1), w = isNight (0/1)
+    float4 focalAndFlags;      // xy = focalScale, z = hasSceneSky (0=off, 1=fwdZ, 2=revZ), w = isNight (0/1)
+    float4 clipZW;             // scene depth linearization clip_z_w
 };
 
 groupshared float4 gZenith[64];
@@ -41,6 +42,14 @@ groupshared float4 gSunSky[64];
 groupshared float4 gGround[64];
 
 float iblLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+float linearizeIblDepth(float d)
+{
+    if (d <= 0.0 || d >= 1.0) return 10000.0;
+    float denom = d * clipZW.y - clipZW.x;
+    if (abs(denom) <= 1e-7) return 10000.0;
+    return abs((clipZW.z - d * clipZW.w) / denom);
+}
 
 float3 decodeEnvSample(float3 sdr)
 {
@@ -66,6 +75,8 @@ void main(uint3 tid : SV_GroupThreadID)
     float3 sunV = dot(sunViewAndBlend.xyz, sunViewAndBlend.xyz) > 0.25 ? normalize(sunViewAndBlend.xyz) : float3(0, 1, 0);
 
     // Path 1: 64-direction Fibonacci sphere sample on the live Xbox environment cubemap.
+    // Keep horizon/sun bands above d.y = 0.08 so road-level track walls and grandstands
+    // do not pollute the sky IBL with brown/yellow wall albedo.
     if (hasCube)
     {
         const float goldenAngle = 2.39996322972865332;
@@ -75,14 +86,14 @@ void main(uint3 tid : SV_GroupThreadID)
         float3 d = float3(cos(phi) * r, y, sin(phi) * r);
         float3 sampleLin = decodeEnvSample(envCube.SampleLevel(linearSampler, d, 0).rgb);
 
-        if (d.y > 0.25)
+        if (d.y > 0.35)
         {
-            float w = saturate((d.y - 0.25) / 0.65);
+            float w = saturate((d.y - 0.35) / 0.55);
             zen = float4(sampleLin * w, w);
         }
-        if (d.y >= -0.06 && d.y <= 0.38)
+        if (d.y >= 0.08 && d.y <= 0.46)
         {
-            float w = 1.0 - abs(d.y - 0.14) / 0.26;
+            float w = 1.0 - abs(d.y - 0.24) / 0.22;
             w = saturate(w);
             hor = float4(sampleLin * w, w);
         }
@@ -92,7 +103,7 @@ void main(uint3 tid : SV_GroupThreadID)
             gnd = float4(sampleLin * w, w);
         }
         float sunDot = dot(d, sunW);
-        if (sunDot > 0.30 && d.y > -0.05)
+        if (sunDot > 0.30 && d.y > 0.08)
         {
             float w = pow(saturate((sunDot - 0.30) / 0.70), 2.0);
             sunS = float4(sampleLin * w, w);
@@ -128,31 +139,34 @@ void main(uint3 tid : SV_GroupThreadID)
     float4 cubeGnd = gGround[0];
     GroupMemoryBarrierWithGroupSync();
 
-    // Path 2: Screen-space far-sky + ground sampling (active for bumper/hood cams or empty cube).
+    // Path 2: Screen-space far-sky + ground sampling. Always evaluated when the scene
+    // color/depth are available because the full-res sky dome is free of road-level
+    // walls and grandstands that contaminate car-height RGB565 environment cubemaps.
     float4 sZen = 0;
     float4 sHor = 0;
     float4 sSun = 0;
     float4 sGnd = 0;
-    if (hasScene && !cubeUsable)
+    if (hasScene)
     {
         uint gx = idx & 7u;
         uint gy = idx >> 3u;
         float u = (float(gx) + 0.5) / 8.0;
-        // Upper 6 rows (48 samples) cover sky [0.03..0.54]; bottom 2 rows (16 samples) cover road [0.68..0.92].
+        // Upper 6 rows (48 samples) cover sky [0.03..0.52]; bottom 2 rows (16 samples) cover road [0.68..0.92].
         if (gy < 6u)
         {
-            float v = lerp(0.03, 0.54, (float(gy) + 0.5) / 6.0);
+            float v = lerp(0.03, 0.52, (float(gy) + 0.5) / 6.0);
             bool inMirror = mirrorRect.z > mirrorRect.x && u >= mirrorRect.x && u <= mirrorRect.z && v >= mirrorRect.y && v <= mirrorRect.w;
             if (!inMirror)
             {
                 float depth = sceneDepth.SampleLevel(depthSampler, float2(u, v), 0);
                 bool revZ = focalAndFlags.z > 1.5;
-                // Skybox and cleared far backdrop sit at far plane (near 0 in reversed-Z, near 1 in forward-Z).
-                bool isSky = revZ ? (depth <= 0.0005 || depth >= 0.99999) : (depth >= 0.9995 || depth <= 0.00001);
+                // Catch both cleared far backdrop and finite-radius camera-follow skybox domes.
+                bool isSky = (revZ ? (depth <= 0.0012 || depth >= 0.99999) : (depth >= 0.9988 || depth <= 0.00001)) ||
+                             (linearizeIblDepth(depth) >= 400.0);
                 if (isSky)
                 {
                     float3 raw = sceneColor.SampleLevel(colorSampler, float2(u, v), 0).rgb;
-                    float3 lin = decodeSRGB(isHdr ? max(raw, 0) : saturate(raw));
+                    float3 lin = isHdr ? decodeSRGBFastHdr(max(raw, 0)) : decodeSRGB(saturate(raw));
                     // Exclude pure-black unrendered letterbox borders.
                     if (iblLuma(lin) > 0.0015 || focalAndFlags.w > 0.5)
                     {
@@ -175,11 +189,12 @@ void main(uint3 tid : SV_GroupThreadID)
             float v = lerp(0.68, 0.92, (float(gy - 6u) + 0.5) / 2.0);
             float depth = sceneDepth.SampleLevel(depthSampler, float2(u, v), 0);
             bool revZ = focalAndFlags.z > 1.5;
-            bool isGnd = revZ ? (depth > 0.0005 && depth < 0.9999) : (depth > 0.0001 && depth < 0.9995);
+            bool isGnd = (revZ ? (depth > 0.0012 && depth < 0.9999) : (depth > 0.0001 && depth < 0.9988)) &&
+                         (linearizeIblDepth(depth) < 400.0);
             if (isGnd)
             {
                 float3 raw = sceneColor.SampleLevel(colorSampler, float2(u, v), 0).rgb;
-                float3 lin = decodeSRGB(isHdr ? max(raw, 0) : saturate(raw));
+                float3 lin = isHdr ? decodeSRGBFastHdr(max(raw, 0)) : decodeSRGB(saturate(raw));
                 sGnd = float4(lin, 1.0);
             }
         }
@@ -214,7 +229,26 @@ void main(uint3 tid : SV_GroupThreadID)
         float liveValid = 0.0;
         float sourceMode = 0.0;
 
-        if (cubeUsable)
+        float screenSkyW = gZenith[0].w + gHorizon[0].w;
+        bool screenUsable = hasScene && screenSkyW > 0.5;
+        if (screenUsable)
+        {
+            bool hasZ = gZenith[0].w > 0.25;
+            bool hasH = gHorizon[0].w > 0.25;
+            zenRgb = hasZ ? (gZenith[0].rgb / gZenith[0].w) : (gHorizon[0].rgb / gHorizon[0].w);
+            horRgb = hasH ? (gHorizon[0].rgb / gHorizon[0].w) : zenRgb;
+            sunRgb = gSunSky[0].w > 0.1 ? (gSunSky[0].rgb / gSunSky[0].w) : horRgb;
+            gndRgb = gGround[0].w > 0.5 ? (gGround[0].rgb / gGround[0].w) : (cubeUsable && cubeGnd.w > 0.1 ? (cubeGnd.rgb / cubeGnd.w) : fbGnd);
+            // Blend in cubemap zenith slightly when upper-sky screen coverage is sparse.
+            if (cubeUsable && gZenith[0].w < 2.0)
+            {
+                float3 cZen = cubeZen.rgb / max(cubeZen.w, 1e-4);
+                zenRgb = lerp(zenRgb, cZen, saturate(1.0 - gZenith[0].w * 0.5) * 0.35);
+            }
+            liveValid = saturate(screenSkyW * 0.25);
+            sourceMode = cubeUsable ? 0.75 : 0.5;
+        }
+        else if (cubeUsable)
         {
             zenRgb = cubeZen.rgb / max(cubeZen.w, 1e-4);
             horRgb = cubeHor.rgb / max(cubeHor.w, 1e-4);
@@ -222,17 +256,6 @@ void main(uint3 tid : SV_GroupThreadID)
             gndRgb = cubeGnd.w > 0.1 ? (cubeGnd.rgb / cubeGnd.w) : fbGnd;
             liveValid = 1.0;
             sourceMode = 1.0;
-        }
-        else if (hasScene && (gZenith[0].w > 0.25 || gHorizon[0].w > 0.25))
-        {
-            bool hasZ = gZenith[0].w > 0.25;
-            bool hasH = gHorizon[0].w > 0.25;
-            zenRgb = hasZ ? (gZenith[0].rgb / gZenith[0].w) : (gHorizon[0].rgb / gHorizon[0].w);
-            horRgb = hasH ? (gHorizon[0].rgb / gHorizon[0].w) : zenRgb;
-            sunRgb = gSunSky[0].w > 0.1 ? (gSunSky[0].rgb / gSunSky[0].w) : horRgb;
-            gndRgb = gGround[0].w > 0.5 ? (gGround[0].rgb / gGround[0].w) : fbGnd;
-            liveValid = saturate((gZenith[0].w + gHorizon[0].w) * 0.25);
-            sourceMode = 0.5;
         }
 
         // Clamp extreme HDR outliers so a single blazing pixel cannot blow out IBL.

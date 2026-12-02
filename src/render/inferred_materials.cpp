@@ -111,8 +111,17 @@ InferredMaterial infer_pbr_material(const MaterialEvidence& mesh, PbrMaterial or
     const auto* profile = find_profile(mesh.texture);
     if (!profile || profile->surface == PbrSurface::Unknown)
         return {original, 0};
+    if (original.surface == PbrSurface::ReflectiveTrim && profile->surface == PbrSurface::Mixed)
+        return {original, 0};
     PbrMaterial value{profile->surface, profile->roughness, profile->metallic, profile->coat, .1f};
     unsigned confidence = profile->confidence;
+    if (mesh.lit && mesh.car && original.surface == PbrSurface::Dielectric &&
+        mesh.specular_strength <= 0.05f && value.surface == PbrSurface::Chrome)
+    {
+        // Non-cubemapped decals/emblems authored with zero specular must not collapse into dark mirrors.
+        value.roughness = std::max(value.roughness, 0.28f);
+        value.metallic = std::min(value.metallic, 0.65f);
+    }
     if (mesh.car && mesh.lit && profile->surface == PbrSurface::Mixed)
     {
         const auto part = mesh.model < part_by_model.size() ? part_by_model[mesh.model] : MaterialPart::Unknown;
