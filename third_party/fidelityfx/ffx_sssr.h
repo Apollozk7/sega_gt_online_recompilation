@@ -112,7 +112,11 @@ float3 FFX_SSSR_HierarchicalRaymarch(float3 origin, float3 direction, bool is_mi
         if (any(position.xy < 0) || any(position.xy >= 1) || position.z <= 0 || position.z >= 1) break;
         float2 current_mip_position = current_mip_resolution * position.xy;
         float surface_z = FFX_SSSR_LoadDepth(current_mip_position, current_mip);
+#ifdef FFX_SSSR_NO_WAVE_OPS
+        exit_due_to_low_occupancy = false;
+#else
         exit_due_to_low_occupancy = !is_mirror && WaveActiveCountBits(true) <= min_traversal_occupancy;
+#endif
         bool skipped_tile = FFX_SSSR_AdvanceRay(origin, direction, inv_direction, current_mip_position, current_mip_resolution_inv, floor_offset, uv_offset, surface_z, position, current_t);
         current_mip += skipped_tile ? 1 : -1;
         current_mip = min(current_mip, int(g_max_mip));

@@ -187,7 +187,7 @@ struct ScreenSpaceReflections::Impl
     }
 
     SDL_GPUTexture* texture(unsigned w, unsigned h, SDL_GPUTextureFormat format, unsigned mip = 1,
-                            bool target = false)
+                            bool target = false, bool sampler_only = false)
     {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -196,8 +196,9 @@ struct ScreenSpaceReflections::Impl
         info.height = h;
         info.layer_count_or_depth = 1;
         info.num_levels = mip;
-        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                     (target ? 0 : SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                     (sampler_only ? 0 : (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                          (target ? 0 : SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)));
         auto* t = SDL_CreateGPUTexture(device, &info);
         check(t != nullptr);
         textures.push_back(t);
@@ -279,7 +280,7 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     sampler.min_filter = sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
     p.linear = SDL_CreateGPUSampler(d, &sampler);
     check(p.linear != nullptr);
-    p.noise = p.texture(128, 128, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT);
+    p.noise = p.texture(128, 128, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, 1, false, true);
     auto bytes = read(std::filesystem::u8path(sgt::host::cache_utf8()) / "assets/sssr-blue-noise.bin");
     if (bytes.size() != 128 * 128 * 2)
         throw std::runtime_error("Invalid SSSR blue-noise asset");
@@ -313,7 +314,6 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     p.reduce = ensure_ssr_compute_cached(d, &CachedSsrPipelines::reduce, "depth", 1, 1);
     p.intersect = ensure_ssr_compute_cached(d, &CachedSsrPipelines::intersect, "intersect", 6, 2);
     p.reproject = ensure_ssr_compute_cached(d, &CachedSsrPipelines::reproject, "reproject", 13, 4);
-    // The stock prefilter declares a sample count UAV but does not write it.
     p.prefilter = ensure_ssr_compute_cached(d, &CachedSsrPipelines::prefilter, "prefilter", 7, 2);
     p.temporal = ensure_ssr_compute_cached(d, &CachedSsrPipelines::temporal, "temporal", 7, 2);
     p.composite = ensure_ssr_composite_cached(d, output_format);

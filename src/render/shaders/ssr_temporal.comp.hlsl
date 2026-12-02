@@ -36,7 +36,6 @@ SamplerState g_linear_sampler                            : register(s0, space0);
 // Outputs
 RWTexture2D<float4> g_out_radiance                       : register(u0, space1);
 RWTexture2D<float> g_out_variance                        : register(u1, space1);
-RWTexture2D<float> g_out_sample_count                    : register(u2, space1);
 
 
 min16float3 FFX_DNSR_Reflections_SampleAverageRadiance(float2 uv) { return (min16float3)g_average_radiance.SampleLevel(g_linear_sampler, uv, 0.0f).xyz; }

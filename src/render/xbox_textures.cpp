@@ -835,7 +835,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         desc.num_levels = levels;
         desc.layer_count_or_depth = depth;
         image.texture = SDL_CreateGPUTexture(device, &desc);
-        if (!image.texture) throw std::runtime_error(SDL_GetError());
+        if (!image.texture) throw std::runtime_error(std::string(SDL_GetError()) + " [last_gpu_pass=" + last_gpu_pass + "]");
     }
     const bool direct3d = SDL_strcmp(SDL_GetGPUDeviceDriver(device), "direct3d12") == 0;
     const bool align_rows = direct3d && (!volume || compressed || pitched);

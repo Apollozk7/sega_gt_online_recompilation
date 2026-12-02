@@ -999,6 +999,8 @@ class XboxGraphics
     SDL_GPUTexture* point_shadow_atlas = nullptr;
     SDL_GPUTexture* headlight_shadow_atlas = nullptr;
     SDL_GPUSampler* shadow_compare_sampler = nullptr;
+    SDL_GPUSampler* ensure_shadow_compare_sampler();
+    const char* last_gpu_pass = "init";
     std::map<uint32_t, SDL_GPUGraphicsPipeline*> shadow_depth_pipelines;
     std::vector<ShadowCasterDraw> shadow_casters;
     SDL_GPUTexture* shadow_casters_target = nullptr;

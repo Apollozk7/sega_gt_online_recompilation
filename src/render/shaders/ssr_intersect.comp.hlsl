@@ -20,6 +20,7 @@ float FFX_SSSR_LoadDepth(int2 p, int mip)
 }
 float3 FFX_SSSR_LoadWorldSpaceNormal(int2 p) { return normals.Load(int3(clamp(p,0,int2(g_buffer_dimensions)-1),0)).xyz; }
 float3 FFX_SSSR_ScreenSpaceToViewSpace(float3 p) { return ViewPosition(p); }
+#define FFX_SSSR_NO_WAVE_OPS 1
 #include "../../../third_party/fidelityfx/ffx_sssr.h"
 // AMD SSSR's visible-normal GGX sampling (Heitz, JCGT 2018).
 float3 SampleGGXVNDF(float3 Ve,float alpha,float U1,float U2)

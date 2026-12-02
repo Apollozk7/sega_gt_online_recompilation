@@ -484,19 +484,21 @@ void XboxGraphics::ensure_stage_ibl_resources()
         stage_ibl_upload = SDL_CreateGPUTransferBuffer(device, &info);
         if (!stage_ibl_upload) throw std::runtime_error(SDL_GetError());
     }
+    bool created_dummy_cube = false;
     if (!dummy_ibl_cube)
     {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_CUBE;
-        info.format = SDL_GPU_TEXTUREFORMAT_B5G6R5_UNORM;
+        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = info.height = 1;
         info.layer_count_or_depth = 6;
         info.num_levels = 1;
         dummy_ibl_cube = SDL_CreateGPUTexture(device, &info);
         if (!dummy_ibl_cube) throw std::runtime_error(SDL_GetError());
+        created_dummy_cube = true;
     }
-    if (created_buffer)
+    if (created_buffer || created_dummy_cube)
     {
         end_mesh_pass();
         void* mapped = SDL_MapGPUTransferBuffer(device, stage_ibl_upload, true);
@@ -510,11 +512,29 @@ void XboxGraphics::ensure_stage_ibl_resources()
             cancel_draws();
             throw std::runtime_error(SDL_GetError());
         }
-        const SDL_GPUTransferBufferLocation src{stage_ibl_upload, 0};
-        const SDL_GPUBufferRegion dst{stage_ibl_buffer, 0, 8 * 4 * sizeof(float)};
-        const SDL_GPUBufferRegion dst_zero{stage_ibl_zero_buffer, 0, 8 * 4 * sizeof(float)};
-        SDL_UploadToGPUBuffer(copy_pass, &src, &dst, false);
-        SDL_UploadToGPUBuffer(copy_pass, &src, &dst_zero, false);
+        if (created_buffer)
+        {
+            const SDL_GPUTransferBufferLocation src{stage_ibl_upload, 0};
+            const SDL_GPUBufferRegion dst{stage_ibl_buffer, 0, 8 * 4 * sizeof(float)};
+            const SDL_GPUBufferRegion dst_zero{stage_ibl_zero_buffer, 0, 8 * 4 * sizeof(float)};
+            SDL_UploadToGPUBuffer(copy_pass, &src, &dst, false);
+            SDL_UploadToGPUBuffer(copy_pass, &src, &dst_zero, false);
+        }
+        if (created_dummy_cube)
+        {
+            SDL_GPUTextureTransferInfo from{};
+            from.transfer_buffer = stage_ibl_upload;
+            from.pixels_per_row = 1;
+            from.rows_per_layer = 1;
+            for (Uint32 face = 0; face < 6; ++face)
+            {
+                SDL_GPUTextureRegion to{};
+                to.texture = dummy_ibl_cube;
+                to.layer = face;
+                to.w = to.h = to.d = 1;
+                SDL_UploadToGPUTexture(copy_pass, &from, &to, false);
+            }
+        }
         SDL_EndGPUCopyPass(copy_pass);
     }
 }
@@ -1088,6 +1108,7 @@ void XboxGraphics::start_pipeline_warmup()
                     p.rasterizer_state.enable_depth_bias = true;
                     p.rasterizer_state.depth_bias_constant_factor = 1.5f;
                     p.rasterizer_state.depth_bias_slope_factor = 2.0f;
+                    p.rasterizer_state.depth_bias_clamp = 0.0015f;
                     p.rasterizer_state.enable_depth_clip = false;
                     p.depth_stencil_state.enable_depth_test = true;
                     p.depth_stencil_state.enable_depth_write = true;
@@ -2178,6 +2199,22 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     course_shadow_cache.valid = (course_shadow_cache.opaque_vb != nullptr || course_shadow_cache.alpha_vb != nullptr);
 }
 
+SDL_GPUSampler* XboxGraphics::ensure_shadow_compare_sampler()
+{
+    if (!shadow_compare_sampler)
+    {
+        SDL_GPUSamplerCreateInfo smp{};
+        smp.min_filter = smp.mag_filter = SDL_GPU_FILTER_LINEAR;
+        smp.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        smp.address_mode_u = smp.address_mode_v = smp.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        smp.enable_compare = true;
+        smp.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        shadow_compare_sampler = SDL_CreateGPUSampler(device, &smp);
+        if (!shadow_compare_sampler) throw std::runtime_error(SDL_GetError());
+    }
+    return shadow_compare_sampler;
+}
+
 void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& depth_info, bool parked, bool csm_only)
 {
     frame_shadows = {};
@@ -2221,17 +2258,7 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         point_shadow_atlas = SDL_CreateGPUTexture(device, &desc);
         if (!point_shadow_atlas) throw std::runtime_error(SDL_GetError());
     }
-    if (!shadow_compare_sampler)
-    {
-        SDL_GPUSamplerCreateInfo smp{};
-        smp.min_filter = smp.mag_filter = SDL_GPU_FILTER_LINEAR;
-        smp.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-        smp.address_mode_u = smp.address_mode_v = smp.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-        smp.enable_compare = true;
-        smp.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-        shadow_compare_sampler = SDL_CreateGPUSampler(device, &smp);
-        if (!shadow_compare_sampler) throw std::runtime_error(SDL_GetError());
-    }
+    ensure_shadow_compare_sampler();
     const bool has_local_point = !csm_only && stage_lighting.valid && stage_lighting.local_light_count > 0;
     const bool has_dir_light = depth_info.key_light[3] > 0.f;
     const bool use_course_cache = !parked && course_shadow_cache.valid && course_renderer_entered;
@@ -3709,20 +3736,31 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         log << "Race bypassed volumetric sun shafts.\n" << std::flush;
     }
     static const bool profile_gpu_passes = SDL_getenv("SGT_GPU_PASS_PROFILE") != nullptr;
+    static const bool sync_gpu_passes = SDL_getenv("SGT_D3D12_SYNC_PASSES") != nullptr;
     static uint64_t gpu_prof_frames = 0;
     static std::map<std::string, uint64_t> gpu_prof_ns;
     static uint64_t gpu_prof_last_ns = 0;
     const SDL_PropertiesID gpu_props = profile_gpu_passes ? SDL_GetGPUDeviceProperties(device) : 0;
     const bool do_gpu_prof = profile_gpu_passes && race_depth;
+    const bool do_pass_sync = do_gpu_prof || sync_gpu_passes;
+    auto mark_pass = [&](const char* label)
+    {
+        last_gpu_pass = label;
+        if (!do_pass_sync) return;
+        submit_draws();
+        if (!SDL_WaitForGPUIdle(device))
+            throw std::runtime_error(std::string(SDL_GetError()) + " [after_gpu_pass=" + label + "]");
+        if (do_gpu_prof)
+        {
+            const uint64_t now_gpu = uint64_t(SDL_GetNumberProperty(gpu_props, "sgt.gpu.elapsed_ns", 0));
+            if (gpu_prof_frames >= 10 && gpu_prof_frames < 40 && now_gpu >= gpu_prof_last_ns)
+                gpu_prof_ns[label] += (now_gpu - gpu_prof_last_ns);
+            gpu_prof_last_ns = now_gpu;
+        }
+    };
     auto prof_mark = [&](const char* label) -> SDL_GPUCommandBuffer*
     {
-        if (!do_gpu_prof) return draw_commands();
-        submit_draws();
-        SDL_WaitForGPUIdle(device);
-        const uint64_t now_gpu = uint64_t(SDL_GetNumberProperty(gpu_props, "sgt.gpu.elapsed_ns", 0));
-        if (gpu_prof_frames >= 10 && gpu_prof_frames < 40 && now_gpu >= gpu_prof_last_ns)
-            gpu_prof_ns[label] += (now_gpu - gpu_prof_last_ns);
-        gpu_prof_last_ns = now_gpu;
+        mark_pass(label);
         return draw_commands();
     };
     if (do_gpu_prof && gpu_prof_frames == 0)
@@ -3731,11 +3769,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         SDL_WaitForGPUIdle(device);
         gpu_prof_last_ns = uint64_t(SDL_GetNumberProperty(gpu_props, "sgt.gpu.elapsed_ns", 0));
     }
-    if (do_gpu_prof) prof_mark("00_3d_scene_and_prior");
+    mark_pass("00_3d_scene_and_prior");
     if ((use_pbr || ao || indirect || shafts || headlights_ready) && depth_image != scene_depths.end() && current_camera.valid && current_camera.projection[11])
     {
         update_stage_sky_ibl(source, depth_image->second.texture, race_depth, depth_image->second.projection, width, height);
-        if (do_gpu_prof) prof_mark("01_sky_ibl");
+        mark_pass("01_sky_ibl");
     }
     const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
         depth_image != scene_depths.end() && current_camera.valid &&
@@ -3746,13 +3784,13 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     if (shadows_ready || render_csm_for_shafts)
     {
         render_shadow_maps(source, depth_image->second, parked, render_csm_for_shafts);
-        if (do_gpu_prof) prof_mark("02_shadow_maps");
+        mark_pass("02_shadow_maps");
     }
     frame_headlights = {};
     if (headlights_ready)
     {
         render_headlight_shadow_maps(source);
-        if (do_gpu_prof) prof_mark("03_headlight_shadows");
+        mark_pass("03_headlight_shadows");
     }
     const bool contact = shadows_ready && (frame_shadows.has_csm || frame_shadows.has_player || frame_shadows.has_point || sss_active);
     const unsigned motion_w = width, motion_h = height;
@@ -3827,7 +3865,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         }
         sgt::host::render_contact_shadows(draw_commands(), contact_pipeline, depth_image->second.texture,
             point_sampler(), contact_mask, clip, sss_w, sss_h, shadow_settings, display_reversed_depth());
-        if (do_gpu_prof) prof_mark("04_bend_sss");
+        mark_pass("04_bend_sss");
     }
     const auto pick_color_pool = [&](unsigned pw, unsigned ph, SDL_GPUTexture* a0,
                                      SDL_GPUTexture* a1, SDL_GPUTexture* a2,
@@ -3947,8 +3985,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         auto* alpha_source = input;
         if (filter == &ssr_apply)
         {
-            sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp;
-            if (do_gpu_prof) ssr_cp = prof_mark;
+            sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp = prof_mark;
             auto* ssr_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
             input = apply_fidelityfx_ssr(input, source, depth_image->second.texture, depth_image->second.projection,
                                          ssr_w, ssr_h, w, h, ssr_out, parked, ssr_pbr_ready, resolve_baseline,
@@ -4010,15 +4047,14 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             SDL_PushGPUComputeUniformData(cmd, 0, settings, sizeof(settings));
             SDL_DispatchGPUCompute(cpass, w, h, 1);
             SDL_EndGPUComputePass(cpass);
-            if (do_gpu_prof) prof_mark(name);
+            mark_pass(name);
             continue;
         }
         if (filter == &temporal_output)
         {
-            sgt::host::ScreenSpaceReflections::PassCheckpoint t_cp;
-            if (do_gpu_prof) t_cp = prof_mark;
+            sgt::host::ScreenSpaceReflections::PassCheckpoint t_cp = prof_mark;
             auto* result = reconstruct_scene(input, depth_image->second.texture, w, h, frame_mirror_rect, log, t_cp);
-            if (do_gpu_prof) prof_mark("temporal.dlss");
+            mark_pass("temporal.dlss");
             if (!result) continue;
             input = result;
             reconstructed = true;
@@ -4107,14 +4143,14 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         if (filter == &percentile)
         {
             meter_scene(input, width, height, extended_pre_tonemap);
-            if (do_gpu_prof) prof_mark("meter_scene");
+            mark_pass("meter_scene");
         }
         SDL_GPUTexture* bloom_pyramid = nullptr;
         if (filter == &bloom_composite || (filter == &tonemap && use_bloom))
         {
             SDL_GPUTexture* bloom_exp = (filter == &tonemap && use_exposure) ? adapt.output : nullptr;
             bloom_pyramid = build_bloom_pyramid(input, width, height, bloom_exp);
-            if (do_gpu_prof) prof_mark("bloom_pyramid");
+            mark_pass("bloom_pyramid");
         }
         if (filter == &tonemap && use_exposure)
         {
@@ -4283,7 +4319,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
                 pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             auto* const hl_tex = headlight_shadow_atlas ? headlight_shadow_atlas : depth_image->second.texture;
-            auto* const cmp_smp = shadow_compare_sampler ? shadow_compare_sampler : point_sampler();
+            auto* const cmp_smp = ensure_shadow_compare_sampler();
             const SDL_GPUTextureSamplerBinding composite[]{
                 {scene, point_sampler()},
                 {depth_image->second.texture, point_sampler()},
@@ -4311,7 +4347,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             auto* const csm_tex = sun_shadow_atlas ? sun_shadow_atlas : depth_image->second.texture;
             auto* const player_tex = player_shadow_map ? player_shadow_map : depth_image->second.texture;
             auto* const point_tex = point_shadow_atlas ? point_shadow_atlas : depth_image->second.texture;
-            auto* const cmp_smp = shadow_compare_sampler ? shadow_compare_sampler : point_sampler();
+            auto* const cmp_smp = ensure_shadow_compare_sampler();
             const SDL_GPUTextureSamplerBinding composite[]{
                 {scene, point_sampler()},
                 {sss_tex, point_sampler()},
@@ -4705,7 +4741,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else SDL_PushGPUFragmentUniformData(cmd, 0, params.data(), sizeof(params));
         SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
         SDL_EndGPURenderPass(pass);
-        if (do_gpu_prof) prof_mark(name);
+        mark_pass(name);
         if (baseline_pass)
         {
             const auto pixels = read_target(filter->output, w, h, false, 4);

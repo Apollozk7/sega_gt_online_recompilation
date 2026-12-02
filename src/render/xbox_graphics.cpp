@@ -536,7 +536,7 @@ std::shared_ptr<XboxGraphics::SharedFence> XboxGraphics::submit_draws(bool acqui
     pending_idle_polls = 0;
     last_pending_draw_count = 0;
     if (uploads && commands && !SDL_SubmitGPUCommandBuffer(uploads))
-        throw std::runtime_error(SDL_GetError());
+        throw std::runtime_error(std::string(SDL_GetError()) + " [last_gpu_pass=" + last_gpu_pass + "]");
     if (!commands) commands = uploads;
     const Uint64 submit_start = start ? SDL_GetTicksNS() : 0;
     if (start)
