@@ -677,10 +677,13 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     ScopeRestore minimap_sub_scope{};
     ScopeRestore sprite_draw_scope{};
     uint32_t sprite_draw_ptr = 0, sprite_orig_scale_x_bits = 0, sprite_orig_origin_x_bits = 0, sprite_orig_flags = 0;
+    ScopeRestore text_draw_scope{};
+    HudAnchor text_draw_anchor = HudAnchor::none;
     uint32_t hud_return_pc = 0;
     const auto update_hud_return_pc = [&]
     {
         if (sprite_draw_scope.active())      hud_return_pc = sprite_draw_scope.ret_pc;
+        else if (text_draw_scope.active())   hud_return_pc = text_draw_scope.ret_pc;
         else if (minimap_scope.active())     hud_return_pc = minimap_scope.ret_pc;
         else if (minimap_sub_scope.active()) hud_return_pc = minimap_sub_scope.ret_pc;
         else if (temp_aspect_scope.active()) hud_return_pc = temp_aspect_scope.ret_pc;
@@ -690,6 +693,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     };
     std::array<HudAnchor, 1500> queued_sprite_anchor{};
     unsigned queued_hud_sprite_count = 0;
+    std::vector<std::pair<uint32_t, HudAnchor>> queued_text_anchors;
     const auto rd_f32 = [&](uint32_t addr) -> float { return std::bit_cast<float>(c.rd32(addr)); };
     const auto wr_f32 = [&](uint32_t addr, float value) { c.wr32(addr, std::bit_cast<uint32_t>(value)); };
     const auto sync_guest_aspect = [&](float aspect)
@@ -702,10 +706,14 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         wr_f32(0x59cf7c, cached_inv_stretch);
         wr_f32(0x59cf84, aspect);
         last_synced_aspect = aspect;
-        if (!wide_hud && queued_hud_sprite_count)
+        if (!wide_hud)
         {
-            queued_sprite_anchor.fill(HudAnchor::none);
-            queued_hud_sprite_count = 0;
+            if (queued_hud_sprite_count)
+            {
+                queued_sprite_anchor.fill(HudAnchor::none);
+                queued_hud_sprite_count = 0;
+            }
+            queued_text_anchors.clear();
         }
     };
     const auto resolve_sprite_anchor = [&](HudAnchor mode, uint32_t sprite_ptr) -> HudAnchor
@@ -718,6 +726,13 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         if (tex_w > 0 && static_cast<float>(tex_w) * sx >= 600.f)
             return HudAnchor::none; // Full-screen fade/flash/letterbox covers the whole wide frame.
         const float x = rd_f32(sprite_ptr + 0x04);
+        if (mode == HudAnchor::auto_lr) return x < 320.f ? HudAnchor::left : HudAnchor::right;
+        if (mode == HudAnchor::license) return x > 360.f ? HudAnchor::right : HudAnchor::center;
+        return mode;
+    };
+    const auto resolve_text_anchor = [](HudAnchor mode, float x) -> HudAnchor
+    {
+        if (mode == HudAnchor::none) return HudAnchor::none;
         if (mode == HudAnchor::auto_lr) return x < 320.f ? HudAnchor::left : HudAnchor::right;
         if (mode == HudAnchor::license) return x > 360.f ? HudAnchor::right : HudAnchor::center;
         return mode;
@@ -2890,6 +2905,11 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                     c.wr32(sprite_draw_ptr + 0x30, sprite_orig_flags);
                     sprite_draw_scope.clear();
                 }
+                if (text_draw_scope.returning(c))
+                {
+                    text_draw_anchor = HudAnchor::none;
+                    text_draw_scope.clear();
+                }
                 if (temp_aspect_scope.returning(c))
                 {
                     c.wr32(0x59cf78, saved_cf78_bits);
@@ -2918,7 +2938,9 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 update_hud_return_pc();
             }
 
-            if (wide_hud && (race_frame_scope.active() || c.eip == 0x6fe80 || c.eip == 0x6f180 || (queued_hud_sprite_count && (c.eip == 0x180d40 || c.eip == 0x181040))))
+            if (wide_hud && (race_frame_scope.active() || text_draw_scope.active() || c.eip == 0x6fe80 || c.eip == 0x6f180 ||
+                             (queued_hud_sprite_count && (c.eip == 0x180d40 || c.eip == 0x181040)) ||
+                             (!queued_text_anchors.empty() && (c.eip == 0x183ee0 || c.eip == 0x183cf0))))
             {
                 const float stretch = cached_stretch;
                 const float inv_stretch = cached_inv_stretch;
@@ -2926,10 +2948,14 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 {
                     race_frame_scope = {c.rd32(c.r[4]), c.r[4], c.fs_base};
                     update_hud_return_pc();
-                    if (c.rd32(0x6206f8) == 0 && queued_hud_sprite_count)
+                    if (c.rd32(0x6206f8) == 0)
                     {
-                        queued_sprite_anchor.fill(HudAnchor::none);
-                        queued_hud_sprite_count = 0;
+                        if (queued_hud_sprite_count)
+                        {
+                            queued_sprite_anchor.fill(HudAnchor::none);
+                            queued_hud_sprite_count = 0;
+                        }
+                        queued_text_anchors.clear();
                     }
                 }
                 const bool in_race_hud_frame =
@@ -3076,6 +3102,75 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                         update_hud_return_pc();
                     }
                 }
+                else if (c.eip == 0x183cf0)
+                {
+                    // Fontpack bitmap text queued into the same 1500-slot 2D queue (type 5)
+                    // as sprites; preserve its HUD anchor so dialog/overlay text stays aligned
+                    // with its compressed box in widescreen and ultrawide.
+                    const uint32_t buf_base = c.rd32(0x631e18);
+                    const uint32_t buf_off = c.rd32(0x631e20);
+                    if (buf_off == 0) queued_text_anchors.clear();
+                    if (buf_base && c.rd32(0x6206f8) < 1500u)
+                    {
+                        const uint32_t text_ptr = buf_base + buf_off;
+                        const HudAnchor resolved = resolve_text_anchor(active_anchor, rd_f32(0x631e3c));
+                        auto it = std::find_if(queued_text_anchors.begin(), queued_text_anchors.end(),
+                                               [text_ptr](const auto& entry) { return entry.first == text_ptr; });
+                        if (resolved != HudAnchor::none)
+                        {
+                            if (it != queued_text_anchors.end()) it->second = resolved;
+                            else queued_text_anchors.emplace_back(text_ptr, resolved);
+                        }
+                        else if (it != queued_text_anchors.end())
+                            queued_text_anchors.erase(it);
+                    }
+                }
+                else if (c.eip == 0x183ee0 && !text_draw_scope.active() &&
+                         (active_anchor != HudAnchor::none || !queued_text_anchors.empty()))
+                {
+                    const uint32_t sp = c.r[4];
+                    const uint32_t ret_pc = c.rd32(sp);
+                    const uint32_t text_ptr = c.rd32(sp + 4);
+                    HudAnchor eff = HudAnchor::none;
+                    if (ret_pc == 0x172a86u)
+                    {
+                        auto it = std::find_if(queued_text_anchors.begin(), queued_text_anchors.end(),
+                                               [text_ptr](const auto& entry) { return entry.first == text_ptr; });
+                        if (it != queued_text_anchors.end())
+                        {
+                            eff = it->second;
+                            queued_text_anchors.erase(it);
+                        }
+                    }
+                    else if (active_anchor != HudAnchor::none && text_ptr)
+                        eff = resolve_text_anchor(active_anchor, rd_f32(text_ptr + 0x20));
+                    if (eff != HudAnchor::none)
+                    {
+                        text_draw_anchor = eff;
+                        text_draw_scope = {ret_pc, sp, c.fs_base};
+                        update_hud_return_pc();
+                    }
+                }
+                else if (c.eip == 0x1794f0 && text_draw_scope.active() && c.fs_base == text_draw_scope.thread)
+                {
+                    const uint32_t sp = c.r[4];
+                    const uint32_t vertices = c.rd32(sp + 4);
+                    const uint32_t quad_count = c.rd32(sp + 8);
+                    const uint32_t flags = c.rd32(sp + 12);
+                    if (vertices && quad_count && quad_count <= 4096u)
+                    {
+                        const float anchor_x = text_draw_anchor == HudAnchor::left ? 0.f : text_draw_anchor == HudAnchor::center ? 320.f : 640.f;
+                        const float orig_scale_x = rd_f32(0x628928);
+                        const float offset_x = anchor_x * (1.f - inv_stretch) * orig_scale_x;
+                        const float half_px = 0.5f * orig_scale_x;
+                        for (uint32_t i = 0; i < quad_count * 4u; ++i)
+                        {
+                            const uint32_t vx_addr = vertices + i * 0x1cu;
+                            wr_f32(vx_addr, (rd_f32(vx_addr) + half_px) * inv_stretch + offset_x - half_px);
+                        }
+                        c.wr32(sp + 12, flags | 0x1000u);
+                    }
+                }
             }
         }
         observe_title_dispatch();
@@ -3123,7 +3218,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
         0xa46c0u, 0xa9c60u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
-        0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x189beeu, 0x18baf2u
+        0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||
         check_mirror || check_career_storage || check_career_reload || check_legacy_import || check_local_owned ||
