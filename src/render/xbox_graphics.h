@@ -376,6 +376,7 @@ class XboxGraphics
     unsigned pending_flip_interval = 0;
     unsigned display_refresh_hz = 0;
     bool scanout_blanked = false;
+    uint64_t presented_frame_count = 0;
     SDL_Texture* programmed_scanout = nullptr;
     unsigned local_grid_players = 0, local_grid_frames = 0;
     unsigned flip_read = 0, flip_write = 1, flip_modulo = 0;

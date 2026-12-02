@@ -1008,3 +1008,63 @@ if "// SGT D3D12 hardening v1" not in s:
 
     p.write_text("// SGT D3D12 hardening v1\n" + s)
 
+# Expose D3D12 capability flags and log silent pipeline/blit/swapchain drops so
+# black-screen diagnostics appear in sega_gt_online.log via SDL_SetLogOutputFunction.
+s = p.read_text()
+if "// SGT D3D12 diagnostics v1" not in s:
+    cap_old = '    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.descriptor_rollover", true);'
+    cap_new = (
+        '    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.descriptor_rollover", true);\n'
+        '    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.gpu_upload_heap", renderer->GPUUploadHeapSupported);\n'
+        '    SDL_SetBooleanProperty(renderer->props, "sgt.d3d12.unrestricted_copy_pitch", renderer->UnrestrictedBufferTextureCopyPitchSupported);'
+    )
+    if s.count(cap_old) != 1:
+        raise RuntimeError("Unexpected D3D12 capability property anchor")
+    s = s.replace(cap_old, cap_new, 1)
+    p.write_text("// SGT D3D12 diagnostics v1\n" + s)
+
+render_gpu_path = Path(sys.argv[1]) / "src/render/gpu/SDL_render_gpu.c"
+rg = render_gpu_path.read_text()
+if "// SGT render_gpu diagnostics v1" not in rg:
+    pipe_old = """    SDL_GPUGraphicsPipeline *pipe = GPU_GetPipeline(&data->pipeline_cache, &data->shaders, data->device, &pipe_params);
+    if (!pipe) {
+        return;
+    }"""
+    pipe_new = """    SDL_GPUGraphicsPipeline *pipe = GPU_GetPipeline(&data->pipeline_cache, &data->shaders, data->device, &pipe_params);
+    if (!pipe) {
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_render_gpu Draw: GPU_GetPipeline failed (vs=%d fs=%d fmt=%d blend=0x%X): %s",
+                     (int)pipe_params.vert_shader, (int)pipe_params.frag_shader,
+                     (int)pipe_params.attachment_format, (unsigned)pipe_params.blend_mode, SDL_GetError());
+        return;
+    }"""
+    sc_old = """        } else {
+            SDL_SubmitGPUCommandBuffer(data->state.command_buffer);
+        }"""
+    sc_new = """        } else {
+            if (result) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "GPU_RenderPresent: acquired NULL swapchain texture");
+            }
+            SDL_SubmitGPUCommandBuffer(data->state.command_buffer);
+        }"""
+    if rg.count(pipe_old) != 1:
+        raise RuntimeError("Unexpected SDL_render_gpu GPU_GetPipeline anchor")
+    if rg.count(sc_old) != 1:
+        raise RuntimeError("Unexpected SDL_render_gpu NULL swapchain anchor")
+    rg = rg.replace(pipe_old, pipe_new, 1).replace(sc_old, sc_new, 1)
+    render_gpu_path.write_text("// SGT render_gpu diagnostics v1\n" + rg)
+
+gpu_common_path = Path(sys.argv[1]) / "src/gpu/SDL_gpu.c"
+gc = gpu_common_path.read_text()
+if "// SGT gpu blit diagnostics v1" not in gc:
+    blit_old = "    SDL_assert(blit_pipeline != NULL);"
+    blit_new = """    if (blit_pipeline == NULL) {
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_GPU_BlitCommon: blit pipeline is NULL (src_type=%d dst_fmt=%d): %s",
+                     (int)src_header->info.type, (int)dst_header->info.format, SDL_GetError());
+        return;
+    }"""
+    if gc.count(blit_old) != 1:
+        raise RuntimeError("Unexpected SDL_GPU_BlitCommon anchor")
+    gc = gc.replace(blit_old, blit_new, 1)
+    gpu_common_path.write_text("// SGT gpu blit diagnostics v1\n" + gc)
+
+

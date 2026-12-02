@@ -19,12 +19,66 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <mutex>
 
 namespace host = sgt::host;
 namespace rl = recompilation_launcher;
 
 namespace
 {
+struct SdlLogBridge
+{
+    std::ostream* log = nullptr;
+    SDL_LogOutputFunction previous = nullptr;
+    void* previous_userdata = nullptr;
+    std::mutex mutex;
+    unsigned written = 0;
+
+    static const char* priority_name(SDL_LogPriority priority)
+    {
+        switch (priority)
+        {
+        case SDL_LOG_PRIORITY_WARN: return "WARN";
+        case SDL_LOG_PRIORITY_ERROR: return "ERROR";
+        case SDL_LOG_PRIORITY_CRITICAL: return "CRITICAL";
+        default: return "INFO";
+        }
+    }
+
+    static void SDLCALL callback(void* userdata, int category, SDL_LogPriority priority, const char* message)
+    {
+        auto* self = static_cast<SdlLogBridge*>(userdata);
+        if (self->previous)
+        {
+            self->previous(self->previous_userdata, category, priority, message);
+        }
+        if (priority >= SDL_LOG_PRIORITY_WARN && self->log && message)
+        {
+            std::lock_guard<std::mutex> lock(self->mutex);
+            if (self->written < 200)
+            {
+                ++self->written;
+                (*self->log) << "[SDL " << priority_name(priority) << " cat=" << category << "] " << message << '\n' << std::flush;
+                if (self->written == 200)
+                {
+                    (*self->log) << "[SDL] Further SDL log messages suppressed.\n" << std::flush;
+                }
+            }
+        }
+    }
+
+    explicit SdlLogBridge(std::ostream& target) : log(&target)
+    {
+        SDL_GetLogOutputFunction(&previous, &previous_userdata);
+        SDL_SetLogOutputFunction(&SdlLogBridge::callback, this);
+    }
+
+    ~SdlLogBridge()
+    {
+        SDL_SetLogOutputFunction(previous, previous_userdata);
+    }
+};
+
 void run(const host::PcSettings& settings, std::ostream& log, bool verify_materials, bool verify_input, bool calibrate,
          const std::string& focus_control = {})
 {
@@ -37,6 +91,7 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         throw std::runtime_error("Cannot load the cached SDL3 runtime");
     std::filesystem::current_path(cache);
     SDL_SetMainReady();
+    SdlLogBridge sdl_log_bridge(log);
     const char* local_players = SDL_getenv("SGT_CHECK_LOCAL_PLAYERS");
     const auto* verify_camera_env = SDL_getenv("SGT_VERIFY_GAMEPLAY_CAMERA");
     const bool verify_camera = verify_camera_env != nullptr;
