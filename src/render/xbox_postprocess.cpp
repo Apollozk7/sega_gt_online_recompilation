@@ -1490,6 +1490,7 @@ SDL_GPUGraphicsPipeline* XboxGraphics::shadow_depth_pipeline(uint32_t stride, ui
     p.rasterizer_state.enable_depth_bias = true;
     p.rasterizer_state.depth_bias_constant_factor = 1.5f;
     p.rasterizer_state.depth_bias_slope_factor = 2.0f;
+    p.rasterizer_state.depth_bias_clamp = 0.0015f;
     p.rasterizer_state.enable_depth_clip = false;
     p.depth_stencil_state.enable_depth_test = true;
     p.depth_stencil_state.enable_depth_write = true;

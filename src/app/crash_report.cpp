@@ -1187,6 +1187,23 @@ void crash_context(const char* message)
     ReleaseSRWLockExclusive(&context_lock);
 }
 
+static void CALLBACK sgt_d3d12_debug_callback(
+    D3D12_MESSAGE_CATEGORY,
+    D3D12_MESSAGE_SEVERITY severity,
+    D3D12_MESSAGE_ID id,
+    LPCSTR description,
+    void*)
+{
+    if (severity >= D3D12_MESSAGE_SEVERITY_INFO)
+    {
+        return;
+    }
+    const char* sev = severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ? "CORRUPTION" :
+                      severity == D3D12_MESSAGE_SEVERITY_ERROR ? "ERROR" : "WARNING";
+    std::fprintf(stderr, "[D3D12 %s #%d] %s\n", sev, static_cast<int>(id), description ? description : "");
+    std::fflush(stderr);
+}
+
 void enable_d3d12_dred()
 {
     static bool attempted = false;
@@ -1195,6 +1212,27 @@ void enable_d3d12_dred()
         return;
     }
     attempted = true;
+    if (GetEnvironmentVariableA("SGT_GPU_GBV", nullptr, 0) > 0)
+    {
+        ID3D12Debug1* debug1 = nullptr;
+        const HRESULT dbg_hr = D3D12GetDebugInterface(__uuidof(ID3D12Debug1),
+                                                      reinterpret_cast<void**>(&debug1));
+        if (SUCCEEDED(dbg_hr) && debug1)
+        {
+            debug1->EnableDebugLayer();
+            debug1->SetEnableGPUBasedValidation(TRUE);
+            debug1->Release();
+            std::fprintf(stderr, "D3D12 GPU-Based Validation enabled (SGT_GPU_GBV=1).\n");
+            std::fflush(stderr);
+            crash_context("D3D12 GPU-Based Validation enabled");
+        }
+        else
+        {
+            std::fprintf(stderr, "D3D12 GPU-Based Validation unavailable (0x%08lX).\n",
+                         static_cast<unsigned long>(dbg_hr));
+            std::fflush(stderr);
+        }
+    }
     ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
     const HRESULT hr = D3D12GetDebugInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings),
                                               reinterpret_cast<void**>(&settings));
@@ -1221,6 +1259,22 @@ void set_crash_d3d12_device(void* device)
     registered_d3d12_device = static_cast<ID3D12Device*>(device);
     if (registered_d3d12_device)
     {
+        if (GetEnvironmentVariableA("SGT_GPU_DEBUG", nullptr, 0) > 0)
+        {
+            ID3D12InfoQueue1* iq1 = nullptr;
+            if (SUCCEEDED(registered_d3d12_device->QueryInterface(__uuidof(ID3D12InfoQueue1),
+                                                                  reinterpret_cast<void**>(&iq1))) && iq1)
+            {
+                iq1->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE);
+                DWORD cookie = 0;
+                const HRESULT cb_hr = iq1->RegisterMessageCallback(
+                    sgt_d3d12_debug_callback, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+                std::fprintf(stderr, "D3D12 InfoQueue1 callback registered (hr=0x%08lX cookie=%lu).\n",
+                             static_cast<unsigned long>(cb_hr), static_cast<unsigned long>(cookie));
+                std::fflush(stderr);
+                iq1->Release();
+            }
+        }
         d3d12_captured_dred[0] = '\0';
         d3d12_adapter_info[0] = '\0';
         const LUID luid = registered_d3d12_device->GetAdapterLuid();

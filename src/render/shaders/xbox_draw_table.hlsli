@@ -35,4 +35,57 @@ struct DrawTableEntry
     float4 motionJitter; // xy = jitterNDC, z = continuousPosition, w = motionLayer
 };
 
+// SDL3 D3D12 creates storage buffer SRVs with D3D12_BUFFER_SRV_FLAG_RAW (StructureByteStride = 0),
+// so HLSL must read them via ByteAddressBuffer instead of StructuredBuffer<T>.
+DrawTableEntry loadDrawTable(ByteAddressBuffer buf, uint idx)
+{
+    uint b = idx * 704u;
+    DrawTableEntry e;
+    e.sizeScale = asfloat(buf.Load4(b + 0u));
+    e.bias = asfloat(buf.Load4(b + 16u));
+    e.composite[0] = asfloat(buf.Load4(b + 32u));
+    e.composite[1] = asfloat(buf.Load4(b + 48u));
+    e.composite[2] = asfloat(buf.Load4(b + 64u));
+    e.composite[3] = asfloat(buf.Load4(b + 80u));
+    e.viewportOffset = asfloat(buf.Load4(b + 96u));
+    e.fixedTransform = asfloat(buf.Load4(b + 112u));
+    e.model[0] = asfloat(buf.Load4(b + 128u));
+    e.model[1] = asfloat(buf.Load4(b + 144u));
+    e.model[2] = asfloat(buf.Load4(b + 160u));
+    e.model[3] = asfloat(buf.Load4(b + 176u));
+    e.inverseModel[0] = asfloat(buf.Load4(b + 192u));
+    e.inverseModel[1] = asfloat(buf.Load4(b + 208u));
+    e.inverseModel[2] = asfloat(buf.Load4(b + 224u));
+    e.inverseModel[3] = asfloat(buf.Load4(b + 240u));
+    e.texmat0[0] = asfloat(buf.Load4(b + 256u));
+    e.texmat0[1] = asfloat(buf.Load4(b + 272u));
+    e.texmat0[2] = asfloat(buf.Load4(b + 288u));
+    e.texmat0[3] = asfloat(buf.Load4(b + 304u));
+    e.texmat1[0] = asfloat(buf.Load4(b + 320u));
+    e.texmat1[1] = asfloat(buf.Load4(b + 336u));
+    e.texmat1[2] = asfloat(buf.Load4(b + 352u));
+    e.fog = asfloat(buf.Load4(b + 368u));
+    e.currentColor = asfloat(buf.Load4(b + 384u));
+    e.currentSecondary = asfloat(buf.Load4(b + 400u));
+    e.currentUV = asfloat(buf.Load4(b + 416u));
+    e.currentTap = asfloat(buf.Load4(b + 432u));
+    e.arrayEnabled = buf.Load4(b + 448u);
+    e.uvTransform = asfloat(buf.Load4(b + 464u));
+    e.lightingOptions = buf.Load4(b + 480u);
+    e.material = asfloat(buf.Load4(b + 496u));
+    e.sceneAmbient = asfloat(buf.Load4(b + 512u));
+    e.eyePosition = asfloat(buf.Load4(b + 528u));
+    e.specularPower = asfloat(buf.Load4(b + 544u));
+    e.pbr = asfloat(buf.Load4(b + 560u));
+    e.alphaTest = asfloat(buf.Load4(b + 576u));
+    e.dotFactor = asfloat(buf.Load4(b + 592u));
+    e.fogColor = asfloat(buf.Load4(b + 608u));
+    e.drawMeta = buf.Load4(b + 624u);
+    e.prevUVRow0 = asfloat(buf.Load4(b + 640u));
+    e.prevUVRow1 = asfloat(buf.Load4(b + 656u));
+    e.prevWRow = asfloat(buf.Load4(b + 672u));
+    e.motionJitter = asfloat(buf.Load4(b + 688u));
+    return e;
+}
+
 #endif

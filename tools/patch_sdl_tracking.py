@@ -144,8 +144,8 @@ static void * SDLCALL SGT_MapDrawBuffer(SDL_GPUDevice *device, SDL_GPUBuffer *bu
 """
     for anchor, replacement in [
         ("static void *D3D12_MapTransferBuffer(", bridge + "static void *D3D12_MapTransferBuffer("),
-        ("heapProperties.Type = D3D12_HEAP_TYPE_UPLOAD;\n        heapProperties.CPUPageProperty",
-         "heapProperties.Type = (usageFlags && renderer->GPUUploadHeapSupported) ? D3D12_HEAP_TYPE_GPU_UPLOAD : D3D12_HEAP_TYPE_UPLOAD;\n        heapProperties.CPUPageProperty"),
+        ("heapProperties.Type = D3D12_HEAP_TYPE_UPLOAD;\n        heapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;\n        heapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;\n        heapFlags = D3D12_HEAP_FLAG_NONE;\n        initialState = D3D12_RESOURCE_STATE_GENERIC_READ;",
+         "const bool gpuUpload = (usageFlags && renderer->GPUUploadHeapSupported);\n        heapProperties.Type = gpuUpload ? D3D12_HEAP_TYPE_GPU_UPLOAD : D3D12_HEAP_TYPE_UPLOAD;\n        heapProperties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;\n        heapProperties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;\n        heapFlags = D3D12_HEAP_FLAG_NONE;\n        if (!gpuUpload) {\n            initialState = D3D12_RESOURCE_STATE_GENERIC_READ;\n        }"),
         ("if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM) {",
          "if (type == D3D12_BUFFER_TYPE_GPU || type == D3D12_BUFFER_TYPE_UNIFORM || (type == D3D12_BUFFER_TYPE_UPLOAD && usageFlags)) {"),
         ("    // Create the SDL_GPU Device\n",
@@ -822,8 +822,26 @@ if "// SGT D3D12 hardening v1" not in s:
         raise RuntimeError("Unexpected D3D12_INTERNAL_CreateTexture error anchor")
     s = s.replace(tex_old, tex_new, 1)
 
-    # 3. Fix D3D12_UploadToTexture realignment slice pitch for compressed & 3D textures.
-    realign_old = """    alignedBytesPerSlice = alignedRowPitch * destination->h;
+    # 3. Fix D3D12_UploadToTexture realignment slice pitch, BC 3D slice stride, and row copy length.
+    realign_old = """    blockWidth = Texture_GetBlockWidth(textureContainer->header.info.format);
+    blockSize = SDL_GPUTextureFormatTexelBlockSize(textureContainer->header.info.format);
+    rowPitch = (pixelsPerRow + (blockWidth - 1)) / blockWidth * blockSize;
+    blockHeight = (rowsPerSlice + (blockWidth - 1)) / blockWidth;
+
+    bytesPerSlice = rowsPerSlice * rowPitch;
+
+    if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
+        alignedRowPitch = rowPitch;
+        needsRealignment = false;
+        needsPlacementCopy = false;
+    } else {
+        alignedRowPitch = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
+        alignedRowPitch = D3D12_INTERNAL_Align(alignedRowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        needsRealignment = rowsPerSlice != destination->h || rowPitch != alignedRowPitch;
+        needsPlacementCopy = source->offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0;
+    }
+
+    alignedBytesPerSlice = alignedRowPitch * destination->h;
 
     sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     sourceLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[textureContainer->header.info.format];
@@ -839,8 +857,42 @@ if "// SGT D3D12 hardening v1" not in s:
             0,
             alignedRowPitch * blockHeight * destination->d,
             D3D12_BUFFER_TYPE_UPLOAD,
-            NULL);"""
-    realign_new = """    alignedBytesPerSlice = D3D12_INTERNAL_Align(alignedRowPitch * blockHeight, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            NULL);
+
+        if (!temporaryBuffer) {
+            return;
+        }
+
+        sourceLocation.pResource = temporaryBuffer->handle;
+
+        for (Uint32 sliceIndex = 0; sliceIndex < destination->d; sliceIndex += 1) {
+            for (Uint32 rowIndex = 0; rowIndex < blockHeight; rowIndex += 1) {
+                SDL_memcpy(
+                    temporaryBuffer->mapPointer + (sliceIndex * alignedBytesPerSlice) + (rowIndex * alignedRowPitch),
+                    transferBufferContainer->activeBuffer->mapPointer + source->offset + (sliceIndex * bytesPerSlice) + (rowIndex * rowPitch),
+                    rowPitch);
+
+            }"""
+    realign_new = """    blockWidth = Texture_GetBlockWidth(textureContainer->header.info.format);
+    blockSize = SDL_GPUTextureFormatTexelBlockSize(textureContainer->header.info.format);
+    rowPitch = (pixelsPerRow + (blockWidth - 1)) / blockWidth * blockSize;
+    blockHeight = (rowsPerSlice + (blockWidth - 1)) / blockWidth;
+
+    bytesPerSlice = blockHeight * rowPitch;
+    Uint32 destRowBytes = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
+    Uint32 destBlockHeight = (destination->h + (blockWidth - 1)) / blockWidth;
+
+    if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
+        alignedRowPitch = rowPitch;
+        needsRealignment = false;
+        needsPlacementCopy = false;
+    } else {
+        alignedRowPitch = D3D12_INTERNAL_Align(destRowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        needsRealignment = rowsPerSlice != destination->h || rowPitch != alignedRowPitch;
+        needsPlacementCopy = source->offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0;
+    }
+
+    alignedBytesPerSlice = D3D12_INTERNAL_Align(alignedRowPitch * destBlockHeight, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 
     sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     sourceLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[textureContainer->header.info.format];
@@ -856,7 +908,22 @@ if "// SGT D3D12 hardening v1" not in s:
             0,
             alignedBytesPerSlice * destination->d,
             D3D12_BUFFER_TYPE_UPLOAD,
-            NULL);"""
+            NULL);
+
+        if (!temporaryBuffer) {
+            return;
+        }
+
+        sourceLocation.pResource = temporaryBuffer->handle;
+
+        for (Uint32 sliceIndex = 0; sliceIndex < destination->d; sliceIndex += 1) {
+            for (Uint32 rowIndex = 0; rowIndex < destBlockHeight; rowIndex += 1) {
+                SDL_memcpy(
+                    temporaryBuffer->mapPointer + (sliceIndex * alignedBytesPerSlice) + (rowIndex * alignedRowPitch),
+                    transferBufferContainer->activeBuffer->mapPointer + source->offset + (sliceIndex * bytesPerSlice) + (rowIndex * rowPitch),
+                    destRowBytes);
+
+            }"""
     if s.count(realign_old) != 1:
         raise RuntimeError("Unexpected D3D12_UploadToTexture realignment anchor")
     s = s.replace(realign_old, realign_new, 1)
@@ -877,9 +944,17 @@ if "// SGT D3D12 hardening v1" not in s:
 
     opt13_old = """    if (SUCCEEDED(res)) {
         renderer->UnrestrictedBufferTextureCopyPitchSupported = options13.UnrestrictedBufferTextureCopyPitchSupported;
+    }
+    else
+    {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll through the Agility SDK on older platforms.");
     }"""
     opt13_new = """    if (SUCCEEDED(res)) {
         renderer->UnrestrictedBufferTextureCopyPitchSupported = options13.UnrestrictedBufferTextureCopyPitchSupported;
+    }
+    else
+    {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "CheckFeatureSupport for UnrestrictedBufferTextureCopyPitchSupported failed. You may need to provide a vendored D3D12Core.dll through the Agility SDK on older platforms.");
     }
     if (SDL_getenv("SGT_D3D12_STRICT_COPY_PITCH") != NULL) {
         renderer->UnrestrictedBufferTextureCopyPitchSupported = false;
@@ -887,6 +962,49 @@ if "// SGT D3D12 hardening v1" not in s:
     if s.count(opt13_old) != 1:
         raise RuntimeError("Unexpected UnrestrictedBufferTextureCopyPitchSupported anchor")
     s = s.replace(opt13_old, opt13_new, 1)
+
+    # 5. Pass a valid DWORD cookie pointer to RegisterMessageCallback (NULL fails with E_INVALIDARG).
+    cb_old = """    ID3D12InfoQueue1_RegisterMessageCallback(
+        infoQueue,
+        D3D12_INTERNAL_OnD3D12DebugInfoMsg,
+        D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+        NULL,
+        NULL);"""
+    cb_new = """    DWORD callbackCookie = 0;
+    ID3D12InfoQueue1_RegisterMessageCallback(
+        infoQueue,
+        D3D12_INTERNAL_OnD3D12DebugInfoMsg,
+        D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+        NULL,
+        &callbackCookie);"""
+    if s.count(cb_old) != 1:
+        raise RuntimeError("Unexpected ID3D12InfoQueue1_RegisterMessageCallback anchor")
+    s = s.replace(cb_old, cb_new, 1)
+
+    # 6. Invalidate cached pipeline and descriptor table state after native NGX compute bridge calls.
+    ngx_old = """    // NGX changes descriptor heaps/root signatures. Restore SDL heaps; subsequent
+    // SDL passes bind their pipelines and descriptors normally. Never cycle them.
+    if (cmd->gpuDescriptorHeaps[0] && cmd->gpuDescriptorHeaps[1]) {
+        ID3D12DescriptorHeap *heaps[2] = {cmd->gpuDescriptorHeaps[0]->handle,
+                                        cmd->gpuDescriptorHeaps[1]->handle};
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(cmd->graphicsCommandList, 2, heaps);
+    }
+    return ok;"""
+    ngx_new = """    // NGX changes descriptor heaps/root signatures. Restore SDL heaps and invalidate
+    // cached pipeline/descriptor table state so subsequent SDL passes rebind cleanly.
+    if (cmd->gpuDescriptorHeaps[0] && cmd->gpuDescriptorHeaps[1]) {
+        ID3D12DescriptorHeap *heaps[2] = {cmd->gpuDescriptorHeaps[0]->handle,
+                                        cmd->gpuDescriptorHeaps[1]->handle};
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(cmd->graphicsCommandList, 2, heaps);
+    }
+    cmd->currentGraphicsPipeline = NULL;
+    cmd->currentComputePipeline = NULL;
+    cmd->sgtSamplerTableHeap = NULL;
+    SDL_zeroa(cmd->sgtViewTables);
+    return ok;"""
+    if s.count(ngx_old) != 1:
+        raise RuntimeError("Unexpected SDL_SGT_RunD3D12Compute_v1 restore anchor")
+    s = s.replace(ngx_old, ngx_new, 1)
 
     p.write_text("// SGT D3D12 hardening v1\n" + s)
 

@@ -23,7 +23,7 @@ SamplerState linearSampler : register(s0, space0);
 SamplerState colorSampler : register(s1, space0);
 SamplerState depthSampler : register(s2, space0);
 
-RWStructuredBuffer<float4> stageIbl : register(u0, space1);
+RWByteAddressBuffer stageIbl : register(u0, space1);
 
 cbuffer IblParams : register(b0, space2)
 {
@@ -246,16 +246,20 @@ void main(uint3 tid : SV_GroupThreadID)
         {
             // Keep smooth temporal sky IBL when driving under bridges or past tall buildings.
             float effAlpha = liveValid > 0.05 ? alpha : (alpha * 0.15);
-            zenRgb = lerp(max(stageIbl[0].rgb, 0), zenRgb, effAlpha);
-            horRgb = lerp(max(stageIbl[1].rgb, 0), horRgb, effAlpha);
-            sunRgb = lerp(max(stageIbl[2].rgb, 0), sunRgb, effAlpha);
-            gndRgb = lerp(max(stageIbl[3].rgb, 0), gndRgb, effAlpha);
-            liveValid = lerp(saturate(stageIbl[2].a), liveValid, effAlpha);
+            float4 prev0 = asfloat(stageIbl.Load4(0u));
+            float4 prev1 = asfloat(stageIbl.Load4(16u));
+            float4 prev2 = asfloat(stageIbl.Load4(32u));
+            float4 prev3 = asfloat(stageIbl.Load4(48u));
+            zenRgb = lerp(max(prev0.rgb, 0), zenRgb, effAlpha);
+            horRgb = lerp(max(prev1.rgb, 0), horRgb, effAlpha);
+            sunRgb = lerp(max(prev2.rgb, 0), sunRgb, effAlpha);
+            gndRgb = lerp(max(prev3.rgb, 0), gndRgb, effAlpha);
+            liveValid = lerp(saturate(prev2.a), liveValid, effAlpha);
         }
 
-        stageIbl[0] = float4(zenRgb, iblLuma(zenRgb));
-        stageIbl[1] = float4(horRgb, iblLuma(horRgb));
-        stageIbl[2] = float4(sunRgb, liveValid);
-        stageIbl[3] = float4(gndRgb, sourceMode);
+        stageIbl.Store4(0u, asuint(float4(zenRgb, iblLuma(zenRgb))));
+        stageIbl.Store4(16u, asuint(float4(horRgb, iblLuma(horRgb))));
+        stageIbl.Store4(32u, asuint(float4(sunRgb, liveValid)));
+        stageIbl.Store4(48u, asuint(float4(gndRgb, sourceMode)));
     }
 }

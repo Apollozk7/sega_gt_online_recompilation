@@ -11,7 +11,7 @@ Texture2D<float> pointShadow : register(t7, space2);
 Texture2D<float4> aoVisibility : register(t8, space2);
 Texture2D<float4> ssgiBounce : register(t9, space2);
 Texture2D<float4> ssrSurface : register(t10, space2);
-StructuredBuffer<float4> stageIbl : register(t11, space2);
+ByteAddressBuffer stageIbl : register(t11, space2);
 SamplerState colorSampler : register(s0, space2);
 SamplerState aoSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
@@ -29,7 +29,7 @@ Texture2D<float> sceneDepth : register(t2, space2);
 Texture2D<float4> surfaces : register(t3, space2);
 Texture2D<float4> pbrSpec : register(t4, space2);
 Texture2D<float4> ssgiBounce : register(t5, space2);
-StructuredBuffer<float4> stageIbl : register(t6, space2);
+ByteAddressBuffer stageIbl : register(t6, space2);
 SamplerState colorSampler : register(s0, space2);
 SamplerState aoSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
@@ -219,37 +219,36 @@ float3 decodeOctNormal(float2 e)
     return normalize(v);
 }
 
-float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cascade, bool isParked, float ca, float sa, float pixelWorld)
+float sampleSunCascade(float3 worldPos, float3 worldNormal, float csmNdotL, int cascade, bool isParked, float ca, float sa, float pixelWorld)
 {
     float4 origin = sunOrigins[cascade];
     float4 depthRange = sunDepthRanges[cascade];
     float texel = sunRight.w;
     float worldTexel = 2.0 * texel / origin.w;
-    float slope = saturate(1.0 - max(NdotL, 0.0));
-    float3 sunToward = -sunForward.xyz;
-    // Blend bias direction smoothly from surface normal (NdotL > 0) to sun-toward (NdotL <= 0)
-    // so grazing and slightly back-tilted unlit rock facets never push behind their own shadow depth.
-    float sunAlign = smoothstep(-0.05, 0.25, NdotL);
-    float3 biasDir = normalize(lerp(sunToward, worldNormal, sunAlign));
-    float tanSlope = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(abs(NdotL), 0.16), 5.5);
+    float clampedNdotL = max(csmNdotL, 0.0);
+    float slope = saturate(1.0 - clampedNdotL);
+    float tanSlope = min(sqrt(max(1.0 - clampedNdotL * clampedNdotL, 0.0)) / max(clampedNdotL, 0.16), 5.5);
     float normalBias;
     float bias;
     if (cascade >= 2)
     {
         // Scale distant cascade bias with the active render pixel footprint (especially under
-        // upscalers like DLSS/FSR) and grazing slope so distant mountains never self-shadow or tremble.
-        float farStep = max(worldTexel, pixelWorld * 0.90);
-        normalBias = min(farStep * (2.6 + 4.8 * slope), cascade == 2 ? 1.8 : 4.2);
-        float pcfSlopeZ = farStep * (1.5 + 1.35 * tanSlope);
-        bias = max(0.00030, min(pcfSlopeZ, cascade == 2 ? 2.6 : 5.5) * depthRange.y);
+        // upscalers like DLSS/FSR) and grazing slope so distant mountains never self-shadow or flicker.
+        float farStep = max(worldTexel, pixelWorld * 0.75);
+        normalBias = min(farStep * (1.8 + 2.8 * slope), cascade == 2 ? 1.1 : 2.4);
+        float pcfSlopeZ = farStep * (1.1 + 1.05 * tanSlope);
+        bias = max(0.00025, min(pcfSlopeZ, cascade == 2 ? 1.5 : 3.2) * depthRange.y);
     }
     else
     {
-        normalBias = min(max(worldTexel * (1.8 + 3.2 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), 0.35);
-        float nearSlopeZ = worldTexel * (0.80 + 0.95 * tanSlope);
-        bias = max(isParked ? 0.00045 : 0.00018, min(nearSlopeZ, 0.45) * depthRange.y);
+        // Keep Cascade 0 tight for car/road contact, while scaling Cascade 1 with the render
+        // pixel footprint so mid-range hillsides stay bias-matched under DLSS/FSR upscaling.
+        float nearStep = (cascade == 1 && !isParked) ? max(worldTexel, pixelWorld * 0.55) : worldTexel;
+        normalBias = min(max(nearStep * (1.8 + 3.0 * slope), isParked ? (0.020 + 0.028 * slope) : 0.0), cascade == 1 ? 0.55 : 0.35);
+        float nearSlopeZ = nearStep * (0.80 + 0.95 * tanSlope);
+        bias = max(isParked ? 0.00045 : 0.00018, min(nearSlopeZ, cascade == 1 ? 0.85 : 0.45) * depthRange.y);
     }
-    float3 biasedPos = worldPos + biasDir * normalBias;
+    float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - origin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * origin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - depthRange.x) * depthRange.y;
@@ -257,6 +256,11 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
         return 1.0;
 
     float reference = depth - bias;
+    // Receiver-plane depth gradient in shadow UV space so PCF/PCSS taps stay on the receiver
+    // triangle's own plane instead of self-shadowing across steep grazing slopes.
+    float2 rpSlope = float2(dot(worldNormal, sunRight.xyz), -dot(worldNormal, sunUp.xyz))
+                   * (2.0 * depthRange.y / (origin.w * max(clampedNdotL, 0.14)));
+    float maxRpOffset = bias * 4.0;
     float angularRadius = sunUp.w;
     float halfTexel = 0.5 * texel;
     float maxTexel = 1.0 - halfTexel;
@@ -271,8 +275,10 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
         float vis = 0.0;
         [unroll] for (int j = 0; j < 4; ++j)
         {
-            float2 q = clamp(uv + rotVogel(kVogel8[j * 2], ca, sa) * farRadius, halfTexel, maxTexel);
-            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
+            float2 tapDelta = rotVogel(kVogel8[j * 2], ca, sa) * farRadius;
+            float2 q = clamp(uv + tapDelta, halfTexel, maxTexel);
+            float tapRef = clamp(reference + clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset), 0.0, 1.0);
+            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), tapRef);
         }
         return vis * 0.25;
     }
@@ -280,7 +286,8 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
     float atlasSize = 2.0 / texel;
     float2 atlasDim = float2(atlasSize, atlasSize);
     int2 atlasMax = int2(int(atlasSize + 0.5) - 1, int(atlasSize + 0.5) - 1);
-    float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.08, texel * 1.5, 8.0 * texel);
+    float grazingTighten = cascade == 1 ? lerp(1.0, 0.35, slope * slope) : lerp(1.0, 0.55, slope * slope);
+    float searchRadius = clamp(angularRadius * (1.0 / max(depthRange.y, 1e-4)) * origin.w * 0.08 * grazingTighten, texel * 1.2, 8.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
     float maxBlocker = 0.0;
@@ -294,13 +301,17 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
     }
     [unroll] for (int i = 0; i < 4; ++i)
     {
-        float2 q = clamp(uv + rotVogel(kVogel8[i * 2 + 1], ca, sa) * searchRadius, halfTexel, maxTexel);
+        float2 tapDelta = rotVogel(kVogel8[i * 2 + 1], ca, sa) * searchRadius;
+        float2 q = clamp(uv + tapDelta, halfTexel, maxTexel);
         int2 px = min(int2(sunAtlasUV(q, cascade) * atlasDim), atlasMax);
         float tap = sunShadow.Load(int3(px, 0));
-        if (tap < reference)
+        float rpOff = clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset);
+        float tapRef = clamp(reference + rpOff, 0.0, 1.0);
+        if (tap < tapRef)
         {
-            blockerDepth += tap;
-            maxBlocker = max(maxBlocker, tap);
+            float adjTap = tap - rpOff;
+            blockerDepth += adjTap;
+            maxBlocker = max(maxBlocker, adjTap);
             blockers += 1.0;
         }
     }
@@ -315,7 +326,7 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
     float avgBlocker = blockerDepth / blockers;
     float blockerRamp = smoothstep(0.0, 0.30, blockers * 0.2);
     float separation = max(0.0, (depth - avgBlocker) / depthRange.y);
-    float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp, 0.75 * texel, 10.0 * texel);
+    float radius = clamp(separation * angularRadius * origin.w * 0.55 * blockerRamp * grazingTighten, 0.75 * texel, 10.0 * texel);
     if (blockers >= 5.0 && maxBlocker < reference - bias * 2.0 && radius <= searchRadius * 0.65)
         return 0.0;
     float vis = 0.0;
@@ -323,29 +334,31 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float NdotL, int cas
     {
         [unroll] for (int j = 0; j < 8; ++j)
         {
-            float2 q = clamp(uv + rotVogel(kVogel8[j], ca, sa) * radius, halfTexel, maxTexel);
-            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
+            float2 tapDelta = rotVogel(kVogel8[j], ca, sa) * radius;
+            float2 q = clamp(uv + tapDelta, halfTexel, maxTexel);
+            float tapRef = clamp(reference + clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset), 0.0, 1.0);
+            vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), tapRef);
         }
         return vis * 0.125;
     }
     [unroll] for (int j = 0; j < 6; ++j)
     {
-        float2 q = clamp(uv + rotVogel(kVogel6[j], ca, sa) * radius, halfTexel, maxTexel);
-        vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), reference);
+        float2 tapDelta = rotVogel(kVogel6[j], ca, sa) * radius;
+        float2 q = clamp(uv + tapDelta, halfTexel, maxTexel);
+        float tapRef = clamp(reference + clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset), 0.0, 1.0);
+        vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), tapRef);
     }
     return vis * (1.0 / 6.0);
 }
 
-float samplePlayerShadow(float3 worldPos, float3 worldNormal, float NdotL, float ca, float sa)
+float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, float ca, float sa)
 {
     if (playerDepthRange.w <= 0.0) return 1.0;
     float texel = playerDepthRange.z;
     float worldTexel = 2.0 * texel / playerOrigin.w;
-    float slope = saturate(1.0 - max(NdotL, 0.0));
-    float3 sunToward = -sunForward.xyz;
-    float3 biasDir = normalize(lerp(sunToward, worldNormal, smoothstep(-0.05, 0.25, NdotL)));
+    float slope = saturate(1.0 - max(csmNdotL, 0.0));
     float normalBias = min(worldTexel * (1.4 + 2.8 * slope), 0.12);
-    float3 biasedPos = worldPos + biasDir * normalBias;
+    float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - playerOrigin.xyz;
     float2 uv = float2(dot(rel, sunRight.xyz), -dot(rel, sunUp.xyz)) * playerOrigin.w * 0.5 + 0.5;
     float depth = (dot(rel, sunForward.xyz) - playerDepthRange.x) * playerDepthRange.y;
@@ -755,12 +768,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
         float3 L_view = dot(sunLightView.xyz, sunLightView.xyz) > 1e-4 ? normalize(sunLightView.xyz) : float3(0, 1, 0);
         float NdotL = dot(N, L_view);
+        float csmNdotL = dot(worldNormal, -sunForward.xyz);
         float litFacing = hasDir ? smoothstep(0.0, 0.16, NdotL) : 0.0;
-        // Lit surfaces (cars, lit props) already fall to ambient at NdotL <= 0 via dynamic dot(N, L),
-        // so cast shadows fade across the terminator. Unlit baked course terrain (mountains, cliffs,
-        // walls) has no dynamic dot(N, L) darkening: gating cast CSM shadows by NdotL punches bright
-        // lit triangles through shadows whenever faceted rock geometry tilts past NdotL = 0.
-        float dirFacing = isLitSmooth ? litFacing : (hasDir ? 1.0 : 0.0);
+        // Unlit baked course terrain (hills, cliffs, banks) already carries smooth artist-baked
+        // Gouraud shading across low-poly triangles and only has flat reconstructed face normals.
+        // Back-facing and ultra-grazing facets (csmNdotL <= 0.02) receive no direct sunlight and
+        // would self-shadow behind their own hill crests into harsh flat-shaded dark polygons;
+        // fade cast shadows smoothly across the terminator while keeping flat roads (sun.y >= 0.12)
+        // near full strength even on low-sunset courses.
+        float unlitFacing = hasDir ? smoothstep(0.02, 0.14, csmNdotL) : 0.0;
+        float dirFacing = isLitSmooth ? litFacing : unlitFacing;
 
         float3 toPoint = pointLightPos.xyz - worldPos;
         float ptDist = length(toPoint);
@@ -797,7 +814,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 }
                 else
                 {
-                    float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, NdotL, ca, sa) : 1.0;
+                    float playerVis = hasPlayer ? samplePlayerShadow(worldPos, worldNormal, csmNdotL, ca, sa) : 1.0;
                     if (playerVis <= 0.001)
                     {
                         dirVis = 0.0;
@@ -827,7 +844,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                             }
                             if (chosen >= 0)
                             {
-                                csmVis = sampleSunCascade(worldPos, worldNormal, NdotL, chosen, isParked, ca, sa, pixelWorld);
+                                csmVis = sampleSunCascade(worldPos, worldNormal, csmNdotL, chosen, isParked, ca, sa, pixelWorld);
                                 float maxCoord = max(abs(chosenUV.x - 0.5), abs(chosenUV.y - 0.5)) * 2.0;
                                 float blend = smoothstep(0.82, 0.96, maxCoord);
                                 [branch] if (blend > 0.001)
@@ -838,7 +855,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                                         float2 nextUV;
                                         float nextDepth;
                                         if (sunCascadeCoords(worldPos, chosen + 1, nextUV, nextDepth))
-                                            vNext = sampleSunCascade(worldPos, worldNormal, NdotL, chosen + 1, isParked, ca, sa, pixelWorld);
+                                            vNext = sampleSunCascade(worldPos, worldNormal, csmNdotL, chosen + 1, isParked, ca, sa, pixelWorld);
                                     }
                                     csmVis = lerp(csmVis, vNext, blend);
                                 }
@@ -928,10 +945,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float NoV = max(dot(N, V), 0.001);
             float3 R = reflect(-V, N);
 
-            float4 iblS0 = stageIbl[0];
-            float4 iblS1 = stageIbl[1];
-            float4 iblS3 = stageIbl[3];
-            uint iblFlags = uint(stageIbl[7].w + 0.5);
+            float4 iblS0 = asfloat(stageIbl.Load4(0u));
+            float4 iblS1 = asfloat(stageIbl.Load4(16u));
+            float4 iblS3 = asfloat(stageIbl.Load4(48u));
+            uint iblFlags = uint(asfloat(stageIbl.Load4(112u)).w + 0.5);
             float groundLuma = dot(max(iblS3.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
             float skyLuma = max(max(iblS0.a, 0.0), max(iblS1.a, 0.0));
             float hemiFloor = ((iblFlags & 1u) != 0u) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;

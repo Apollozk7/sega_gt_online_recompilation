@@ -57,7 +57,7 @@ struct StaticInput
 
 Output main(StaticInput packed, uint drawIndex : TEXCOORD5)
 {
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
     DrawVertex v = (DrawVertex)0;
     v.position = float4(packed.position, 1);
     if (arrayEnabled.z != 0)
@@ -92,7 +92,7 @@ Output main(PackedInput packed
     )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
 #endif
     DrawVertex v = (DrawVertex)0;
     v.position = float4(packed.position, 1);
@@ -110,7 +110,7 @@ Output main(DrawVertex v
     )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
 #endif
 #ifdef XBOX_PACKED_COLOR
     v.color = v.color.bgra;
@@ -311,7 +311,7 @@ Output main(DrawVertex v
                           dot(v.normal.xyz, inverseModel[2].xyz));
         float3 eye = float3(dot(p, model[0]), dot(p, model[1]), dot(p, model[2]));
         DrawTableEntry dt0 = dt;
-        dt = drawTable[drawIndex + 1];
+        dt = loadDrawTable(drawTable, drawIndex + 1);
         uint4 ro = arrayEnabled;
         if (ro.y != 0) n = normalize(n);
         float3 direction = reflect(ro.z != 0 ? float3(0,0,1) : normalize(eye), n);

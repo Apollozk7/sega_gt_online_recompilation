@@ -5,7 +5,7 @@ SamplerState colorSampler : register(s0, space2);
 SamplerState scatteringSampler : register(s1, space2);
 SamplerState depthSampler : register(s2, space2);
 #ifdef XBOX_SHAFTS
-StructuredBuffer<float4> stageIbl : register(t3, space2);
+ByteAddressBuffer stageIbl : register(t3, space2);
 #include "srgb.hlsli"
 #include "xbox_shafts.hlsli"
 #include "xbox_stage_ibl.hlsli"

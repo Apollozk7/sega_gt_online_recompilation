@@ -17,7 +17,7 @@
 // NOTE FOR AGENTS:
 //   Any shader that needs true sky/horizon/ground IBL or un-premultiplied stage
 //   sun data should bind `XboxGraphics::stage_ibl_buffer` as a read-only
-//   `StructuredBuffer<float4>` and include this header.
+//   `ByteAddressBuffer` and include this header.
 //
 //   Slot layout:
 //     [0] skyZenith        : rgb = linear upper sky (+Y),       a = linear sky luminance
@@ -50,17 +50,17 @@ struct StageIblData
     uint flags;
 };
 
-StageIblData loadStageIbl(StructuredBuffer<float4> buf)
+StageIblData loadStageIbl(ByteAddressBuffer buf)
 {
     StageIblData d;
-    float4 s0 = buf[0];
-    float4 s1 = buf[1];
-    float4 s2 = buf[2];
-    float4 s3 = buf[3];
-    float4 s4 = buf[4];
-    float4 s5 = buf[5];
-    float4 s6 = buf[6];
-    float4 s7 = buf[7];
+    float4 s0 = asfloat(buf.Load4(0u));
+    float4 s1 = asfloat(buf.Load4(16u));
+    float4 s2 = asfloat(buf.Load4(32u));
+    float4 s3 = asfloat(buf.Load4(48u));
+    float4 s4 = asfloat(buf.Load4(64u));
+    float4 s5 = asfloat(buf.Load4(80u));
+    float4 s6 = asfloat(buf.Load4(96u));
+    float4 s7 = asfloat(buf.Load4(112u));
     d.skyZenith = max(s0.rgb, 0);
     d.skyLuma = max(s0.a, 0);
     d.skyHorizon = max(s1.rgb, 0);

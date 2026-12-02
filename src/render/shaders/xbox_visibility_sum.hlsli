@@ -6,7 +6,7 @@ uint2 addCounts(uint2 a, uint2 b)
 }
 
 groupshared uint2 lanes[64];
-RWStructuredBuffer<uint2> totals : register(u0, space1);
+RWByteAddressBuffer totals : register(u0, space1);
 
 void storeGroupTotal(uint lane, uint index, uint2 count)
 {
@@ -17,5 +17,5 @@ void storeGroupTotal(uint lane, uint index, uint2 count)
         if (lane < stride) lanes[lane] = addCounts(lanes[lane], lanes[lane + stride]);
         GroupMemoryBarrierWithGroupSync();
     }
-    if (lane == 0) totals[index] = lanes[0];
+    if (lane == 0) totals.Store2(index * 8u, lanes[0]);
 }

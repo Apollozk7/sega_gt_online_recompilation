@@ -159,6 +159,10 @@ __declspec(dllexport) bool SDLCALL SDL_SGT_RunD3D12FrameGenPrepare_v1(
                                           cmd->gpuDescriptorHeaps[1]->handle};
         ID3D12GraphicsCommandList_SetDescriptorHeaps(cmd->graphicsCommandList, 2, heaps);
     }
+    cmd->currentGraphicsPipeline = NULL;
+    cmd->currentComputePipeline = NULL;
+    cmd->sgtSamplerTableHeap = NULL;
+    SDL_zeroa(cmd->sgtViewTables);
     return ok;
 }
 

@@ -5,30 +5,44 @@ struct Light
     float4 ambient, diffuse, specular, direction, halfVector, position, attenuation;
 };
 
+Light loadLight(ByteAddressBuffer buf, uint idx)
+{
+    uint b = idx * 112u;
+    Light l;
+    l.ambient = asfloat(buf.Load4(b + 0u));
+    l.diffuse = asfloat(buf.Load4(b + 16u));
+    l.specular = asfloat(buf.Load4(b + 32u));
+    l.direction = asfloat(buf.Load4(b + 48u));
+    l.halfVector = asfloat(buf.Load4(b + 64u));
+    l.position = asfloat(buf.Load4(b + 80u));
+    l.attenuation = asfloat(buf.Load4(b + 96u));
+    return l;
+}
+
 #ifdef XBOX_TEXTURE_TABLE
 #include "xbox_draw_table.hlsli"
 #ifdef XBOX_TRACK_LIGHTING
-StructuredBuffer<DrawTableEntry> drawTable : register(t16, space2);
-StructuredBuffer<Light> drawLights : register(t17, space2);
-StructuredBuffer<float4> stageIbl : register(t18, space2);
+ByteAddressBuffer drawTable : register(t16, space2);
+ByteAddressBuffer drawLights : register(t17, space2);
+ByteAddressBuffer stageIbl : register(t18, space2);
 #include "xbox_stage_ibl.hlsli"
 #define XBOX_STAGE_IBL_BOUND
 #else
-StructuredBuffer<DrawTableEntry> drawTable : register(t0, space0);
-StructuredBuffer<Light> drawLights : register(t1, space0);
+ByteAddressBuffer drawTable : register(t0, space0);
+ByteAddressBuffer drawLights : register(t1, space0);
 #endif
 static DrawTableEntry dt;
 #define XBOX_DT_BOUND
 #elif defined(XBOX_REFLECTION_TABLE)
 #include "xbox_draw_table.hlsli"
 #ifdef XBOX_REFLECTION_MASK
-StructuredBuffer<DrawTableEntry> drawTable : register(t4, space2);
-StructuredBuffer<Light> drawLights : register(t5, space2);
-StructuredBuffer<float4> stageIbl : register(t6, space2);
+ByteAddressBuffer drawTable : register(t4, space2);
+ByteAddressBuffer drawLights : register(t5, space2);
+ByteAddressBuffer stageIbl : register(t6, space2);
 #else
-StructuredBuffer<DrawTableEntry> drawTable : register(t3, space2);
-StructuredBuffer<Light> drawLights : register(t4, space2);
-StructuredBuffer<float4> stageIbl : register(t5, space2);
+ByteAddressBuffer drawTable : register(t3, space2);
+ByteAddressBuffer drawLights : register(t4, space2);
+ByteAddressBuffer stageIbl : register(t5, space2);
 #endif
 #include "xbox_stage_ibl.hlsli"
 #define XBOX_STAGE_IBL_BOUND
@@ -66,7 +80,7 @@ static DrawTableEntry dt2;
 #define prevUVRow1 dt.prevUVRow1
 #define prevWRow dt.prevWRow
 #define motionJitter dt.motionJitter
-#define DRAW_LIGHT(i) drawLights[dt.drawMeta.y + (i)]
+#define DRAW_LIGHT(i) loadLight(drawLights, dt.drawMeta.y + (i))
 #else
 #ifdef XBOX_TRACK_LIGHTING
 cbuffer DrawConstants : register(b1, space3)

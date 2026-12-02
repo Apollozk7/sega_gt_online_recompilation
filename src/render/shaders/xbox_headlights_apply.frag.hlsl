@@ -6,7 +6,7 @@ Texture2D<float> sceneDepth : register(t1, space2);
 Texture2D<float4> surfaces : register(t2, space2);
 Texture2D<float> headlightShadow : register(t3, space2);
 Texture2D<float4> pbrSpec : register(t4, space2);
-StructuredBuffer<float4> stageIbl : register(t5, space2);
+ByteAddressBuffer stageIbl : register(t5, space2);
 
 SamplerState sceneSampler : register(s0, space2);
 SamplerState depthSampler : register(s1, space2);

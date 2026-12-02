@@ -147,7 +147,7 @@ SamplerState sampler2 : register(s2, space2);
 #ifdef XBOX_TEXTURE_TABLE
 #ifndef XBOX_TRACK_LIGHTING
 #include "xbox_draw_table.hlsli"
-StructuredBuffer<DrawTableEntry> drawTable : register(t16, space2);
+ByteAddressBuffer drawTable : register(t16, space2);
 static DrawTableEntry dt;
 #endif
 #define alphaTest dt.alphaTest
@@ -798,11 +798,11 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
             )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = drawTable[drawIndex];
-    dt2 = drawTable[drawIndex + 1];
+    dt = loadDrawTable(drawTable, drawIndex);
+    dt2 = loadDrawTable(drawTable, drawIndex + 1);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #endif
     PbrSpecOutput output;
@@ -838,11 +838,11 @@ ColorVelocityOutput main(float4 position : SV_Position, float4 color : COLOR0, f
             )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = drawTable[drawIndex];
-    dt2 = drawTable[drawIndex + 1];
+    dt = loadDrawTable(drawTable, drawIndex);
+    dt2 = loadDrawTable(drawTable, drawIndex + 1);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #endif
     ColorVelocityOutput output;
@@ -871,11 +871,11 @@ float4 main(float4 position : SV_Position, float4 color : COLOR0, float3 uvq : T
             ) : SV_Target0
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = drawTable[drawIndex];
+    dt = loadDrawTable(drawTable, drawIndex);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = drawTable[drawIndex];
-    dt2 = drawTable[drawIndex + 1];
+    dt = loadDrawTable(drawTable, drawIndex);
+    dt2 = loadDrawTable(drawTable, drawIndex + 1);
     if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
 #endif
     return shade(position, color, uvq, env1, env2, secondaryColor, maskUV, fogFactor,

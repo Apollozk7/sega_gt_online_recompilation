@@ -854,7 +854,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
             const auto pitch = (row + 255) & ~255u;
             footprints[i].offset = (upload_bytes + 511) & ~511u;
             footprints[i].pixels_per_row = pitch / element_bytes * block_width;
-            upload_bytes = footprints[i].offset + pitch * ((h + block_width - 1) / block_width);
+            upload_bytes = footprints[i].offset + pitch * ((h + block_width - 1) / block_width) * depth;
         }
     }
     if (upload_bytes > texture_upload_capacity)
