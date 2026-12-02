@@ -3465,10 +3465,14 @@ SDL_GPUTexture* XboxGraphics::apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GP
     const float sy = std::copysign(1.f, m[5]);
     const float sz = std::copysign(1.f, m[11]);
     const bool ssr_jittered = jitter_frame == guest_frame && temporal && temporal->active();
+    const float vp_ndc_x = (current_size_scale[0] > 0.f && std::abs(current_viewport_offset[0]) < 4.f)
+        ? (2.f * current_viewport_offset[0] / current_size_scale[0]) : 0.f;
+    const float vp_ndc_y = (current_size_scale[1] > 0.f && std::abs(current_viewport_offset[1]) < 4.f)
+        ? (-2.f * current_viewport_offset[1] / current_size_scale[1]) : 0.f;
     const std::array<float, 4> focal{
         std::abs(m[0] / m[11]), std::abs(m[5] / m[11]),
-        m[8] / m[11] + (ssr_jittered ? current_jitter_ndc[0] : 0.f),
-        m[9] / m[11] + (ssr_jittered ? current_jitter_ndc[1] : 0.f)};
+        m[8] / m[11] + (ssr_jittered ? current_jitter_ndc[0] : 0.f) + vp_ndc_x,
+        m[9] / m[11] + (ssr_jittered ? current_jitter_ndc[1] : 0.f) + vp_ndc_y};
     const unsigned flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
                            (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u);
     constexpr float kNearZ = 0.1f;
@@ -4334,6 +4338,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         const float jy_ndc = scene_jittered ? current_jitter_ndc[1] : 0.f;
         const float old_jx_ndc = scene_jittered ? previous_jitter_ndc[0] : 0.f;
         const float old_jy_ndc = scene_jittered ? previous_jitter_ndc[1] : 0.f;
+        // Account for Xbox NV2A viewport pixel-center offset (e.g. +0.53125 in 640x576)
+        // applied in the vertex shader so depth-reconstructed eye/world positions align
+        // exactly with world-space shadow maps and reflections.
+        const float vp_ndc_x = (current_size_scale[0] > 0.f && std::abs(current_viewport_offset[0]) < 4.f)
+            ? (2.f * current_viewport_offset[0] / current_size_scale[0]) : 0.f;
+        const float vp_ndc_y = (current_size_scale[1] > 0.f && std::abs(current_viewport_offset[1]) < 4.f)
+            ? (-2.f * current_viewport_offset[1] / current_size_scale[1]) : 0.f;
+        const float focal_jx = jx_ndc + vp_ndc_x;
+        const float focal_jy = jy_ndc + vp_ndc_y;
         const bool camera_static = camera_continuous && !camera_moved;
         if (filter == &ao_temporal || filter == &ssgi_temporal)
         {
@@ -4357,7 +4370,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ao_apply || filter == &ssgi_apply)
         {
             const auto& m = current_camera.projection;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const auto axis = [](const RaceCamera& camera, unsigned col) -> std::array<float, 3> {
                 const float diagonal = camera.projection[col == 0 ? 0 : col == 1 ? 5 : 11];
                 const float sign = std::copysign(1.f, diagonal);
@@ -4407,7 +4420,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ssgi_trace)
         {
             const auto& m = current_camera.projection;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
                 pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             std::array<float, 4> mirror_rect{0, 0, 0, 0};
@@ -4427,7 +4440,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const auto& m = current_camera.projection;
             const auto& inv = current_inv_view;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const float sx = std::copysign(1.f, m[0]);
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);
@@ -4482,7 +4495,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const auto& m = current_camera.projection;
             const auto& inv = current_inv_view;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const float sx = std::copysign(1.f, m[0]);
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);
@@ -4550,7 +4563,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ssr_apply)
         {
             const auto& m = current_camera.projection;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11], m[9] / m[11]};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + vp_ndc_x, m[9] / m[11] + vp_ndc_y};
             const unsigned ssr_flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
                                        (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u);
             const std::array<float, 4> constants[]{
@@ -4565,7 +4578,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (filter == &ao_geometry)
         {
             const auto& m = current_camera.projection;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const std::array<float, 4> texel{1.f / ao_w, 1.f / ao_h, 0, 0};
             const bool ssr_surface_valid = use_pbr && ssr_surface_target && ssr_surface_source == source &&
                 ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
@@ -4579,7 +4592,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else if (ao_surface || filter == &ssgi_resolve || filter == &ao_resolve)
         {
             const auto& m = current_camera.projection;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const std::array<float, 4> texel{1.f / ao_w, 1.f / ao_h, 0, 0};
             std::array<std::array<float, 4>, 3> constants;
             if (filter == &ssgi_resolve)
@@ -4595,7 +4608,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const auto& m = current_camera.projection;
             const auto& inv = current_inv_view;
-            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + jx_ndc, m[9] / m[11] + jy_ndc};
+            const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
             const float sx = std::copysign(1.f, m[0]);
             const float sy = std::copysign(1.f, m[5]);
             const float sz = std::copysign(1.f, m[11]);

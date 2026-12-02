@@ -1257,6 +1257,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     std::array<float, 16> draw_composite = composite_matrix;
     bool interp_rev_z_built_from_mv = false;
     float interp_rev_z_m10 = 0.f, interp_rev_z_m11 = 0.f, interp_rev_z_m14 = 0.f;
+    float interp_rev_z_w_scale = 1.f;
     float interp_rev_z_dscale = 1.f;
     if (fixed)
     {
@@ -1266,7 +1267,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             interp_rev_z_dscale = depth_clip[1];
             bool built_from_mv = false;
             const uint32_t dev = cpu.rd32(0x214f88);
-            if (dev && depth_clip[0] == 0.f)
+            if (dev && viewport_offset[2] == 0.f)
             {
                 const uint32_t proj = dev + 0xca0;
                 const float m10 = cpu.rdf32(proj + 40);
@@ -1278,12 +1279,23 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     // Reconstruct reversed-Z row directly from model_view and projection in double
                     // precision so small near planes (e.g. 0.001 in garage/showroom W-buffer scenes)
                     // avoid catastrophic float32 cancellation inside composite_matrix.
-                    bool matches = true;
+                    // Xbox D3D8 W-buffer scenes also premultiply composite_matrix by a homogeneous
+                    // scale (e.g. 16.0 / zNear = 16000); recover that scale from row 3 so the
+                    // reconstructed Z row matches clip.w without float32 ULP cancellation.
+                    double w_num = 0.0, w_den = 0.0;
                     for (unsigned k = 0; k < 4; ++k)
                     {
-                        const double exp_w = double(m11) * double(model_view[0][8 + k]);
-                        const double exp_z = (double(m10) * double(model_view[0][8 + k]) +
-                                              double(m14) * double(model_view[0][12 + k])) * dscale;
+                        const double base_w = double(m11) * double(model_view[0][8 + k]);
+                        w_num += double(composite_matrix[12 + k]) * base_w;
+                        w_den += base_w * base_w;
+                    }
+                    const double w_scale = (w_den > 1e-12) ? (w_num / w_den) : 0.0;
+                    bool matches = w_scale > 1e-6 && std::isfinite(w_scale);
+                    for (unsigned k = 0; matches && k < 4; ++k)
+                    {
+                        const double exp_w = w_scale * double(m11) * double(model_view[0][8 + k]);
+                        const double exp_z = w_scale * (double(m10) * double(model_view[0][8 + k]) +
+                                                        double(m14) * double(model_view[0][12 + k])) * dscale;
                         const double tol_w = 1e-3 * (std::max)(1.0, std::abs(exp_w));
                         const double tol_z = 1e-3 * (std::max)(dscale, std::abs(exp_z));
                         if (std::abs(double(composite_matrix[12 + k]) - exp_w) > tol_w ||
@@ -1298,13 +1310,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         const double a_rev = double(m11) - double(m10);
                         const double b_rev = -double(m14);
                         for (unsigned k = 0; k < 4; ++k)
-                            draw_composite[8 + k] = float((a_rev * double(model_view[0][8 + k]) +
-                                                           b_rev * double(model_view[0][12 + k])) * dscale);
+                            draw_composite[8 + k] = float(w_scale * (a_rev * double(model_view[0][8 + k]) +
+                                                                     b_rev * double(model_view[0][12 + k])) * dscale);
                         built_from_mv = true;
                         interp_rev_z_built_from_mv = true;
                         interp_rev_z_m10 = m10;
                         interp_rev_z_m11 = m11;
                         interp_rev_z_m14 = m14;
+                        interp_rev_z_w_scale = float(w_scale);
                     }
                 }
             }
@@ -1377,6 +1390,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     bool interp_is_car = false;
     std::array<float, 16> interp_prev_mv{};
     std::array<float, 16> interp_prev_comp{};
+    if (full_3d)
+    {
+        current_viewport_offset = viewport_offset;
+        current_size_scale = {constants.size_scale[0], constants.size_scale[1]};
+    }
     if (full_3d && (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_ssr || interp_recording_active()))
     {
         const auto uv_rows_from_comp = [](const std::array<float, 16>& comp_t,
@@ -3550,6 +3568,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.proj_m10 = interp_rev_z_m10;
         op.proj_m11 = interp_rev_z_m11;
         op.proj_m14 = interp_rev_z_m14;
+        op.proj_w_scale = interp_rev_z_w_scale;
         op.has_mv_lighting = (fixed && lighting) || radial_fog || rec_refl_table || (unlit_pbr && rec_table);
         op.has_unlit_pbr = unlit_pbr && rec_table && !(fixed && lighting);
         op.want_velocity = capture_velocity;

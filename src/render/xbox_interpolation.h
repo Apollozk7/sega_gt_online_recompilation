@@ -203,6 +203,7 @@ struct XboxInterpDrawOp
     bool has_proj_z = false;
     float depth_scale = 1.0f;
     float proj_m10 = 0.0f, proj_m11 = 0.0f, proj_m14 = 0.0f;
+    float proj_w_scale = 1.0f;
     bool has_mv_lighting = false;
     bool has_unlit_pbr = false;
     bool want_velocity = false;

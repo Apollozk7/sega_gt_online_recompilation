@@ -2515,10 +2515,19 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                                     {
                                         const double a_rev = double(op.proj_m11) - double(op.proj_m10);
                                         const double b_rev = -double(op.proj_m14);
+                                        double w_num = 0.0, w_den = 0.0;
                                         for (unsigned k = 0; k < 4; ++k)
                                         {
-                                            interp_comp[8 + k] = float((a_rev * double(interp_mv[8 + k]) +
-                                                                        b_rev * double(interp_mv[12 + k])) * dscale);
+                                            const double base_w = double(op.proj_m11) * double(interp_mv[8 + k]);
+                                            w_num += double(interp_raw_comp[12 + k]) * base_w;
+                                            w_den += base_w * base_w;
+                                        }
+                                        const double w_est = (w_den > 1e-12) ? (w_num / w_den) : 0.0;
+                                        const double w_scale = (w_est > 1e-6 && std::isfinite(w_est)) ? w_est : double(op.proj_w_scale);
+                                        for (unsigned k = 0; k < 4; ++k)
+                                        {
+                                            interp_comp[8 + k] = float(w_scale * (a_rev * double(interp_mv[8 + k]) +
+                                                                                  b_rev * double(interp_mv[12 + k])) * dscale);
                                         }
                                     }
                                     else
