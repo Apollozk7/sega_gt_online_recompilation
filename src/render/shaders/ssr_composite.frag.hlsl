@@ -15,7 +15,7 @@ float3 encode(float3 x) { return encodeSRGBFastHdr(x); }
 float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 p=int2(position.xy);
-    float4 color=scene.Load(int3(p,0));
+    float4 color=scene.SampleLevel(s0,uv,0);
     uint mw,mh;
     material.GetDimensions(mw,mh);
     bool upscaled=(mw!=uint(dimensions.x+0.5) || mh!=uint(dimensions.y+0.5));

@@ -556,10 +556,10 @@ float3 gtaoMultiBounce(float vis, float3 albedo)
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 pixel = int2(position.xy);
-    float4 color = scene.Load(int3(pixel, 0));
+    float4 color = scene.SampleLevel(colorSampler, uv, 0);
 #ifdef XBOX_CONTACT_SHADOWS
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw)) return color;
-    float depth = sceneDepth.Load(int3(pixel, 0));
+    float depth = sceneDepth.SampleLevel(depthSampler, uv, 0);
     if (depth <= 0.0 || depth >= 1.0) return color;
     float eyeZ = abs((clipZW.z - depth * clipZW.w) / (depth * clipZW.y - clipZW.x));
 
@@ -770,7 +770,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool isLitSmooth = false;
     if (hasSsrSurface)
     {
-        float4 smoothSurf = ssrSurface.Load(int3(pixel, 0));
+        float4 smoothSurf = ssrSurface.SampleLevel(ssrSurfaceSampler, uv, 0);
         if (smoothSurf.a > 0.001)
         {
             N = normalize(decodeOctNormal(smoothSurf.rg) * viewSign.xyz);
@@ -870,7 +870,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                         float csmVis = 1.0;
                         if (hasCSM)
                         {
-                            float renderH = max(options.z * options.w, 1.0);
+                            uint depthW, depthH;
+                            sceneDepth.GetDimensions(depthW, depthH);
+                            float renderH = min(float(depthH), max(options.z * options.w, 1.0));
                             float pixelWorld = (2.0 * eyeZ) / max(focalOffset.y * renderH, 1.0);
                             int chosen = -1;
                             float2 chosenUV = 0.0;
@@ -986,7 +988,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (!hasShadow && !hasAo && !hasSsgi) return color;
 
     float3 linColor = decodeSRGBFastHdr(color.rgb);
-    float4 specBuf = hasPbrSpec ? pbrSpec.Load(int3(pixel, 0)) : float4(0, 0, 0, 0);
+    float4 specBuf = hasPbrSpec ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
 
     // Apply shadows.

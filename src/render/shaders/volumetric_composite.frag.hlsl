@@ -26,10 +26,14 @@ float3 encode(float3 x) { return encodeSRGBFast(x); }
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 pixel = int2(position.xy);
+#ifdef XBOX_SHAFTS
+    float4 color = sceneColor.SampleLevel(colorSampler, uv, 0);
+#else
     float4 color = sceneColor.Load(int3(pixel, 0));
+#endif
 #ifdef XBOX_SHAFTS
     if (inShaftMirror(uv)) return color;
-    float rawDepth = sceneDepth.Load(int3(pixel, 0));
+    float rawDepth = sceneDepth.SampleLevel(depthSampler, uv, 0);
     float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
     float zLinear = shaftLinearDepth(rawDepth);
     float z = min(zLinear, maxRange);
