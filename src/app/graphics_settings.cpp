@@ -41,6 +41,7 @@ constexpr GameplayFlag qol_flags[]{
     {"shop_car_comparison", &GameplaySettings::shop_car_comparison},
     {"garage_sorting_favourites", &GameplaySettings::garage_sorting_favourites},
     {"quick_race_retry", &GameplaySettings::quick_race_retry},
+    {"custom_single_race_opponents", &GameplaySettings::custom_single_race_opponents},
     {"remember_menu_selections", &GameplaySettings::remember_menu_selections},
     {"ps5_controller_prompts", &GameplaySettings::ps5_controller_prompts},
     {"showroom_inspection_controls", &GameplaySettings::showroom_inspection_controls},

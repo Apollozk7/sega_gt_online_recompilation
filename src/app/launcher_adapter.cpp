@@ -88,6 +88,7 @@ const Presentation presentation[]{
     {"game", "enable_unused_cars", gameplay_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "enable_online_prize_cars", gameplay_section, L"Online prize cars", "Unlock 9 Xbox Live prize cars in their retail shops"},
     {"game", "quick_race_retry", gameplay_section, L"Quick retry", "Retry offline races from results"},
+    {"game", "custom_single_race_opponents", gameplay_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "driving_camera_orbit", gameplay_section, L"Camera orbit", "Look around with the right stick"},
     {"game", "hood_camera", gameplay_section, L"Hood camera", "Add hood view to camera cycle"},
     {"game", "modern_controls", gameplay_section, L"Modern controls", "GT7 gamepad layout (RT gas, LT brake/reverse)"},

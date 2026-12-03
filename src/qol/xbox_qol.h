@@ -130,6 +130,18 @@ private:
         bool goods_360 = false;
         bool garage_sort = false;
         bool remember_menus = false;
+        bool custom_single_race_opponents = false;
+    };
+
+    struct CustomRaceSlot
+    {
+        bool picked = false;
+        uint32_t car_id = 0;
+        uint32_t color = 0;
+        bool is_mt = false;
+        bool light_tuned = false;
+        bool is_garage = false;
+        std::array<uint8_t, 0x284> garage_data{};
     };
 
     SDL_Renderer* renderer = nullptr;
@@ -211,12 +223,18 @@ private:
     uint64_t retry_prompt_ms = 0;
     XboxQolOverlay overlay;
 
+    // Quick Battle Single Race custom opponents state (emulation thread).
+    bool custom_single_race_active = false;
+    uint32_t custom_single_race_slot1_car_sel = 0;
+    std::array<CustomRaceSlot, 6> custom_single_race_slots{};
+
     void ensure_maker_table(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
     void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
     void update_garage_hud(Cpu& c, uint32_t order_addr, uint32_t row_addr, bool is_dealer_sell);
     void update_showroom_camera(Cpu& c);
     void update_showroom_comparison(Cpu& c, uint32_t shop_obj);
+    void observe_custom_single_race(Cpu& c, std::ostream& log);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
     void refresh_overlay_locked(uint64_t now_ms);
 };

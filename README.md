@@ -53,6 +53,11 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 
 ![Toyota Celica 1600GT in motion showing depth-aware motion blur with curved radial wheel blur on both spinning wheels](docs/media/radial-wheel-motion-blur.png)
 
+#### Handpick Single Race Opponents
+*Optional Gameplay toggle (off by default) that turns Quick Battle Single Race into a 6-car grid picker — choose every AI opponent's car, paint color, Light Tuned setup, or Career Garage build with full tuning & cosmetics while driving Car 1 with AT/MT.*
+
+![Handpicking 6 cars for Quick Battle Single Race in the 6-car grid picker](docs/media/handpick-opponents.png)
+
 #### 11 Unreleased Cut Cars & Full Greek Localization
 | **11 Unreleased Cars Restored**<br>Optional *Unreleased & Unfinished* shop maker unlocking 11 cut original models left on the disc | **Full Greek Localization & 4× HD Fonts**<br>Complete Greek translation added alongside the 6 original European languages, rendered with crisp 4× re-rasterized fonts |
 | :---: | :---: |
@@ -106,6 +111,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Every game mode** | Full SEGA GT 2002 career (38 Official Events, 5 licenses, 29 makers, 148 showroom cars, My Garage, ending), Quick Battle (1–4P split-screen & Watch), Chronicle (66 stages), Gathering (30 challenges), Time Attack with ghosts, and Replay Studio |
 | **9 Xbox Live prize cars** | Originally locked behind discontinued Xbox Live competitions (Mustang GT Coupe Concept, Corvette C1, '69 Camaro Z28, Silvia Spec.R S15, Lancer Evo VIII GSR, Alfa Romeo 156 GTA, Mercedes-Benz SSK, Jaguar XKR, and Firebird Trans Am Ram Air) — now purchasable inside their original retail manufacturers by default (live toggle in the launcher) |
 | **11 unreleased cars** | Optional toggle unlocking 11 cut cars in the shop (`U` / `X` / `Square` from the manufacturer list → *Unreleased & unfinished*) |
+| **Handpick opponents** | Optional Gameplay toggle (off by default) turning Quick Battle Single Race into a 6-car grid picker — pick every AI opponent's model, paint color, Light Tuned setup, or Career Garage build with full tuning & cosmetics while driving Car 1 with AT/MT |
 | **Cameras** | Chassis-mounted hood camera added to the camera cycle plus smooth 360° right-stick exterior orbit |
 | **Showroom & garage** | Car showroom turntable, pause/rotate/zoom/hide-UI inspect controls, stock spec comparison, two-sided 360° Used Parts Shop goods previews, garage sorting & favourites, and idle UI auto-hide |
 | **Race & career QoL** | Live `km/h` ↔ `MPH` speedometer toggle (using the disc's original `mph` HUD sprite), quick race retry from results, adjustable AI difficulty (`Auto` or `1–5`), Skip Intro, 3-slot rotating save backups, Sega GT 2002 save import, and optional developer race cheats (`F9`/`F10`) |

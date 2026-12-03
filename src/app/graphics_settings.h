@@ -68,6 +68,7 @@ struct GameplaySettings
     bool shop_car_comparison = true;
     bool garage_sorting_favourites = true;
     bool quick_race_retry = true;
+    bool custom_single_race_opponents = false;
     bool remember_menu_selections = true;
     bool ps5_controller_prompts = true;
     bool showroom_inspection_controls = true;
