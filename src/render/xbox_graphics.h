@@ -1064,6 +1064,25 @@ class XboxGraphics
     std::map<uint32_t, SDL_GPUGraphicsPipeline*> shadow_depth_pipelines;
     std::vector<ShadowCasterDraw> shadow_casters;
     SDL_GPUTexture* shadow_casters_target = nullptr;
+    struct SplitShadowViewport
+    {
+        uint32_t slot = 0;
+        SDL_Rect clip{};
+        SDL_GPUTexture* color_target = nullptr;
+        SDL_GPUTexture* depth_target = nullptr;
+        RaceCamera camera{};
+        std::array<float, 16> inv_view{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        std::array<float, 4> depth_projection{};
+        std::array<float, 4> key_light{};
+        std::array<float, 4> sun_radiance{};
+        std::array<float, 4> viewport_offset{};
+        std::array<float, 2> size_scale{};
+        std::vector<ShadowCasterDraw> shadow_casters;
+    };
+    std::vector<SplitShadowViewport> split_shadow_viewports;
+    uint32_t last_split_stage_slot = 0;
+    std::array<std::array<float, sun_cascade_count>, 6> split_stable_cascade_radius{};
+    std::array<float, 6> split_stable_player_radius{};
     uint64_t car_lighting_frame = 0;
     FrameShadows frame_shadows{};
     std::array<float, sun_cascade_count> stable_cascade_radius{};

@@ -1015,7 +1015,13 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         if (race) exposure_cut_pending = true;
         return;
     }
-    if (old.view == camera.view && old.projection == camera.projection)
+    const auto nearly_equal_16 = [](const std::array<float, 16>& a, const std::array<float, 16>& b)
+    {
+        for (size_t i = 0; i < 16; ++i)
+            if (std::fabs(a[i] - b[i]) > 1e-6f) return false;
+        return true;
+    };
+    if (nearly_equal_16(old.view, camera.view) && nearly_equal_16(old.projection, camera.projection))
     {
         camera_continuous = true;
         previous_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -4136,10 +4142,24 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         update_stage_sky_ibl(source, depth_image->second.texture, race_depth, depth_image->second.projection, width, height);
         mark_pass("01_sky_ibl");
     }
+    bool has_split_shadows = false;
+    if (use_shadows && !shadows_ready)
+    {
+        for (const auto& vp : split_shadow_viewports)
+        {
+            if (vp.color_target == source && vp.depth_target && vp.camera.valid &&
+                vp.camera.projection[0] && vp.camera.projection[5] && vp.camera.projection[11] &&
+                (vp.key_light[3] > 0.f || (stage_lighting.valid && stage_lighting.local_light_count > 0)))
+            {
+                has_split_shadows = true;
+                break;
+            }
+        }
+    }
     const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
         depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
-    if (!reconstruct && !do_fg && !selection && !shafts && !check_depth && !blur && !do_dof && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
+    if (!reconstruct && !do_fg && !selection && !shafts && !check_depth && !blur && !do_dof && !ao && !shadows_ready && !has_split_shadows && !headlights_ready && !indirect && !resolve_ssr) return source;
     const bool render_csm_for_shafts = !shadows_ready && shafts && depth_image != scene_depths.end();
     frame_shadows = {};
     if (shadows_ready || render_csm_for_shafts)
@@ -4269,6 +4289,223 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         }
         return pool[0];
     };
+    if (has_split_shadows)
+    {
+        auto ensure_split_filter_pipeline = [&](SceneFilter& filter, const char* name, SDL_GPUTextureFormat fmt, unsigned samplers, unsigned storage)
+        {
+            if (filter.pipeline) return;
+            filter.pipeline = take_prewarmed_graphics(filter_pipeline_key(name, fmt, 1u));
+            if (filter.pipeline) return;
+            auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
+            auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, storage);
+            SDL_GPUColorTargetDescription color_desc{};
+            color_desc.format = fmt;
+            SDL_GPUGraphicsPipelineCreateInfo pipeline{};
+            pipeline.vertex_shader = vs.get();
+            pipeline.fragment_shader = fs.get();
+            pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            pipeline.target_info.color_target_descriptions = &color_desc;
+            pipeline.target_info.num_color_targets = 1u;
+            filter.pipeline = SDL_CreateGPUGraphicsPipeline(device, &pipeline);
+            if (!filter.pipeline) throw std::runtime_error(SDL_GetError());
+        };
+        ensure_split_filter_pipeline(ao_geometry, "xbox_ao_geometry", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 2u, 0u);
+        ensure_split_filter_pipeline(contact_apply, "xbox_contact_apply", rgba_target_format, 11u, 1u);
+        if (!ao_geometry.output || ao_geometry.width != ao_w || ao_geometry.height != ao_h)
+        {
+            if (ao_geometry.output) SDL_ReleaseGPUTexture(device, ao_geometry.output);
+            SDL_GPUTextureCreateInfo desc{};
+            desc.type = SDL_GPU_TEXTURETYPE_2D;
+            desc.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
+            desc.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+            desc.width = ao_geometry.width = ao_w;
+            desc.height = ao_geometry.height = ao_h;
+            desc.layer_count_or_depth = desc.num_levels = 1;
+            ao_geometry.output = SDL_CreateGPUTexture(device, &desc);
+            if (!ao_geometry.output) throw std::runtime_error(SDL_GetError());
+        }
+        auto* split_out = pick_color_pool(width, height, input, pre_ao_scene, source, nullptr);
+        {
+            auto* cmd = draw_commands();
+            auto* copy_pass = SDL_BeginGPUCopyPass(cmd);
+            if (!copy_pass) throw std::runtime_error(SDL_GetError());
+            SDL_GPUTextureLocation src_loc{};
+            src_loc.texture = input;
+            SDL_GPUTextureLocation dst_loc{};
+            dst_loc.texture = split_out;
+            SDL_CopyGPUTextureToTexture(copy_pass, &src_loc, &dst_loc, width, height, 1, false);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+        const RaceCamera saved_camera = current_camera;
+        const std::array<float, 16> saved_inv_view = current_inv_view;
+        std::vector<ShadowCasterDraw> saved_casters = std::move(shadow_casters);
+        SDL_GPUTexture* const saved_casters_target = shadow_casters_target;
+        const auto saved_cascade_radius = stable_cascade_radius;
+        const float saved_player_radius = stable_player_radius;
+        const FrameShadows saved_frame_shadows = frame_shadows;
+        bool any_split_applied = false;
+        ensure_stage_ibl_resources();
+        auto* const cmp_smp = ensure_shadow_compare_sampler();
+        for (auto& vp : split_shadow_viewports)
+        {
+            if (vp.color_target != source || !vp.depth_target || !vp.camera.valid ||
+                !vp.camera.projection[0] || !vp.camera.projection[5] || !vp.camera.projection[11])
+                continue;
+            if (vp.key_light[3] <= 0.f && !(stage_lighting.valid && stage_lighting.local_light_count > 0))
+                continue;
+            const unsigned slot_idx = (vp.slot >= 1u && vp.slot <= 6u) ? (vp.slot - 1u) : 0u;
+            current_camera = vp.camera;
+            current_inv_view = vp.inv_view;
+            shadow_casters = std::move(vp.shadow_casters);
+            shadow_casters_target = source;
+            stable_cascade_radius = split_stable_cascade_radius[slot_idx];
+            stable_player_radius = split_stable_player_radius[slot_idx];
+            const SceneDepth vp_depth{vp.depth_target, vp.depth_projection, false, vp.sun_radiance, vp.key_light};
+            render_shadow_maps(source, vp_depth, false, false);
+            split_stable_cascade_radius[slot_idx] = stable_cascade_radius;
+            split_stable_player_radius[slot_idx] = stable_player_radius;
+            vp.shadow_casters = std::move(shadow_casters);
+            if (!frame_shadows.has_csm && !frame_shadows.has_player && !frame_shadows.has_point)
+                continue;
+            const auto& m = vp.camera.projection;
+            const auto& inv = vp.inv_view;
+            const float vp_ndc_x = (vp.size_scale[0] > 0.f && std::abs(vp.viewport_offset[0]) < 4.f)
+                ? (2.f * vp.viewport_offset[0] / vp.size_scale[0]) : 0.f;
+            const float vp_ndc_y = (vp.size_scale[1] > 0.f && std::abs(vp.viewport_offset[1]) < 4.f)
+                ? (-2.f * vp.viewport_offset[1] / vp.size_scale[1]) : 0.f;
+            const float u0 = float(vp.clip.x) / float(orig_w);
+            const float su = float(vp.clip.w) / float(orig_w);
+            const float u1 = u0 + su;
+            const float v0 = float(vp.clip.y) / float(orig_h);
+            const float sv = float(vp.clip.h) / float(orig_h);
+            const float v1 = v0 + sv;
+            const std::array<float, 4> focal{
+                su * std::abs(m[0] / m[11]),
+                sv * std::abs(m[5] / m[11]),
+                (u0 + u1 - 1.f) + su * (m[8] / m[11] + vp_ndc_x),
+                (1.f - v0 - v1) + sv * (m[9] / m[11] + vp_ndc_y)};
+            const float sx = std::copysign(1.f, m[0]);
+            const float sy = std::copysign(1.f, m[5]);
+            const float sz = std::copysign(1.f, m[11]);
+            const auto scale_scissor = [&](unsigned tw, unsigned th) -> SDL_Rect
+            {
+                const int x0 = std::clamp(int(std::floor(u0 * float(tw))), 0, int(tw));
+                const int y0 = std::clamp(int(std::floor(v0 * float(th))), 0, int(th));
+                const int x1 = std::clamp(int(std::ceil(u1 * float(tw))), x0, int(tw));
+                const int y1 = std::clamp(int(std::ceil(v1 * float(th))), y0, int(th));
+                return {x0, y0, (std::max)(1, x1 - x0), (std::max)(1, y1 - y0)};
+            };
+            // 1) Reconstruct view-space normals and linear depth for this split viewport.
+            {
+                auto* cmd = draw_commands();
+                SDL_GPUColorTargetInfo target{};
+                target.texture = ao_geometry.output;
+                target.load_op = any_split_applied ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
+                target.store_op = SDL_GPU_STOREOP_STORE;
+                auto* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+                if (!pass) throw std::runtime_error(SDL_GetError());
+                const SDL_Rect sc = scale_scissor(ao_w, ao_h);
+                SDL_SetGPUScissor(pass, &sc);
+                SDL_BindGPUGraphicsPipeline(pass, ao_geometry.pipeline);
+                const SDL_GPUTextureSamplerBinding geom_inputs[]{
+                    {vp.depth_target, point_sampler()},
+                    {vp.depth_target, point_sampler()}};
+                SDL_BindGPUFragmentSamplers(pass, 0, geom_inputs, 2);
+                const std::array<std::array<float, 4>, 4> geom_constants{
+                    vp.depth_projection, focal, {1.f / float(ao_w), 1.f / float(ao_h), 0.f, 0.f}, {sx, sy, sz, 0.f}};
+                SDL_PushGPUFragmentUniformData(cmd, 0, geom_constants.data(), sizeof(geom_constants));
+                SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(pass);
+            }
+            // 2) Apply cascaded sun shadows + focal car shadow map scissored to this split viewport.
+            {
+                auto* cmd = draw_commands();
+                SDL_GPUColorTargetInfo target{};
+                target.texture = split_out;
+                target.load_op = SDL_GPU_LOADOP_LOAD;
+                target.store_op = SDL_GPU_STOREOP_STORE;
+                auto* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+                if (!pass) throw std::runtime_error(SDL_GetError());
+                const SDL_Rect sc = scale_scissor(width, height);
+                SDL_SetGPUScissor(pass, &sc);
+                SDL_BindGPUGraphicsPipeline(pass, contact_apply.pipeline);
+                auto* const csm_tex = sun_shadow_atlas ? sun_shadow_atlas : vp.depth_target;
+                auto* const player_tex = player_shadow_map ? player_shadow_map : vp.depth_target;
+                auto* const point_tex = point_shadow_atlas ? point_shadow_atlas : vp.depth_target;
+                const SDL_GPUTextureSamplerBinding composite[]{
+                    {input, point_sampler()},
+                    {vp.depth_target, point_sampler()},
+                    {vp.depth_target, point_sampler()},
+                    {ao_geometry.output, screen_sampler},
+                    {csm_tex, cmp_smp},
+                    {player_tex, cmp_smp},
+                    {ao_geometry.output, point_sampler()},
+                    {point_tex, cmp_smp},
+                    {ao_geometry.output, screen_sampler},
+                    {ao_geometry.output, screen_sampler},
+                    {ao_geometry.output, point_sampler()}};
+                SDL_BindGPUFragmentSamplers(pass, 0, composite, 11);
+                SDL_BindGPUFragmentStorageBuffers(pass, 0, &stage_ibl_buffer, 1);
+                const unsigned flags = (frame_shadows.has_csm ? 1u : 0u) |
+                                       (frame_shadows.has_player ? 2u : 0u) |
+                                       (frame_shadows.has_point ? 32u : 0u);
+                const auto axis = [](const RaceCamera& camera, unsigned col) -> std::array<float, 3> {
+                    const float diagonal = camera.projection[col == 0 ? 0 : col == 1 ? 5 : 11];
+                    const float sign = std::copysign(1.f, diagonal);
+                    return {camera.view[col] * sign, camera.view[col + 4] * sign, camera.view[col + 8] * sign};
+                };
+                const auto r_axis = axis(vp.camera, 0), u_axis = axis(vp.camera, 1), f_axis = axis(vp.camera, 2);
+                const auto& sun = vp.key_light;
+                const float sun_share = sun[3];
+                const std::array<float, 4> constants[]{
+                    {sun_share, float(ao_w), float(ao_h), float(width) / float(ao_w)},
+                    vp.depth_projection,
+                    focal,
+                    {sx, sy, sz, float(flags)},
+                    {sun[0] * sx, sun[1] * sy, sun[2] * sz, 0.f},
+                    {0.f, 0.f, 0.f, 0.f},
+                    {inv[0], inv[4], inv[8],  inv[12]},
+                    {inv[1], inv[5], inv[9],  inv[13]},
+                    {inv[2], inv[6], inv[10], inv[14]},
+                    frame_shadows.sun_right,
+                    frame_shadows.sun_up,
+                    frame_shadows.sun_forward,
+                    frame_shadows.sun_origins[0],
+                    frame_shadows.sun_origins[1],
+                    frame_shadows.sun_origins[2],
+                    frame_shadows.sun_origins[3],
+                    frame_shadows.sun_depth_ranges[0],
+                    frame_shadows.sun_depth_ranges[1],
+                    frame_shadows.sun_depth_ranges[2],
+                    frame_shadows.sun_depth_ranges[3],
+                    frame_shadows.player_origin,
+                    frame_shadows.player_depth_range,
+                    frame_shadows.point_pos,
+                    frame_shadows.point_color,
+                    frame_shadows.point_atten,
+                    frame_shadows.point_proj,
+                    {0.f, 0.f, 0.f, sun_share},
+                    {r_axis[1], u_axis[1], f_axis[1], sun_share},
+                    {sun[0] * sx, sun[1] * sy, sun[2] * sz, 0.f}};
+                SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
+                SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(pass);
+                any_split_applied = true;
+            }
+        }
+        current_camera = saved_camera;
+        current_inv_view = saved_inv_view;
+        shadow_casters = std::move(saved_casters);
+        shadow_casters_target = saved_casters_target;
+        stable_cascade_radius = saved_cascade_radius;
+        stable_player_radius = saved_player_radius;
+        frame_shadows = saved_frame_shadows;
+        if (any_split_applied)
+        {
+            input = split_out;
+            mark_pass("02_split_shadows");
+        }
+    }
     struct Pass { SceneFilter* filter; bool enabled; const char* name; std::array<float, 4> params; unsigned w, h; unsigned samplers = 1; unsigned storage = 0; };
     // Calibrate auto-exposure bounds per stage: allow pulling down overly bright daytime
     // tracks to eliminate the washed-out Xbox look while preserving night/dusk mood and studio depth.

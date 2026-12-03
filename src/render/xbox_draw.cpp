@@ -1406,7 +1406,102 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // draw of the frame so every 3D vertex shares the same subpixel offset and
     // per-pixel velocity history.
     const auto active_scene = cpu.rd32(0x51fc60);
-    const bool race_3d = is_course_scene(active_scene) && course_renderer_entered && !cpu.rd32(0x4e42f4);
+    const uint32_t split_slot = cpu.rd32(0x4e42f4);
+    const bool race_3d = is_course_scene(active_scene) && course_renderer_entered && !split_slot;
+    const bool split_race_3d = is_course_scene(active_scene) && course_renderer_entered &&
+        split_slot >= 1u && split_slot <= 6u && fixed && depth_target && !mirror_active &&
+        !count_visibility && !hud_overlay_pass && color_format == rgba_target_format &&
+        surface_clip.w >= 320 && surface_clip.h >= 200;
+    SplitShadowViewport* active_split_vp = nullptr;
+    if (use_shadows && split_race_3d)
+    {
+        for (auto& vp : split_shadow_viewports)
+        {
+            if (vp.slot == split_slot && vp.color_target == color_target && SDL_RectsEqual(&vp.clip, &surface_clip))
+            {
+                active_split_vp = &vp;
+                break;
+            }
+        }
+        if (!active_split_vp)
+        {
+            const uint32_t dev = cpu.rd32(0x214f88);
+            if (dev)
+            {
+                std::array<float, 16> view{}, proj{};
+                for (unsigned i = 0; i < 16; ++i)
+                {
+                    view[i] = cpu.rdf32(dev + 0xc60 + 4 * i);
+                    proj[i] = cpu.rdf32(dev + 0xca0 + 4 * i);
+                }
+                const float m10 = proj[10], m11 = proj[11], m14 = proj[14], m15 = proj[15];
+                const std::array<float, 4> clip_z_w = rev_z
+                    ? std::array<float, 4>{float(double(m11) - double(m10)), m11, float(double(m15) - double(m14)), m15}
+                    : std::array<float, 4>{m10, m11, m14, m15};
+                if (proj[0] && proj[5] && m11 && !m15)
+                {
+                    SplitShadowViewport vp{};
+                    vp.slot = split_slot;
+                    vp.clip = surface_clip;
+                    vp.color_target = color_target;
+                    vp.depth_target = depth_target;
+                    const uint32_t actor_idx = split_slot <= 2u ? (split_slot - 1u) : (split_slot - 3u);
+                    const uint32_t actor = cpu.rd32(0x4aad78u + actor_idx * 4u);
+                    vp.camera.view = view;
+                    vp.camera.projection = proj;
+                    vp.camera.tick_rate = cpu.rd32(0x4e4320);
+                    vp.camera.actor = actor;
+                    vp.camera.mode = actor ? cpu.rd32(actor + 0x770) : 0;
+                    vp.camera.slot = actor ? cpu.rd32(actor + 0x774) : 0;
+                    vp.camera.width = surface_clip.w;
+                    vp.camera.height = surface_clip.h;
+                    vp.camera.view_det = matrix_det3(view);
+                    vp.camera.valid = true;
+                    vp.depth_projection = clip_z_w;
+                    vp.viewport_offset = viewport_offset;
+                    vp.size_scale = {constants.size_scale[0], constants.size_scale[1]};
+                    using namespace DirectX;
+                    XMFLOAT4X4 vm(view.data());
+                    const auto inv_m = XMMatrixInverse(nullptr, XMLoadFloat4x4(&vm));
+                    if (!XMMatrixIsNaN(inv_m) && !XMMatrixIsInfinite(inv_m))
+                    {
+                        XMFLOAT4X4 inv_f;
+                        XMStoreFloat4x4(&inv_f, inv_m);
+                        std::memcpy(vp.inv_view.data(), &inv_f, sizeof(inv_f));
+                    }
+                    stage_lighting = read_xbox_stage_lighting(cpu, &vp.camera.view);
+                    const bool stage_changed = !stage_ibl_seeded || stage_lighting.scene_id != stage_ibl_last_scene ||
+                                               stage_lighting.course_id != stage_ibl_last_course;
+                    if (stage_changed)
+                    {
+                        active_stage_env_cube = nullptr;
+                        stage_ibl_last_scene = stage_lighting.scene_id;
+                        stage_ibl_last_course = stage_lighting.course_id;
+                    }
+                    upload_stage_lighting(stage_changed);
+                    last_split_stage_slot = split_slot;
+                    if (stage_lighting.valid)
+                    {
+                        const float shadow_scale = std::clamp(stage_lighting.shadow_strength / 0.7f, 0.55f, 1.15f) *
+                                                   (stage_lighting.is_night ? 0.55f : 1.0f);
+                        const float direct_weight = std::clamp(stage_lighting.direct_share * shadow_scale, 0.12f, 0.95f);
+                        vp.key_light = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], direct_weight};
+                        vp.sun_radiance = {stage_lighting.sun_diffuse[0], stage_lighting.sun_diffuse[1], stage_lighting.sun_diffuse[2], stage_lighting.sun_strength};
+                        last_course_key_light = vp.key_light;
+                        last_course_sun_radiance = vp.sun_radiance;
+                    }
+                    split_shadow_viewports.push_back(std::move(vp));
+                    active_split_vp = &split_shadow_viewports.back();
+                }
+            }
+        }
+        else if (last_split_stage_slot != split_slot)
+        {
+            stage_lighting = read_xbox_stage_lighting(cpu, &active_split_vp->camera.view);
+            upload_stage_lighting(false);
+            last_split_stage_slot = split_slot;
+        }
+    }
     const bool full_3d = fixed && depth_target && !mirror_active && !count_visibility && !hud_overlay_pass &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         color_format == rgba_target_format;
@@ -3837,17 +3932,19 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     if (use_shadows && fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active && !count_visibility &&
         !points && !projected_texture && !preview && !showroom_floor_pass && !translucent_particle && !emissive_only_material &&
-        !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 && (!blend.enable_blend || alpha_test))
+        ((!surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480) || active_split_vp != nullptr) &&
+        (!blend.enable_blend || alpha_test))
     {
         const uint32_t scene_id = cpu.rd32(0x51fc60);
         const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
         const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
             course_shadow_cache.has_baked_material(indexed_material);
         const auto& mv = model_view[0];
-        const float view_det = current_camera.valid ? current_camera.view_det : 1.f;
+        const float view_det = active_split_vp ? active_split_vp->camera.view_det
+            : (current_camera.valid ? current_camera.view_det : 1.f);
         if (!is_sky && !baked_static_course && count > 0 && matrix_det3(mv) * view_det > 0.f)
         {
-            if (shadow_casters_target != color_target)
+            if (!active_split_vp && shadow_casters_target != color_target)
             {
                 shadow_casters.clear();
                 shadow_casters_target = color_target;
@@ -3901,7 +3998,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 if (caster_ib == strip_index_buffer) caster.ib_generation = strip_index_generation;
             }
             caster.is_car = indexed_car;
-            caster.is_player_car = indexed_car && (scene_id == 0 || indexed_mesh.owner == 0);
+            uint32_t focal_car = 0u;
+            if (active_split_vp)
+            {
+                const uint32_t actor_idx = active_split_vp->slot <= 2u ? (active_split_vp->slot - 1u) : (active_split_vp->slot - 3u);
+                focal_car = active_split_vp->camera.actor ? cpu.rd32(active_split_vp->camera.actor + 0x1e0u) : actor_idx;
+            }
+            caster.is_player_car = indexed_car && (scene_id == 0 || indexed_mesh.owner == focal_car);
             caster.car_owner = indexed_car ? indexed_mesh.owner : UINT32_MAX;
             caster.model_view = mv;
             const bool slot0_is_2d = !material.diffuse && !material.projector_only &&
@@ -3957,7 +4060,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     caster.has_bounds = true;
                 }
             }
-            if (record_interp && interp_recorded_draw_index != UINT32_MAX)
+            if (active_split_vp)
+            {
+                active_split_vp->shadow_casters.push_back(caster);
+            }
+            else if (record_interp && interp_recorded_draw_index != UINT32_MAX)
             {
                 auto& rec = *interp.current;
                 auto& op = rec.draws[interp_recorded_draw_index];

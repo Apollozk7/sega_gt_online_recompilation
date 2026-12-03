@@ -60,12 +60,14 @@ float4 main(Input input) : SV_Target0
     float2 invFocal = 1.0 / projection.xy;
     float3 p = float3((input.uv * float2(2, -2) + float2(-1, 1) - cameraJitter.xy) * z * invFocal, z);
     float footprint = z * max(options.x * invFocal.x, options.y * invFocal.y);
-    float invPlaneDenom = 1.0 / max(footprint, max(0.008, min(projection.w * 0.05, z * 0.002)));
+    float invPlaneDenom = 1.0 / max(footprint * 1.5, max(0.015, min(projection.w * 0.05, z * 0.006)));
     float invDepthDenom = 1.0 / max(projection.w * 0.5, z * 0.02);
     float invScoreZ = 1.0 / max(z, 0.25);
     bool useBent = options.z != 0;
-    [unroll] for (int y = -1; y <= 1; ++y)[unroll] for (int x = -1; x <= 1; ++x)
+    [unroll] for (int y = -2; y <= 2; ++y)[unroll] for (int x = -2; x <= 2; ++x)
     {
+        if (abs(x) + abs(y) > 3)
+            continue;
         int2 q = center + int2(x, y);
         if (any(q < 0) || any(q >= size))
             continue;
@@ -75,8 +77,7 @@ float4 main(Input input) : SV_Target0
         float3 tapNormal = unpackNormal(tap.zw);
         float normalDot = saturate(dot(n, tapNormal));
         float nd2 = normalDot * normalDot;
-        float nd4 = nd2 * nd2;
-        float normalWeight = nd4 * nd4;
+        float normalWeight = nd2 * nd2 * nd2;
         // The selected texel lies within half a pixel of the block center.
         // Account for that footprint in the plane threshold, avoiding four
         // extra full-resolution depth reads per tap.
@@ -87,7 +88,7 @@ float4 main(Input input) : SV_Target0
         float depthDiff = abs(tap.y - z);
         float2 offset = (q * 2 + 1.0 - input.position.xy) * 0.5;
         float offsetSq = dot(offset, offset);
-        float weight = normalWeight * exp(-(planeDistance * invPlaneDenom + depthDiff * invDepthDenom + offsetSq * 0.18));
+        float weight = normalWeight * exp(-(planeDistance * invPlaneDenom + depthDiff * invDepthDenom + offsetSq * 0.14));
         float score = depthDiff * invScoreZ + (1.0 - normalDot) * 0.5 + offsetSq * 0.02;
         float3 tapBent = n;
         bool tapBentValid = false;

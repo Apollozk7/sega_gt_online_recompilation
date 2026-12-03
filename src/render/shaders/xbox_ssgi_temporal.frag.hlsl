@@ -73,10 +73,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 m1 = now.rgb, m2 = now.rgb * now.rgb;
     float cnt = 1.0;
     float curZTol = max(0.08, zNow * 0.045);
-    static const int2 kCross[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
-    [unroll] for (int i = 0; i < 4; ++i)
+    [unroll] for (int ny = -1; ny <= 1; ++ny)
+    [unroll] for (int nx = -1; nx <= 1; ++nx)
     {
-        int2 q = clamp(pixel + kCross[i], 0, size - 1);
+        if (nx == 0 && ny == 0) continue;
+        int2 q = clamp(pixel + int2(nx, ny), 0, size - 1);
         float4 gq = geometry.Load(int3(q, 0));
         if (gq.w >= 0.999999) continue;
         float zq = 1.0 / max(1.0 - gq.w, 1e-7);
@@ -91,17 +92,20 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 mean = cnt > 0.0 ? m1 / cnt : now.rgb;
     float3 sigma = cnt > 1.0 ? sqrt(max(m2 / cnt - mean * mean, 0.0)) : 0.0;
     float motionPx = length(motion.xy / options.xy);
-    float motionFactor = saturate(motionPx * 0.25);
+    float motionFactor = smoothstep(0.5, 24.0, motionPx);
     float3 staticPad = max(4.0 * sigma, 0.45);
-    float3 movingPad = max(2.0 * sigma, 0.04);
+    float3 movingPad = max(3.0 * sigma, 0.16);
     float3 pad = lerp(staticPad, movingPad, motionFactor);
     float3 lo = max(mean - pad, 0.0);
     float3 hi = mean + pad;
 
     float3 clamped = clamp(oldCol, lo, hi);
-    if (length(clamped - oldCol) > 0.10) oldCount = min(oldCount, 12.0);
-    float maxCount = lerp(256.0, 20.0, motionFactor);
+    float excess = length(clamped - oldCol);
+    float pull = smoothstep(0.03, 0.30, excess);
+    float3 effectiveOld = lerp(oldCol, clamped, lerp(0.15, 0.45, motionFactor) * pull);
+    oldCount = lerp(oldCount, min(oldCount, lerp(64.0, 24.0, motionFactor)), pull * 0.5);
+    float maxCount = lerp(256.0, 48.0, motionFactor);
     float newCount = min(oldCount + 1.0, maxCount);
-    float blend = (jitter.z > 0.5 && motionPx < 0.01 && oldCount >= 160.0 && length(clamped - oldCol) <= 0.01) ? 1.0 : (1.0 - 1.0 / newCount);
-    return float4(lerp(now.rgb, clamped, blend), newCount);
+    float blend = 1.0 - 1.0 / newCount;
+    return float4(lerp(now.rgb, effectiveOld, blend), newCount);
 }

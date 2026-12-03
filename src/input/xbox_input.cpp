@@ -1271,10 +1271,327 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
     }
 }
 
+namespace
+{
+bool readable_guest_span(XboxVirtualMemory& memory, uint32_t addr, uint32_t bytes)
+{
+    if (addr < 0x10000u || addr >= 0xf0000000u || uint64_t(addr) + bytes > 0xf0000000ull)
+        return false;
+    if (addr >= 0x80000000u && addr < 0x84000000u)
+    {
+        uint32_t checked = 0;
+        return uint64_t(addr) + bytes <= 0x84000000ull &&
+               memory.try_dma_address(addr - 0x80000000u, bytes, checked);
+    }
+    return true;
+}
+
+bool estimate_hood_mount_from_mesh(Cpu& cpu, XboxVirtualMemory& memory, uint32_t model_id,
+                                   float ride_height_y, float front_z, float near_z,
+                                   float& out_y, float& out_z, float& out_tilt)
+{
+    if (model_id >= 512u) return false;
+    const uint32_t lod_entry = model_id * 0xecu + 0x3e406cu;
+    if (!readable_guest_span(memory, lod_entry, 4u)) return false;
+    const uint32_t lod0_idx = cpu.rd32(lod_entry);
+    if (lod0_idx >= 0x8000u) return false;
+    const uint32_t slot_addr = 0x55d8f8u + lod0_idx * 8u;
+    if (!readable_guest_span(memory, slot_addr, 8u)) return false;
+    if ((cpu.rd8(slot_addr + 4u) & 7u) != 2u) return false;
+    const uint32_t model_ptr = cpu.rd32(slot_addr);
+    if (!model_ptr || !readable_guest_span(memory, model_ptr, 0x2cu)) return false;
+    const int32_t mat_count = static_cast<int32_t>(cpu.rd32(model_ptr + 0x24u));
+    const uint32_t mat_array = cpu.rd32(model_ptr + 0x28u);
+    if (mat_count <= 0 || mat_count > 512 || !mat_array ||
+        !readable_guest_span(memory, mat_array, uint32_t(mat_count) * 0xe8u))
+        return false;
+
+    // Sample the continuous upper envelope of opaque body triangles along Z in car chassis meters.
+    // FUN_00032910 renders car body models with S(0.1) * T(0, ride_height_y, 0) * (body + 0x100).
+    constexpr int k_bins = 64;
+    const float z_lo = -0.60f;
+    const float z_hi = std::clamp(front_z > 0.8f ? front_z + 0.35f : 2.80f, 1.80f, 3.20f);
+    const float inv_dz = float(k_bins) / (z_hi - z_lo);
+    std::array<float, k_bins> bin_top{};
+    std::array<float, k_bins> bin_roof{}; // excludes narrow |x|<0.05m centerline so roof whip antennas don't skew roof height
+    bin_top.fill(-1e9f);
+    bin_roof.fill(-1e9f);
+    float body_z_max = -1e9f;
+    unsigned tri_samples = 0;
+
+    auto record_point = [&](float cx, float cy, float cz)
+    {
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return;
+        if (std::abs(cx) > 1.5f || cy < 0.05f || cy > 2.2f || cz < -3.5f || cz > 3.5f) return;
+        if (std::abs(cx) <= 0.55f && cz > body_z_max) body_z_max = cz;
+        if (std::abs(cx) > 0.44f || cz < z_lo || cz >= z_hi) return;
+        const int b = std::clamp(int((cz - z_lo) * inv_dz), 0, k_bins - 1);
+        if (cy > bin_top[b]) bin_top[b] = cy;
+        if (std::abs(cx) >= 0.06f && cy > bin_roof[b]) bin_roof[b] = cy;
+        ++tri_samples;
+    };
+
+    auto sample_tri = [&](const std::array<float, 3>& a, const std::array<float, 3>& b, const std::array<float, 3>& c)
+    {
+        // Quick reject triangles completely outside the hood corridor.
+        if ((a[0] < -0.46f && b[0] < -0.46f && c[0] < -0.46f) ||
+            (a[0] >  0.46f && b[0] >  0.46f && c[0] >  0.46f))
+            return;
+        // Sample 4x4 barycentric grid across each triangle so large low-poly hood/roof faces
+        // populate every Z slice cleanly without gaps.
+        constexpr int k_steps = 4;
+        for (int i = 0; i <= k_steps; ++i)
+        {
+            for (int j = 0; j <= k_steps - i; ++j)
+            {
+                const float u = float(i) / float(k_steps);
+                const float v = float(j) / float(k_steps);
+                const float w = 1.f - u - v;
+                record_point(u * a[0] + v * b[0] + w * c[0],
+                             u * a[1] + v * b[1] + w * c[1],
+                             u * a[2] + v * b[2] + w * c[2]);
+            }
+        }
+    };
+
+    for (int32_t mi = 0; mi < mat_count; ++mi)
+    {
+        const uint32_t mat = mat_array + uint32_t(mi) * 0xe8u;
+        const uint32_t mat_flags = cpu.rd32(mat + 4u);
+        // Skip additive passes and translucent glass/decals (sorted pass without explicit alpha-test).
+        if (mat_flags & 0x400000u) continue;
+        if ((mat_flags & 0x7800u) == 0x0800u) continue;
+        if ((mat_flags & 0x40u) != 0u && (mat_flags & 0x10000u) == 0u) continue;
+
+        const int32_t mesh_count = static_cast<int32_t>(cpu.rd32(mat + 0x78u));
+        const uint32_t mesh_array = cpu.rd32(mat + 0x7cu);
+        if (mesh_count <= 0 || mesh_count > 256 || !mesh_array ||
+            !readable_guest_span(memory, mesh_array, uint32_t(mesh_count) * 0x48u))
+            continue;
+
+        for (int32_t ji = 0; ji < mesh_count; ++ji)
+        {
+            const uint32_t m = mesh_array + uint32_t(ji) * 0x48u;
+            if (cpu.rd32(m + 8u) == 0u) continue;
+            const uint32_t mflags = cpu.rd32(m);
+            const uint32_t topo_sel = mflags & 3u;
+            const uint32_t prim_count = cpu.rd32(m + 0x34u);
+            if (prim_count == 0u || prim_count > 65536u) continue;
+            const uint32_t index_count = (topo_sel == 2u) ? (prim_count * 3u) : (prim_count + 2u);
+            const bool alternate = (cpu.rd32(m + 0x14u) == UINT32_MAX);
+            const uint32_t vb_obj = cpu.rd32(m + (alternate ? 0x38u : 0x20u));
+            const uint32_t ib_obj = cpu.rd32(m + (alternate ? 0x3cu : 0x24u));
+            const uint32_t stride = cpu.rd32(m + 0x2cu);
+            if (!vb_obj || !ib_obj || stride < 12u || stride > 256u ||
+                !readable_guest_span(memory, vb_obj, 8u) || !readable_guest_span(memory, ib_obj, 8u))
+                continue;
+
+            const uint32_t vb_off = cpu.rd32(vb_obj + 4u);
+            const uint32_t ib_base = cpu.rd32(ib_obj + 4u);
+            const uint32_t idx_start = alternate ? 0u : cpu.rd32(m + 0x18u);
+            const uint64_t ib_addr64 = uint64_t(ib_base) + uint64_t(idx_start) * 2u;
+            const uint32_t ib_bytes = index_count * 2u;
+            if (ib_addr64 < 0x10000ull || ib_addr64 + ib_bytes > 0xf0000000ull) continue;
+            const uint32_t ib_guest = uint32_t(ib_addr64);
+            if (!readable_guest_span(memory, ib_guest, ib_bytes)) continue;
+            const auto* idx_src = reinterpret_cast<const uint16_t*>(cpu.host(ib_guest));
+
+            uint32_t min_v = UINT32_MAX, max_v = 0u;
+            for (uint32_t k = 0; k < index_count; ++k)
+            {
+                if (idx_src[k] < min_v) min_v = idx_src[k];
+                if (idx_src[k] > max_v) max_v = idx_src[k];
+            }
+            if (min_v > max_v) continue;
+
+            const uint8_t* vb_span_src = nullptr;
+            const uint64_t span_off = uint64_t(min_v) * stride;
+            const uint64_t span_bytes64 = uint64_t(max_v - min_v + 1u) * stride;
+            if (span_bytes64 > (64u << 20)) continue;
+            const uint32_t span_bytes = uint32_t(span_bytes64);
+            const bool vb_is_virtual = vb_off >= 0x80000000u;
+            if (vb_is_virtual)
+            {
+                const uint64_t vb_addr64 = uint64_t(vb_off) + span_off;
+                if (vb_addr64 >= 0xf0000000ull || vb_addr64 + span_bytes > 0xf0000000ull) continue;
+                const uint32_t vb_guest = uint32_t(vb_addr64);
+                if (!readable_guest_span(memory, vb_guest, span_bytes)) continue;
+                vb_span_src = cpu.host(vb_guest);
+            }
+            else if (vb_off >= 0x10000u && vb_off < 0x600000u && span_off + span_bytes <= 0x600000u)
+            {
+                // Direct flat guest buffer (used by synthetic tests and non-DMA allocations).
+                vb_span_src = cpu.host(vb_off + uint32_t(span_off));
+            }
+            else
+            {
+                const uint64_t span_phys64 = uint64_t(vb_off) + span_off;
+                if (span_phys64 + span_bytes > (64u << 20)) continue;
+                uint32_t vb_guest = 0;
+                if (memory.try_dma_address(uint32_t(span_phys64), span_bytes, vb_guest) &&
+                    readable_guest_span(memory, vb_guest, span_bytes))
+                {
+                    vb_span_src = cpu.host(vb_guest);
+                }
+            }
+
+            auto fetch_pos = [&](uint16_t vi, std::array<float, 3>& out_p) -> bool
+            {
+                const uint8_t* ptr = nullptr;
+                if (vb_span_src)
+                {
+                    ptr = vb_span_src + size_t(vi - min_v) * stride;
+                }
+                else if (!vb_is_virtual)
+                {
+                    const uint64_t v_phys64 = uint64_t(vb_off) + uint64_t(vi) * stride;
+                    if (v_phys64 + 12u > (64u << 20)) return false;
+                    uint32_t vg = 0;
+                    if (!memory.try_dma_address(uint32_t(v_phys64), 12u, vg) || !readable_guest_span(memory, vg, 12u))
+                        return false;
+                    ptr = cpu.host(vg);
+                }
+                if (!ptr) return false;
+                float vx = 0.f, vy = 0.f, vz = 0.f;
+                std::memcpy(&vx, ptr, 4);
+                std::memcpy(&vy, ptr + 4, 4);
+                std::memcpy(&vz, ptr + 8, 4);
+                out_p = {vx * 0.1f, vy * 0.1f + ride_height_y, vz * 0.1f};
+                return true;
+            };
+
+            if (topo_sel == 2u)
+            {
+                for (uint32_t t = 0; t + 2u < index_count; t += 3u)
+                {
+                    std::array<float, 3> p0{}, p1{}, p2{};
+                    if (fetch_pos(idx_src[t], p0) && fetch_pos(idx_src[t + 1u], p1) && fetch_pos(idx_src[t + 2u], p2))
+                        sample_tri(p0, p1, p2);
+                }
+            }
+            else
+            {
+                for (uint32_t t = 0; t + 2u < index_count; ++t)
+                {
+                    const uint16_t i0 = idx_src[t], i1 = idx_src[t + 1u], i2 = idx_src[t + 2u];
+                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                    std::array<float, 3> p0{}, p1{}, p2{};
+                    if (fetch_pos(i0, p0) && fetch_pos(i1, p1) && fetch_pos(i2, p2))
+                        sample_tri(p0, p1, p2);
+                }
+            }
+        }
+    }
+
+    if (tri_samples < 16u || body_z_max < 1.0f) return false;
+    const float z_front = body_z_max;
+    const float bin_w = (z_hi - z_lo) / float(k_bins);
+    const auto bin_z = [&](int b) { return z_lo + (float(b) + 0.5f) * bin_w; };
+    const auto z_to_bin = [&](float z) { return std::clamp(int((z - z_lo) * inv_dz), 0, k_bins - 1); };
+
+    // Fill any isolated empty interior bin by linear interpolation between populated neighbors.
+    for (int b = 1; b < k_bins - 1; ++b)
+    {
+        if (bin_top[b] < -1e8f)
+        {
+            int l = b - 1, r = b + 1;
+            while (l >= 0 && bin_top[l] < -1e8f) --l;
+            while (r < k_bins && bin_top[r] < -1e8f) ++r;
+            if (l >= 0 && r < k_bins && (r - l) <= 4)
+            {
+                const float t = float(b - l) / float(r - l);
+                bin_top[b] = bin_top[l] * (1.f - t) + bin_top[r] * t;
+            }
+        }
+    }
+
+    // Measure cabin roof height (ignoring narrow centerline antennas) and nose height.
+    float y_roof = -1e9f;
+    int roof_front_bin = z_to_bin(0.0f);
+    const int b_cabin_end = z_to_bin(z_front * 0.40f);
+    for (int b = 0; b <= b_cabin_end; ++b)
+    {
+        const float y = bin_roof[b] > -1e8f ? bin_roof[b] : bin_top[b];
+        if (y > y_roof) y_roof = y;
+    }
+    if (y_roof < 0.4f) return false;
+
+    const int b_nose = z_to_bin(z_front * 0.90f);
+    float y_nose = -1e9f;
+    for (int b = (std::max)(0, b_nose - 2); b <= (std::min)(k_bins - 1, b_nose + 1); ++b)
+    {
+        if (bin_top[b] > y_nose) y_nose = bin_top[b];
+    }
+    if (y_nose < 0.15f) y_nose = y_roof - 0.45f;
+
+    const float drop = (std::max)(0.20f, y_roof - y_nose);
+    for (int b = 0; b <= b_cabin_end; ++b)
+    {
+        const float y = bin_roof[b] > -1e8f ? bin_roof[b] : bin_top[b];
+        if (y >= y_roof - 0.08f * drop) roof_front_bin = b;
+    }
+
+    // Walk forward from the front edge of the roof down the windshield to find the cowl inflection
+    // where the silhouette drops below the windshield midline and flattens onto the hood deck.
+    float z_cowl = z_front * 0.28f;
+    const int b_search_end = z_to_bin(z_front * 0.58f);
+    for (int b = roof_front_bin + 1; b <= b_search_end; ++b)
+    {
+        if (bin_top[b] < -1e8f) continue;
+        const bool below_windshield = bin_top[b] <= y_roof - 0.42f * drop;
+        const int bn = (std::min)(k_bins - 1, b + 2);
+        const float slope = (bin_top[bn] > -1e8f)
+            ? ((bin_top[bn] - bin_top[b]) / (std::max)(0.04f, float(bn - b) * bin_w))
+            : 0.f;
+        if (below_windshield && slope > -0.42f)
+        {
+            z_cowl = bin_z(b);
+            break;
+        }
+    }
+
+    // Place the camera cleanly just ahead of the cowl / base of windshield so A-pillars and glass
+    // sit behind the eye while most of the hood stretches ahead across the lower viewport.
+    const float hood_z = std::clamp(z_cowl + 0.12f, z_front * 0.22f, z_front * 0.50f);
+    const int b_hood_start = z_to_bin(hood_z - 0.05f);
+    const int b_hood_end = z_to_bin(z_front);
+    float y_hood_near = -1e9f;
+    for (int b = (std::max)(0, b_hood_start); b <= (std::min)(k_bins - 1, b_hood_start + 3); ++b)
+    {
+        if (bin_top[b] > y_hood_near) y_hood_near = bin_top[b];
+    }
+    float y_hood_max = y_hood_near;
+    for (int b = (std::max)(0, b_hood_start); b <= b_hood_end; ++b)
+    {
+        if (bin_top[b] > y_hood_max) y_hood_max = bin_top[b];
+    }
+    if (y_hood_near < 0.15f) y_hood_near = y_nose + 0.15f;
+    if (y_hood_max < y_hood_near) y_hood_max = y_hood_near;
+
+    // Keep the eye low above the hood deck while clearing hood scoops and the near clip plane.
+    const float min_clear = (std::max)(0.15f, std::clamp(near_z, 0.05f, 0.45f) * 0.62f);
+    float hood_y = (std::max)(y_hood_near + min_clear, y_hood_max + 0.12f);
+    if (y_hood_max <= y_roof)
+        hood_y = (std::min)(hood_y, y_roof + 0.02f);
+
+    // Adapt downward pitch to the car's actual hood slope so the front nose frames cleanly
+    // in the lower ~20% of the viewport on both steep mid-engine bonnets and long flat hoods.
+    const float z_nose = z_front * 0.92f;
+    const float nose_angle = std::atan2((std::max)(0.05f, hood_y - y_nose), (std::max)(0.35f, z_nose - hood_z));
+    constexpr float k_deg = 3.14159265358979323846f / 180.f;
+    const float tilt = std::clamp(nose_angle - 13.5f * k_deg, 1.5f * k_deg, 6.5f * k_deg);
+
+    out_y = hood_y;
+    out_z = hood_z;
+    out_tilt = tilt;
+    return true;
+}
+} // namespace
+
 // The retail camera controller selects the normal three-view list at 0x15650.
 void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
 {
-    const auto actor = cpu.r[6];
+    const auto actor = cpu.eip == 0x2fe10u ? cpu.r[1] : cpu.r[6];
     if (!actor || cpu.rd32(0x52326cu) == 5u) return;
     const uint32_t split = cpu.rd32(0x4e42e8u);
     const uint32_t players = cpu.rd32(0x523270u);
@@ -1338,54 +1655,99 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
         }
         return;
     }
-    // 0x16a70 has published the eye and angles. Its next update rebuilds
-    // these fields from the original camera, so offsets never accumulate.
     const auto mode = cpu.rd32(actor + 0x770);
-    if (split == 0u && slot == 0u && hood && mode == 1 && cpu.rd32(actor + 0x774) == 3)
+    const bool hood_active = (mode == 1u || (hood_visibility_actor == actor && mode == 2u)) &&
+                             cpu.rd32(actor + 0x774u) == 3u;
+    // Lock the hood camera rigidly to body + 0x100 (exact same-frame car-to-world matrix used by
+    // FUN_00032910) at both 0x17657 (update) and 0x2fe10 (render view build), skipping mirror (8)
+    // and split-screen passes. Zeroes bumper suspension bob, ground clamp, and random camera shake.
+    if (split == 0u && slot == 0u && hood && hood_active &&
+        cpu.rd32(0x5230d0u) != 8u && cpu.rd32(0x4e42f4u) == 0u)
     {
-        const auto basis = sgt::driver_camera_vectors({int(cpu.rd32(actor + 0x1c)),
-            int(cpu.rd32(actor + 0x20)), int(cpu.rd32(actor + 0x24))});
-        const float front_z = cpu.rdf32(body + 0x44c);
-        const uint32_t car_slot = cpu.rd32(actor + 0x1e0);
-        const uint32_t car_id = car_slot < 16u ? cpu.rd32(0x523338u + car_slot * 4u) : 0u;
-        const auto read_driver_offset = [&](uint32_t id) -> std::array<float, 3>
+        const float front_z = cpu.rdf32(body + 0x44cu);
+        const uint32_t model_id = cpu.rd32(body + 0x60u);
+        const uint32_t profile = cpu.rd32(body + 0x6cu);
+        float ride_height_y = 0.f;
+        if (profile && readable_guest_span(memory, profile, 0x38u))
         {
-            const uint32_t meta = cpu.rd32(0x2adc50u + id * 4u);
-            const uint32_t flag = (meta && (cpu.rd8(meta + 8u) & 8u)) ? 1u : 0u;
-            const uint32_t base = 0x2a3bc0u + id * 12u;
-            const uint32_t add = 0x4062f8u + flag * 0x48u;
-            return {cpu.rdf32(base) + cpu.rdf32(add),
-                    cpu.rdf32(base + 4u) + cpu.rdf32(add + 4u),
-                    cpu.rdf32(base + 8u) + cpu.rdf32(add + 8u)};
-        };
-        const auto driver = read_driver_offset(car_id);
-        // Reproduce FUN_0001d3b0's bumper eye height so the vertical shift matches every car's chassis.
-        const float high_y = read_driver_offset(0x5fu)[1];
-        const float low_y = read_driver_offset(0x12u)[1];
-        const float ref_y = cpu.rdf32(actor + 0x738u);
-        const float span_y = high_y - low_y;
-        const float bumper_y = std::abs(span_y) > 1e-4f
-            ? (high_y - (high_y - driver[1]) * ((high_y - ref_y) / span_y))
-            : driver[1];
-        const float bumper_z = front_z * 0.8f;
-        // Position the camera above the cowl / rear of the hood (clearing hood scoops) looking forward over the bonnet.
-        const float hood_y = driver[1] + 0.42f;
-        const float hood_z = std::clamp((std::max)(driver[2] + 0.75f, front_z * 0.22f), front_z * 0.18f, front_z * 0.45f);
-        const float dy = hood_y - bumper_y;
-        const float dz = hood_z - bumper_z;
-        for (unsigned i = 0; i < 3; ++i)
-        {
-            cpu.wrf32(actor + 0x10 + 4 * i,
-                      cpu.rdf32(actor + 0x10 + 4 * i) + basis[i] * dz + basis[3 + i] * dy);
+            const float rh = cpu.rdf32(profile + 0x34u);
+            if (std::isfinite(rh) && rh > -1.0f && rh < 2.0f) ride_height_y = rh;
         }
-        // Gentle downward tilt (~4.5 deg) so the hood frames cleanly in the lower viewport.
-        cpu.wr32(actor + 0x1c, cpu.rd32(actor + 0x1c) - 820u);
-        if (verify_camera && !hood_reported && (std::abs(dz) > .001f || std::abs(dy) > .001f))
+        float near_z = cpu.rdf32(actor + 0x5cu);
+        if (!std::isfinite(near_z) || near_z <= 0.01f || near_z > 1.5f) near_z = 0.2f;
+
+        const uint64_t cache_key = (uint64_t(model_id) << 32) |
+            uint32_t(std::clamp(int(std::lround(ride_height_y * 1000.f)) + 10000, 0, 30000));
+        HoodMount mount{};
+        const auto cached = hood_mount_cache.find(cache_key);
+        if (cached != hood_mount_cache.end())
         {
-            log << "Fourth camera moved the driver eye by " << dz << " chassis units (up " << dy << ").\n" << std::flush;
-            hood_reported = true;
+            mount = cached->second;
+        }
+        else if (estimate_hood_mount_from_mesh(cpu, memory, model_id, ride_height_y, front_z, near_z,
+                                               mount.y, mount.z, mount.tilt))
+        {
+            mount.from_mesh = true;
+            hood_mount_cache.emplace(cache_key, mount);
+        }
+        else
+        {
+            const uint32_t car_slot = cpu.rd32(actor + 0x1e0u);
+            const uint32_t car_id = car_slot < 16u ? cpu.rd32(0x523338u + car_slot * 4u) : 0u;
+            const auto read_driver_offset = [&](uint32_t id) -> std::array<float, 3>
+            {
+                const uint32_t meta = cpu.rd32(0x2adc50u + id * 4u);
+                const uint32_t flag = (meta && (cpu.rd8(meta + 8u) & 8u)) ? 1u : 0u;
+                const uint32_t base = 0x2a3bc0u + id * 12u;
+                const uint32_t add = 0x4062f8u + flag * 0x48u;
+                return {cpu.rdf32(base) + cpu.rdf32(add),
+                        cpu.rdf32(base + 4u) + cpu.rdf32(add + 4u),
+                        cpu.rdf32(base + 8u) + cpu.rdf32(add + 8u)};
+            };
+            const auto driver = read_driver_offset(car_id);
+            mount.y = driver[1] + 0.14f;
+            mount.z = std::clamp(front_z * 0.28f, 0.35f, (std::max)(0.45f, front_z * 0.42f));
+            mount.tilt = 4.0f * (3.14159265358979323846f / 180.f);
+        }
+
+        // Verify body + 0x100 holds a valid orthonormal car-to-world matrix.
+        std::array<float, 16> car_m{};
+        bool valid_car_m = true;
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            car_m[i] = cpu.rdf32(body + 0x100u + i * 4u);
+            if (!std::isfinite(car_m[i])) { valid_car_m = false; break; }
+        }
+        if (valid_car_m)
+        {
+            for (unsigned r = 0; r < 3u; ++r)
+            {
+                const float len = std::sqrt(car_m[r * 4] * car_m[r * 4] +
+                                            car_m[r * 4 + 1] * car_m[r * 4 + 1] +
+                                            car_m[r * 4 + 2] * car_m[r * 4 + 2]);
+                if (len < 0.9f || len > 1.1f) { valid_car_m = false; break; }
+            }
+        }
+        if (valid_car_m)
+        {
+            const auto pose = sgt::rigid_hood_camera_pose(car_m, mount.y, mount.z, mount.tilt);
+            for (unsigned i = 0; i < 3u; ++i)
+            {
+                cpu.wrf32(actor + 0x10u + 4u * i, pose.position[i]);
+                cpu.wr32(actor + 0x1cu + 4u * i, uint32_t(pose.angles[i]));
+                // Zero independent speed/acceleration camera shake (pos + angles) so the hood never jitters.
+                cpu.wrf32(actor + 0x2cu + 4u * i, 0.f);
+                cpu.wr32(actor + 0x38u + 4u * i, 0u);
+            }
+            if (verify_camera && !hood_reported)
+            {
+                log << "Fourth camera locked rigidly to car chassis at y=" << mount.y
+                    << " z=" << mount.z << " (" << (mount.from_mesh ? "mesh" : "fallback") << ").\n" << std::flush;
+                hood_reported = true;
+            }
         }
     }
+    if (cpu.eip == 0x2fe10u) return;
     if (!orbit || orbit_actor[slot] != actor || (mode != 2 && mode != 3)) orbit_angle[slot] = 0;
     orbit_actor[slot] = actor;
     if (!orbit || (mode != 2 && mode != 3)) return;
@@ -1879,5 +2241,134 @@ void verify_xbox_input(std::ostream& log)
             throw std::runtime_error("Watch mode camera should not orbit");
 
         log << "Right-stick exterior camera orbit verified for Drag Race and split-screen.\n";
+
+        // 4) Rigid hood camera placement from LOD0 car body mesh + exact chassis lock (body + 0x100) + zeroed shake.
+        {
+            cam_input.set_hood_camera(true);
+            ccpu.wr32(0x4e42e8u, 0u); // single-screen
+            ccpu.wr32(0x4e42f4u, 0u);
+            ccpu.wr32(0x5230d0u, 3u); // main 3D race pass
+            ccpu.wr32(0x52326cu, 1u); // active race
+            ccpu.wr32(0x523270u, 1u);
+            ccpu.wr32(actor0 + 0x770u, 1u); // driver mode
+            ccpu.wr32(actor0 + 0x774u, 3u); // 4th slot = hood camera
+            ccpu.wrf32(actor0 + 0x5cu, 0.15f); // near plane
+            ccpu.wrf32(body0 + 0x44cu, 2.0f);  // front_z
+            ccpu.wr32(body0 + 0x60u, 7u);      // synthetic model_id = 7
+            constexpr uint32_t profile0 = 0x104000u;
+            ccpu.wr32(body0 + 0x6cu, profile0);
+            ccpu.wrf32(profile0 + 0x34u, 0.20f); // ride_height_y = 0.20m
+
+            // Build a synthetic LOD0 car body mesh (roof at y=1.05m -> 1.25m world, sloping windshield,
+            // flat hood from z=0.5m..2.0m at y=0.65m..0.55m -> 0.85m..0.75m chassis, scale 0.1).
+            constexpr uint32_t lod_idx = 5u;
+            constexpr uint32_t model_ptr = 0x110000u;
+            constexpr uint32_t mat_ptr = 0x110100u;
+            constexpr uint32_t mesh_ptr = 0x110300u;
+            constexpr uint32_t vb_obj = 0x110400u;
+            constexpr uint32_t ib_obj = 0x110420u;
+            constexpr uint32_t vb_data = 0x111000u;
+            constexpr uint32_t ib_data = 0x112000u;
+            ccpu.wr32(7u * 0xecu + 0x3e406cu, lod_idx);
+            ccpu.wr32(0x55d8f8u + lod_idx * 8u, model_ptr);
+            ccpu.wr32(0x55d8f8u + lod_idx * 8u + 4u, 2u);
+            ccpu.wr32(model_ptr + 0x24u, 1u);
+            ccpu.wr32(model_ptr + 0x28u, mat_ptr);
+            ccpu.wr32(mat_ptr + 4u, 0x8000u); // opaque z-write
+            ccpu.wr32(mat_ptr + 0x78u, 1u);
+            ccpu.wr32(mat_ptr + 0x7cu, mesh_ptr);
+            ccpu.wr32(mesh_ptr + 0u, 2u);  // triangle list
+            ccpu.wr32(mesh_ptr + 8u, 1u);  // active
+            ccpu.wr32(mesh_ptr + 0x14u, 0u);
+            ccpu.wr32(mesh_ptr + 0x18u, 0u);
+            ccpu.wr32(mesh_ptr + 0x20u, vb_obj);
+            ccpu.wr32(mesh_ptr + 0x24u, ib_obj);
+            ccpu.wr32(mesh_ptr + 0x2cu, 12u); // stride = 12 bytes (xyz)
+            ccpu.wr32(mesh_ptr + 0x34u, 6u);  // 6 triangles (roof + windshield + hood quads)
+            ccpu.wr32(vb_obj + 4u, vb_data);
+            ccpu.wr32(ib_obj + 4u, ib_data);
+
+            // Vertices in model units (x10 meters; +0.20m ride_height_y added by estimator):
+            // Roof z=-5..1 (y=10.5 -> 1.25m), windshield z=1..5 (y=10.5..6.5), hood z=5..20 (y=6.5..5.5 -> 0.85..0.75m)
+            const std::array<std::array<float, 3>, 8> verts{{
+                {-4.f, 10.5f, -5.f}, {4.f, 10.5f, -5.f},
+                {-4.f, 10.5f,  1.f}, {4.f, 10.5f,  1.f},
+                {-4.f,  6.5f,  5.f}, {4.f,  6.5f,  5.f},
+                {-4.f,  5.5f, 20.f}, {4.f,  5.5f, 20.f},
+            }};
+            for (size_t vi = 0; vi < verts.size(); ++vi)
+            {
+                ccpu.wrf32(vb_data + uint32_t(vi * 12u + 0u), verts[vi][0]);
+                ccpu.wrf32(vb_data + uint32_t(vi * 12u + 4u), verts[vi][1]);
+                ccpu.wrf32(vb_data + uint32_t(vi * 12u + 8u), verts[vi][2]);
+            }
+            const std::array<uint16_t, 18> indices{
+                0, 1, 2, 1, 3, 2, // roof
+                2, 3, 4, 3, 5, 4, // windshield
+                4, 5, 6, 5, 7, 6, // hood
+            };
+            for (size_t ii = 0; ii < indices.size(); ++ii)
+                ccpu.wr16(ib_data + uint32_t(ii * 2u), indices[ii]);
+
+            // Place the car at a non-trivial rotated pose (yaw, pitch, roll) + non-zero shake.
+            auto car_mat = sgt::detail::driver_basis_identity();
+            sgt::detail::driver_yaw(car_mat, 11000);
+            sgt::detail::driver_pitch(car_mat, 1400);
+            sgt::detail::driver_roll(car_mat, -1900);
+            car_mat[12] = 42.f;
+            car_mat[13] = 3.5f;
+            car_mat[14] = -18.f;
+            for (unsigned k = 0; k < 16u; ++k)
+                ccpu.wrf32(body0 + 0x100u + k * 4u, car_mat[k]);
+            // Inject non-zero shake that must be cleared by the rigid hood camera lock.
+            ccpu.wrf32(actor0 + 0x2cu, 0.25f);
+            ccpu.wrf32(actor0 + 0x30u, -0.15f);
+            ccpu.wrf32(actor0 + 0x34u, 0.10f);
+            ccpu.wr32(actor0 + 0x38u, 400u);
+            ccpu.wr32(actor0 + 0x3cu, 300u);
+            ccpu.wr32(actor0 + 0x40u, 200u);
+
+            // Invoke at 0x2fe10 (actor in r[1]) and verify rigid chassis lock + mesh placement + zeroed shake.
+            ccpu.eip = 0x2fe10u;
+            ccpu.r[1] = actor0;
+            ccpu.r[6] = 0u;
+            cam_input.camera(ccpu, cam_mem, log);
+
+            if (ccpu.rdf32(actor0 + 0x2cu) != 0.f || ccpu.rdf32(actor0 + 0x30u) != 0.f ||
+                ccpu.rdf32(actor0 + 0x34u) != 0.f || ccpu.rd32(actor0 + 0x38u) != 0u ||
+                ccpu.rd32(actor0 + 0x3cu) != 0u || ccpu.rd32(actor0 + 0x40u) != 0u)
+                throw std::runtime_error("Hood camera failed to clear independent camera shake");
+
+            // Transform the published camera position back into car chassis space and verify hood height/Z.
+            const std::array<float, 3> rel{
+                ccpu.rdf32(actor0 + 0x10u) - car_mat[12],
+                ccpu.rdf32(actor0 + 0x14u) - car_mat[13],
+                ccpu.rdf32(actor0 + 0x18u) - car_mat[14]};
+            const float local_x = rel[0] * car_mat[0] + rel[1] * car_mat[1] + rel[2] * car_mat[2];
+            const float local_y = rel[0] * car_mat[4] + rel[1] * car_mat[5] + rel[2] * car_mat[6];
+            const float local_z = rel[0] * car_mat[8] + rel[1] * car_mat[9] + rel[2] * car_mat[10];
+            if (std::abs(local_x) > 1e-3f || local_y < 0.90f || local_y > 1.15f || local_z < 0.45f || local_z > 0.85f)
+                throw std::runtime_error("Mesh-derived hood camera mount out of expected cowl/hood bounds");
+
+            // Reconstruct camera basis via FUN_0002fe10 Euler order and confirm camera forward & up align rigidly with car!
+            const auto cam_vec = sgt::driver_camera_vectors({
+                int(ccpu.rd32(actor0 + 0x1cu)), int(ccpu.rd32(actor0 + 0x20u)), int(ccpu.rd32(actor0 + 0x24u))});
+            const float fwd_dot_car_right = cam_vec[0] * car_mat[0] + cam_vec[1] * car_mat[1] + cam_vec[2] * car_mat[2];
+            const float fwd_dot_car_fwd = cam_vec[0] * car_mat[8] + cam_vec[1] * car_mat[9] + cam_vec[2] * car_mat[10];
+            const float up_dot_car_right = cam_vec[3] * car_mat[0] + cam_vec[4] * car_mat[1] + cam_vec[5] * car_mat[2];
+            if (std::abs(fwd_dot_car_right) > 0.005f || fwd_dot_car_fwd < 0.985f || std::abs(up_dot_car_right) > 0.005f)
+                throw std::runtime_error("Rigid hood camera orientation drifted relative to rotated car chassis");
+
+            // Mirror pass (0x5230d0 == 8) must NOT be overwritten by hood camera.
+            ccpu.wr32(0x5230d0u, 8u);
+            ccpu.wrf32(actor0 + 0x10u, 999.f);
+            cam_input.camera(ccpu, cam_mem, log);
+            if (ccpu.rdf32(actor0 + 0x10u) != 999.f)
+                throw std::runtime_error("Hood camera overwrote rear-view mirror pass");
+            ccpu.wr32(0x5230d0u, 3u);
+
+            log << "Rigid mesh-derived hood camera lock verified at local y=" << local_y
+                << " z=" << local_z << ".\n";
+        }
     }
 }

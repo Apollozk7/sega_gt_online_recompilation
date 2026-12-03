@@ -76,7 +76,8 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
         if(any(q<0)||any(q>=size)) continue;
         float4 surface=oldSurface.Load(int3(q,0));
 #ifdef XBOX_AO
-        float3 oldWorld=oldRight.xyz*surface.x+oldUp.xyz*surface.y+oldForward.xyz*surface.z;
+        if(surface.w>=.999999) continue;
+        float3 oldWorld=safeNormal(oldRight.xyz*surface.x+oldUp.xyz*surface.y+oldForward.xyz*surface.z);
         surface=float4(projection.z/max(1-surface.w,1e-7),oldWorld);
 #endif
         if(abs(surface.x-motion.z)>zTol||dot(surface.yzw,world)<.84) continue;
@@ -97,12 +98,13 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
     float3 oldBent=safeNormal(float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz)));
     float m1=now.x,m2=now.x*now.x,cnt=1;
     float curZTol=max(.08,zNow*.045);
-    static const int2 kCross[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
-    [unroll] for(int i=0;i<4;++i)
+    [unroll] for(int ny=-1;ny<=1;++ny) [unroll] for(int nx=-1;nx<=1;++nx)
     {
-        int2 q=clamp(pixel+kCross[i],0,size-1);
+        if(nx==0 && ny==0) continue;
+        int2 q=clamp(pixel+int2(nx,ny),0,size-1);
 #ifdef XBOX_AO
         float4 gq=depth.Load(int3(q,0));
+        if(gq.w>=.999999) continue;
         float z=projection.z/max(1-gq.w,1e-7);
         float3 tapNormal=safeNormal(gq.xyz);
 #else
@@ -116,21 +118,24 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
     float mean=cnt>0?m1/cnt:now.x;
     float sigma=cnt>1?sqrt(max(m2/cnt-mean*mean,0)):0;
     float motionPx=length(motion.xy/options.xy);
-    float motionFactor=saturate(motionPx*0.25);
-    // Keep clamping wide on static pixels so stochastic noise converges to ground truth,
-    // and tighten under motion to prevent disocclusion/trailing ghosting.
-    float staticPad=max(3.5*sigma,0.35);
-    float movingPad=max(2.0*sigma,0.07);
+    // Gentle motion ramp so slow garage/showroom orbits keep deep temporal history
+    // while fast race motion stays responsive to moving occluders.
+    float motionFactor=smoothstep(0.5,24.0,motionPx);
+    float staticPad=max(4.0*sigma,0.35);
+    float movingPad=max(3.0*sigma,0.18);
     float pad=lerp(staticPad,movingPad,motionFactor);
     float lo=saturate(mean-pad),hi=saturate(mean+pad);
     float clampedAo=clamp(oldAo,lo,hi);
-    // If history diverged significantly past the safety band (e.g. a car drove past),
-    // shorten history so AO responds quickly to real dynamic occluder changes.
-    if(abs(clampedAo-oldAo)>0.04) oldCount=min(oldCount,12.0);
-    float maxCount=lerp(256.0,20.0,motionFactor);
+    // Softly pull history toward the current variance band instead of hard-snapping or
+    // cliff-resetting oldCount on a single stochastic outlier frame.
+    float excess=abs(clampedAo-oldAo);
+    float pull=smoothstep(0.02,0.25,excess);
+    float effectiveOldAo=lerp(oldAo,clampedAo,lerp(0.15,0.45,motionFactor)*pull);
+    oldCount=lerp(oldCount,min(oldCount,lerp(64.0,24.0,motionFactor)),pull*0.5);
+    float maxCount=lerp(256.0,48.0,motionFactor);
     float newCount=min(oldCount+1.0,maxCount);
-    float blend=(jitter.z>0.5 && motionPx<0.01 && oldCount>=160.0 && abs(clampedAo-oldAo)<=0.01) ? 1.0 : (1.0-1.0/newCount);
-    output.visibility.x=lerp(now.x,clampedAo,blend);
+    float blend=1.0-1.0/newCount;
+    output.visibility.x=lerp(now.x,effectiveOldAo,blend);
     float3 nowBent=dot(now.yzw,now.yzw)>1e-4?normalize(now.yzw):n;
     float3 bent=safeNormal(lerp(nowBent,oldBent,blend));
     bent=dot(bent,n)>0?bent:n;

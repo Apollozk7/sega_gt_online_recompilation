@@ -49,6 +49,14 @@ class XboxInput
     float prev_vx = 0, prev_vz = 0;
     uint32_t hood_list = 0;
     uint32_t hood_visibility_actor = 0;
+    struct HoodMount
+    {
+        float y = 0.f;
+        float z = 0.f;
+        float tilt = 0.f;
+        bool from_mesh = false;
+    };
+    std::map<uint64_t, HoodMount> hood_mount_cache;
     bool verify_camera = false, hood_reported = false, orbit_reported = false;
     std::array<float, 4> orbit_angle{};
     std::array<uint32_t, 4> orbit_actor{};
@@ -67,6 +75,11 @@ public:
     bool is_unused_selected() const { return unused_selected; }
     void car_shop(Cpu& cpu, std::ostream& log);
     void car_shop_grid_draw(Cpu& cpu, XboxGraphics* graphics);
+    void set_hood_camera(bool enabled)
+    {
+        std::lock_guard guard(lock);
+        hood_enabled = enabled;
+    }
     void camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log);
     void car_visibility(Cpu& cpu, std::ostream& log);
     void driving_controls(Cpu& cpu);

@@ -486,6 +486,7 @@ void XboxGraphics::finish_interp_recording(SDL_GPUTexture* present_surface, std:
         }
         interp.scene_active = false;
         interp.has_last_rendered_cam = false;
+        interp.last_rendered_jitter_ndc = {};
         interp.last_subframe_recording_frame = 0;
         interp.last_subframe_valid.clear();
         interp.last_guest_frame_ns = 0;
@@ -556,6 +557,7 @@ void XboxGraphics::invalidate_interpolation()
         interp.ready.pop_front();
     }
     interp.has_last_rendered_cam = false;
+    interp.last_rendered_jitter_ndc = {};
     interp.last_subframe_recording_frame = 0;
     interp.last_subframe_valid.clear();
     interp.last_guest_frame_ns = 0;
@@ -1572,9 +1574,29 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             return load_row_matrix(out);
         };
 
-        const bool sub_cont = interp.has_last_rendered_cam &&
+        bool sub_cont = interp.has_last_rendered_cam &&
             ((rec.guest_frame == interp.last_rendered_guest_frame) ||
              (rec.guest_frame == interp.last_rendered_guest_frame + 1 && rec.camera_continuous));
+        if (!sub_cont && interp.has_last_rendered_cam && rec.guest_frame > interp.last_rendered_guest_frame)
+        {
+            const auto& a = interp.last_rendered_proj;
+            const auto& b = interp_proj_arr;
+            const bool proj_ok = a[11] == b[11] && a[15] == b[15] && a[0] * b[0] > 0.f && a[5] * b[5] > 0.f &&
+                std::fabs(a[0] - b[0]) / (std::max)(std::fabs(a[0]), std::fabs(b[0])) <= 0.25f &&
+                std::fabs(a[5] - b[5]) / (std::max)(std::fabs(a[5]), std::fabs(b[5])) <= 0.25f &&
+                std::fabs(a[10] - b[10]) <= 0.05f && std::fabs(a[14] - b[14]) <= 0.1f &&
+                std::fabs(a[8] - b[8]) <= 0.1f && std::fabs(a[9] - b[9]) <= 0.1f;
+            if (proj_ok)
+            {
+                const XMMATRIX v_check = interp_inv_view_m * load_row_matrix(interp.last_rendered_view);
+                if (matrix_finite(v_check) &&
+                    XMVectorGetX(XMVector3Length(v_check.r[3])) <= 10.f &&
+                    XMVectorGetZ(v_check.r[2]) >= 0.9f)
+                {
+                    sub_cont = true;
+                }
+            }
+        }
         if (sub_cont)
         {
             const XMMATRIX last_view_m = load_row_matrix(interp.last_rendered_view);
@@ -1585,6 +1607,13 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             if (matrix_finite(xform))
             {
                 previous_clip = store_row_matrix(xform);
+                previous_camera = current_camera;
+                previous_camera.view = interp.last_rendered_view;
+                previous_camera.view_det = matrix_det3(previous_camera.view);
+                previous_camera.projection = interp.last_rendered_proj;
+                previous_camera.proj980 = interp.last_rendered_proj980;
+                previous_camera.valid = true;
+                previous_jitter_ndc = interp.last_rendered_jitter_ndc;
                 camera_continuous = true;
                 camera_moved = !array_nearly_equal(interp.last_rendered_view, interp_view_arr, 1e-6f) ||
                                !array_nearly_equal(interp.last_rendered_proj, interp_proj_arr, 1e-6f);
@@ -1592,6 +1621,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             else
             {
                 previous_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                previous_jitter_ndc = {};
                 camera_continuous = false;
                 camera_moved = false;
             }
@@ -1599,6 +1629,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         else
         {
             previous_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            previous_jitter_ndc = {};
             camera_continuous = false;
             camera_moved = false;
         }
@@ -1606,6 +1637,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     else
     {
         current_camera.valid = false;
+        previous_jitter_ndc = {};
         camera_continuous = false;
         camera_moved = false;
     }
@@ -3213,10 +3245,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         interp.last_rendered_view = interp_view_arr;
         interp.last_rendered_proj = interp_proj_arr;
         interp.last_rendered_proj980 = interp_proj980_arr;
+        interp.last_rendered_jitter_ndc = apply_jitter ? current_jitter_ndc : std::array<float, 2>{0.f, 0.f};
     }
     else
     {
         interp.has_last_rendered_cam = false;
+        interp.last_rendered_jitter_ndc = {};
     }
     interp.last_rendered_game_time_ns = game_time_ns;
     interp.last_rendered_guest_frame = rec.guest_frame;

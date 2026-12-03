@@ -1502,6 +1502,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     filtered_scene_output = nullptr;
     shadow_casters.clear();
     shadow_casters_target = nullptr;
+    split_shadow_viewports.clear();
+    last_split_stage_slot = 0;
     // Wrap dynamic vertex/index ring buffers cleanly between frames before they cross
     // half capacity so shadow casters recorded early in a frame are never invalidated mid-frame.
     if (!mesh_mapped && mesh_capacity && mesh_cursor > mesh_capacity / 2u)
@@ -3152,6 +3154,10 @@ void XboxGraphics::clear_surface(Cpu& cpu, uint32_t mask, std::ostream& log)
             shadow_casters.clear();
             shadow_casters_target = nullptr;
         }
+        split_shadow_viewports.erase(
+            std::remove_if(split_shadow_viewports.begin(), split_shadow_viewports.end(),
+                           [&](const SplitShadowViewport& vp) { return vp.color_target == color.texture; }),
+            split_shadow_viewports.end());
         if (color.texture == cached_color_target)
         {
             cached_color_target_scene = false;

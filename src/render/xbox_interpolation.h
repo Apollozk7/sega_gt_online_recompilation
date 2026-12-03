@@ -447,6 +447,7 @@ struct XboxInterpolationState
     std::array<float, 16> last_rendered_view{};
     std::array<float, 16> last_rendered_proj{};
     std::array<float, 16> last_rendered_proj980{};
+    std::array<float, 2> last_rendered_jitter_ndc{};
     uint64_t last_rendered_game_time_ns = 0;
     uint64_t last_rendered_guest_frame = 0;
     float last_rendered_t = 1.0f;

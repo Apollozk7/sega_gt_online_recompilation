@@ -2,7 +2,7 @@
 #define CORTAO_HLSL 1
 #define CORTAO_PERSPECTIVE_PROJECTION 1
 #define CORTAO_PACKED_NORMAL_BITS 10
-#define CORTAO_SAMPLE_COUNT 16
+#define CORTAO_SAMPLE_COUNT 24
 #define CORTAO_RAY_COUNT 16
 #define CORTAO_CUSTOM_NOISE 1
 #define CORTAO_OCCLUDER_RADIUS_SCALE(dir, view, n, r) (1 + 0.25 * (r) * saturate(dot(dir, view)) * saturate(dot(dir, n)))
@@ -161,7 +161,9 @@ Output main(Input input)
     p.radius = projection.w;
     p.unprojectParams = float4(2 * invFocal.x, -2 * invFocal.y, (-1-cameraJitter.x)*invFocal.x, (1-cameraJitter.y)*invFocal.y);
     p.projectionParams = float4(.5*projection.x, -.5*projection.y, -.5-.5*cameraJitter.x, -.5+.5*cameraJitter.y);
-    float maxRadius = 1.4 * invFocal.y;
+    // Keep screen-space sampling radius bounded up close (e.g. Garage car inspection) so mip-0
+    // samples stay dense instead of scattering across >100% of the viewport height.
+    float maxRadius = 0.55 * invFocal.y;
     p.maxApparentCircleRadiusCoefficient = maxRadius * rsqrt(maxRadius * maxRadius + 1);
     p.mipBias = log2(.5 * projection.y * size.y) - 4;
     p.inverseMaxSlopeCompensation = .25;
