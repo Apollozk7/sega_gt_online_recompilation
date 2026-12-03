@@ -492,16 +492,16 @@ XboxGraphics::DofState XboxGraphics::resolve_scene_dof(SDL_GPUTexture* source, b
 
     if (car_z >= 2.2f)
     {
-        // Chase / exterior / orbit driving camera: keep your car, surrounding road, and
-        // rival cars ahead completely sharp (0..55m+) while distant scenery gently softens.
-        const float far_m = (std::max)(car_z * 9.0f, 55.f);
-        const float near_m = far_m * 0.40f;
-        return {true, near_m, far_m, 0.0f, 0.60f};
+        // Chase / exterior / orbit driving camera: keep the car, road, corners, and rival cars
+        // completely sharp (0..180m+) so only distant horizon scenery gently softens.
+        const float far_m = (std::max)(car_z * 28.0f, 180.f);
+        const float near_m = far_m * 0.42f;
+        return {true, near_m, far_m, 0.0f, 0.32f};
     }
 
-    // Hood / bumper camera: keep the hood, braking zone, and cars ahead tack-sharp
-    // out to 90m (near_scale = 0) and softly defocus only distant background scenery.
-    return {true, 36.f, 90.f, 0.0f, 0.56f};
+    // Hood / bumper camera: keep the entire track ahead tack-sharp out to 220m (near_scale = 0)
+    // and softly defocus only far background scenery and horizon.
+    return {true, 92.f, 220.f, 0.0f, 0.30f};
 }
 
 SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,

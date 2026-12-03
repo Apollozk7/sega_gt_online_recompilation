@@ -22,7 +22,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     // Fast path for sharp in-focus pixels (70-85% of screen in live racing & garage):
     // skip bokeh texture fetches and sRGB decode/encode completely.
-    if (farCoC < 0.008 && !nearEnabled)
+    if (farCoC < 0.015 && !nearEnabled)
     {
         return sharpSample;
     }
@@ -30,10 +30,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 sharpLinear = decodeSRGBFastHdr(sharpSample.rgb);
     float3 result = sharpLinear;
 
-    if (farCoC >= 0.008)
+    if (farCoC >= 0.015)
     {
         float4 farBokeh = farSmoothTex.SampleLevel(farSmoothSampler, uv, 0);
-        float farBlend = smoothstep(0.012, 0.16, farCoC) * smoothstep(0.0, 0.25, farBokeh.a);
+        float farBlend = smoothstep(0.02, 0.26, farCoC) * smoothstep(0.0, 0.25, farBokeh.a);
         result = lerp(result, farBokeh.rgb, farBlend);
     }
 
