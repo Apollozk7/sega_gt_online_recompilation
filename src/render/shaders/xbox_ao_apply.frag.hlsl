@@ -356,7 +356,9 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, fl
     if (playerDepthRange.w <= 0.0) return 1.0;
     float texel = playerDepthRange.z;
     float worldTexel = 2.0 * texel / playerOrigin.w;
-    float slope = saturate(1.0 - max(csmNdotL, 0.0));
+    float clampedNdotL = max(csmNdotL, 0.0);
+    float slope = saturate(1.0 - clampedNdotL);
+    float tanSlope = min(sqrt(max(1.0 - clampedNdotL * clampedNdotL, 0.0)) / max(clampedNdotL, 0.16), 5.0);
     float normalBias = min(worldTexel * (1.4 + 2.8 * slope), 0.12);
     float3 biasedPos = worldPos + worldNormal * normalBias;
     float3 rel = biasedPos - playerOrigin.xyz;
@@ -365,14 +367,21 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, fl
     if (any(uv <= 0.001) || any(uv >= 0.999) || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = max(0.00010, worldTexel * (0.5 + 1.2 * slope) * playerDepthRange.y);
+    float slopeZ = worldTexel * (0.65 + 0.85 * tanSlope);
+    float bias = max(0.00010, min(slopeZ, 0.25) * playerDepthRange.y);
     float reference = depth - bias;
+    // Receiver-plane depth gradient in shadow UV space so blocker search and PCF taps stay
+    // on the car panel's own tangent plane across curved fenders, hoods, and trunks.
+    float2 rpSlope = float2(dot(worldNormal, sunRight.xyz), -dot(worldNormal, sunUp.xyz))
+                   * (2.0 * playerDepthRange.y / (playerOrigin.w * max(clampedNdotL, 0.16)));
+    float maxRpOffset = bias * 4.0;
     float angularRadius = sunUp.w;
 
     float mapSize = 1.0 / texel;
     float2 mapDim = float2(mapSize, mapSize);
     int2 mapMax = int2(int(mapSize + 0.5) - 1, int(mapSize + 0.5) - 1);
-    float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.12, texel * 1.5, 12.0 * texel);
+    float grazingTighten = lerp(1.0, 0.50, slope * slope);
+    float searchRadius = clamp(angularRadius * (1.0 / max(playerDepthRange.y, 1e-4)) * playerOrigin.w * 0.12 * grazingTighten, texel * 1.5, 12.0 * texel);
     float blockers = 0.0;
     float blockerDepth = 0.0;
     float maxBlocker = 0.0;
@@ -391,10 +400,13 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, fl
         float2 q = clamp(uv + rotVogel(kVogel8[i * 2 + 1], ca, sa) * searchRadius, halfTexel, maxTexel);
         int2 px = min(int2(q * mapDim), mapMax);
         float tap = playerShadow.Load(int3(px, 0));
-        if (tap < reference)
+        float rpOff = clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset);
+        float tapRef = clamp(reference + rpOff, 0.0, 1.0);
+        if (tap < tapRef)
         {
-            blockerDepth += tap;
-            maxBlocker = max(maxBlocker, tap);
+            float adjTap = tap - rpOff;
+            blockerDepth += adjTap;
+            maxBlocker = max(maxBlocker, adjTap);
             blockers += 1.0;
         }
     }
@@ -409,14 +421,15 @@ float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, fl
     float avgBlocker = blockerDepth / blockers;
     float blockerRamp = smoothstep(0.0, 0.25, blockers * 0.2);
     float separation = max(0.0, (depth - avgBlocker) / playerDepthRange.y);
-    float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp, 0.65 * texel, 14.0 * texel);
+    float radius = clamp(separation * angularRadius * playerOrigin.w * 0.55 * blockerRamp * grazingTighten, 0.65 * texel, 14.0 * texel);
     float vis = 0.0;
     if (!(blockers >= 5.0 && maxBlocker < reference - bias * 2.0 && radius <= searchRadius * 0.65))
     {
         [unroll] for (int j = 0; j < 8; ++j)
         {
             float2 q = clamp(uv + rotVogel(kVogel8[j], ca, sa) * radius, halfTexel, maxTexel);
-            vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, reference);
+            float tapRef = clamp(reference + clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset), 0.0, 1.0);
+            vis += playerShadow.SampleCmpLevelZero(playerShadowSampler, q, tapRef);
         }
         vis *= 0.125;
     }

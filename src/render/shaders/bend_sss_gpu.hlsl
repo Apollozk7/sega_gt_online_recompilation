@@ -158,12 +158,32 @@
 
 
 // SDL has no clamp-to-border sampler mode. Match Bend's far-depth border explicitly,
-// and map deterministically into scaled depth buffers to avoid 2x/4x/6x texel-boundary beating.
+// and sample continuously into scaled depth buffers (with silhouette edge fallback) so
+// fractional depthStep ratios (e.g. 1.5x, 2.5x, DLSS/FSR scales) never beat against the
+// receiver tangent plane into horizontal self-shadow stripes.
 float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 basePixel, int2 outSize, int2 depthSize, float2 depthStep)
 {
     if (any(basePixel < 0) || any(basePixel >= outSize)) return p.FarDepthValue;
-    int2 c = clamp(int2((float2(basePixel) + 0.5) * depthStep), int2(0, 0), depthSize - 1);
-    return depthTex.Load(int3(c, 0));
+    if (all(depthSize == outSize)) return depthTex.Load(int3(basePixel, 0));
+    float2 exact = (float2(basePixel) + 0.5) * depthStep - 0.5;
+    int2 c0 = clamp(int2(floor(exact)), int2(0, 0), depthSize - 1);
+    int2 c1 = min(c0 + 1, depthSize - 1);
+    float2 f = saturate(exact - float2(c0));
+    float d00 = depthTex.Load(int3(c0, 0));
+    float d10 = depthTex.Load(int3(int2(c1.x, c0.y), 0));
+    float d01 = depthTex.Load(int3(int2(c0.x, c1.y), 0));
+    float d11 = depthTex.Load(int3(c1, 0));
+    float refDepth = (f.y < 0.5) ? ((f.x < 0.5) ? d00 : d10) : ((f.x < 0.5) ? d01 : d11);
+    float dMin = min(min(d00, d10), min(d01, d11));
+    float dMax = max(max(d00, d10), max(d01, d11));
+    float farDelta = max(abs(p.FarDepthValue - refDepth), 1e-6);
+    if (dMax - dMin <= farDelta * p.BilinearThreshold)
+    {
+        float dx0 = lerp(d00, d10, f.x);
+        float dx1 = lerp(d01, d11, f.x);
+        return lerp(dx0, dx1, f.y);
+    }
+    return refDepth;
 }
 
 #if !defined(WAVE_SIZE) || !defined(SAMPLE_COUNT) || !defined(HARD_SHADOW_SAMPLES) || !defined(FADE_OUT_SAMPLES)
