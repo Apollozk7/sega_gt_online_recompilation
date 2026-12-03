@@ -233,18 +233,46 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Content -Path VERSION -Value "${{ steps.version.outputs.version }}" -NoNewline -Encoding ASCII
+          $ver = "${{ steps.version.outputs.version }}"
+          $tag = "${{ steps.version.outputs.tag }}"
+          Set-Content -Path VERSION -Value $ver -NoNewline -Encoding ASCII
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $committed = $false
           git diff --quiet VERSION
           if ($LASTEXITCODE -ne 0) {
             git add VERSION
-            git commit -m "chore(release): ${{ steps.version.outputs.tag }} [skip release]"
-            git pull --rebase origin main
-            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw 'git add VERSION failed' }
+            git commit -m "chore(release): $tag [skip release]"
+            if ($LASTEXITCODE -ne 0) { throw 'git commit VERSION failed' }
+            $committed = $true
           }
-          git tag -a "${{ steps.version.outputs.tag }}" -m "Sega GT Online Recompilation ${{ steps.version.outputs.tag }}"
-          git push origin "${{ steps.version.outputs.tag }}"
+
+          $pushed = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            if ($committed) {
+              git pull --rebase origin main
+              if ($LASTEXITCODE -ne 0) { throw 'git pull --rebase origin main failed' }
+            }
+            git tag -fa $tag -m "Sega GT Online Recompilation $tag"
+            if ($LASTEXITCODE -ne 0) { throw "git tag $tag failed" }
+
+            if ($committed) {
+              git push --atomic origin HEAD:main "refs/tags/$tag"
+            } else {
+              git push origin "refs/tags/$tag"
+            }
+            if ($LASTEXITCODE -eq 0) {
+              $pushed = $true
+              break
+            }
+            if ($attempt -lt 3) {
+              Write-Warning "git push failed on attempt $attempt; retrying in $(5 * $attempt)s..."
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+          }
+          if (-not $pushed) { throw "git push failed after 3 attempts for $tag" }
 
       - name: Publish GitHub Release with standalone EXE and SHA256SUMS
         uses: softprops/action-gh-release@v2
