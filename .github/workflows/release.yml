@@ -319,7 +319,19 @@ jobs:
           ')"
           mkdir -p .local/ci-inputs original
           curl -fsSL -L "$URL" -o .local/ci-inputs/inputs.zip
-          unzip -qo .local/ci-inputs/inputs.zip -d .local/ci-inputs/unpacked
+          python3 -c '
+          import pathlib, zipfile
+          out = pathlib.Path(".local/ci-inputs/unpacked")
+          with zipfile.ZipFile(".local/ci-inputs/inputs.zip") as zf:
+              for info in zf.infolist():
+                  rel = info.filename.replace("\\", "/").lstrip("/")
+                  if not rel or rel.endswith("/"):
+                      continue
+                  dst = out / rel
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as src, open(dst, "wb") as f:
+                      f.write(src.read())
+          '
           cp -f .local/ci-inputs/unpacked/original/default.xbe original/default.xbe
           HASH="$(sha256sum original/default.xbe | awk '{print $1}')"
           if [ "$HASH" != "612a55b9a7ed8e5c06490562f423dfafc19956ec4978be0a67d3c9dd18f0f237" ]; then
