@@ -2743,8 +2743,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     if (count_visibility)
         interp.seen_visibility_this_frame = true;
     const bool record_interp = interp_recording_active() && is_guest_surface_recordable(color_target) && !count_visibility;
-    const bool skip_guest_gpu = record_interp &&
-        (!interp.need_guest_depth || !full_3d || mirror_active || !draw_depth.enable_depth_write || blend.enable_blend);
+    // Course scenes can issue hardware visibility queries (0x45f00 sun flare, 0x4538b car flares,
+    // 0x2de80 track lamps) on any frame — including the first frame the sun enters the frustum —
+    // so keep guest depth populated for all 3D depth-writing occluders (including alpha-tested
+    // foliage, trees, and fences that have blend enabled alongside depth writes).
+    const bool want_guest_depth = interp.need_guest_depth || (is_course_scene(active_scene) && course_renderer_entered);
+    const bool depth_occluder_3d = fixed && depth_target && !mirror_active && !hud_overlay_pass &&
+        draw_depth.enable_depth_write && color_format == rgba_target_format;
+    const bool skip_guest_gpu = record_interp && (!want_guest_depth || !depth_occluder_3d);
     auto* const secondary_target = record_interp ? nullptr : (capture_baseline ? race_baseline : attach_pbr_spec ? pbr_spec_target : nullptr);
     const bool clear_secondary = record_interp ? false : (capture_baseline ? clear_baseline : attach_pbr_spec ? clear_pbr_spec : false);
     auto* const velocity_target = record_interp ? nullptr : (capture_velocity ? scene_velocity : nullptr);

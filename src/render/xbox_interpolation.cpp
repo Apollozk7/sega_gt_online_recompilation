@@ -384,7 +384,23 @@ void XboxGraphics::finish_interp_recording(SDL_GPUTexture* present_surface, std:
 {
     if (!interp.current)
         return;
-    interp.need_guest_depth = interp.seen_visibility_this_frame;
+    if (!keep_active)
+    {
+        interp.visibility_depth_frames = 0;
+        interp.need_guest_depth = false;
+    }
+    else
+    {
+        // Xbox visibility tests (0x175770: sun flare 0x45f00, car flares 0x4538b, track lamps 0x2de80)
+        // ping-pong across frames: Frame 2k draws the occlusion hull and Frame 2k+1 only polls
+        // GetVisibilityTestResult. Hold guest depth across a multi-frame window so query frames
+        // never lock out of phase against an empty depth buffer.
+        if (interp.seen_visibility_this_frame)
+            interp.visibility_depth_frames = 8;
+        else if (interp.visibility_depth_frames > 0)
+            --interp.visibility_depth_frames;
+        interp.need_guest_depth = interp.visibility_depth_frames > 0;
+    }
     interp.seen_visibility_this_frame = false;
     const uint64_t now_ns = SDL_GetTicksNS();
     if (interp.guest_frame_start_ns > 0 && now_ns > interp.guest_frame_start_ns)

@@ -388,6 +388,7 @@ struct XboxInterpolationState
     bool logged_mode = false;
     bool need_guest_depth = false;
     bool seen_visibility_this_frame = false;
+    unsigned visibility_depth_frames = 0;
     bool skip_until_present = false;
     unsigned last_limit = UINT32_MAX;
     int last_vsync = -1;
