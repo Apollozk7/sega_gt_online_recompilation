@@ -39,14 +39,15 @@ float2 rotDir(float2 d, float cs, float sn)
     return float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
 }
 
-void accumFarTap(float2 uv, float2 dir, float tapDist, float2 invHalf, float maxR, float centerA, float discEdge,
+void accumFarTap(float2 uv, float2 dir, float2 stepUV, float tapDist, float maxR, float bgLo, float bgInvSpan, float discEdge,
                  inout float3 accColor, inout float accWeight)
 {
-    float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
+    float2 sampleUV = saturate(uv + dir * stepUV);
     float4 s = farPreTex.SampleLevel(farPreSampler, sampleUV, 0);
     float sR = s.a * maxR;
-    float overlap = saturate((sR - tapDist + 0.85) / 1.5);
-    float bgGuard = smoothstep(centerA * 0.35, centerA * 0.75, s.a);
+    float overlap = saturate((sR - tapDist + 0.85) * (1.0 / 1.5));
+    float bgT = saturate((s.a - bgLo) * bgInvSpan);
+    float bgGuard = bgT * bgT * (3.0 - 2.0 * bgT);
     float w = overlap * bgGuard * discEdge;
     float luma = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
     w *= (1.0 + 0.12 * saturate(luma - 0.9));
@@ -62,48 +63,54 @@ float4 gatherFarBokeh(float2 uv, float4 centerFar, float2 invHalf, float maxR, f
     }
 
     float gatherR = centerFar.a * maxR;
+    float bgLo = centerFar.a * 0.35;
+    float bgInvSpan = rcp(max(centerFar.a * 0.40, 1e-5));
     float3 accColor = centerFar.rgb;
     float accWeight = 1.0;
 
     // Adaptive ring count based on actual CoC pixel radius:
-    // small blur radii need only 1-2 rings, while large discs use all 3 rings (37 taps).
-    if (gatherR <= 2.2)
+    // small/medium blur radii need only 1-2 rotated rings (smoothed by postfilter),
+    // while large discs use all 3 rings (37 taps).
+    if (gatherR <= 2.6)
     {
-        float tapDist = gatherR;
+        float2 step1 = gatherR * invHalf;
         [unroll] for (int k = 0; k < 6; ++k)
         {
-            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), tapDist, invHalf, maxR, centerFar.a, 0.92, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, gatherR, maxR, bgLo, bgInvSpan, 0.92, accColor, accWeight);
         }
     }
-    else if (gatherR <= 4.8)
+    else if (gatherR <= 6.5)
     {
         float d1 = gatherR * 0.5;
-        float d2 = gatherR;
+        float2 step1 = d1 * invHalf;
+        float2 step2 = gatherR * invHalf;
         [unroll] for (int k = 0; k < 6; ++k)
         {
-            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, centerFar.a, 0.985, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, d1, maxR, bgLo, bgInvSpan, 0.985, accColor, accWeight);
         }
         [unroll] for (int k2 = 0; k2 < 12; ++k2)
         {
-            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, centerFar.a, 0.90, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), step2, gatherR, maxR, bgLo, bgInvSpan, 0.90, accColor, accWeight);
         }
     }
     else
     {
         float d1 = gatherR * (1.0 / 3.0);
         float d2 = gatherR * (2.0 / 3.0);
-        float d3 = gatherR;
+        float2 step1 = d1 * invHalf;
+        float2 step2 = d2 * invHalf;
+        float2 step3 = gatherR * invHalf;
         [unroll] for (int k = 0; k < 6; ++k)
         {
-            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, centerFar.a, 0.995, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, d1, maxR, bgLo, bgInvSpan, 0.995, accColor, accWeight);
         }
         [unroll] for (int k2 = 0; k2 < 12; ++k2)
         {
-            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, centerFar.a, 0.96, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), step2, d2, maxR, bgLo, bgInvSpan, 0.96, accColor, accWeight);
         }
         [unroll] for (int k3 = 0; k3 < 18; ++k3)
         {
-            accumFarTap(uv, rotDir(kRing3[k3], rotCs, rotSn), d3, invHalf, maxR, centerFar.a, 0.88, accColor, accWeight);
+            accumFarTap(uv, rotDir(kRing3[k3], rotCs, rotSn), step3, gatherR, maxR, bgLo, bgInvSpan, 0.88, accColor, accWeight);
         }
     }
 
@@ -133,13 +140,13 @@ struct Output
     float4 nearBokeh : SV_Target1;
 };
 
-void accumNearTap(float2 uv, float2 dir, float tapDist, float2 invHalf, float maxR, float discEdge,
+void accumNearTap(float2 uv, float2 dir, float2 stepUV, float tapDist, float maxR, float discEdge,
                   inout float3 accColor, inout float accWeight)
 {
-    float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
+    float2 sampleUV = saturate(uv + dir * stepUV);
     float4 s = nearPreTex.SampleLevel(nearPreSampler, sampleUV, 0);
     float sR = s.a * maxR;
-    float overlap = saturate((sR - tapDist + 0.95) / 1.5) * smoothstep(0.002, 0.04, s.a);
+    float overlap = saturate((sR - tapDist + 0.95) * (1.0 / 1.5)) * smoothstep(0.002, 0.04, s.a);
     float w = overlap * discEdge;
     accColor += s.rgb * w;
     accWeight += w;
@@ -178,42 +185,48 @@ Output main(float4 position : SV_Position, float2 uv : TEXCOORD0)
         accWeight += centerW;
 
         float totalTaps = 37.0;
-        if (nearGatherR <= 2.2)
+        if (nearGatherR <= 2.6)
         {
             totalTaps = 7.0;
+            float2 step1 = nearGatherR * invHalf;
             [unroll] for (int k = 0; k < 6; ++k)
             {
-                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.92, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, nearGatherR, maxR, 0.92, accColor, accWeight);
             }
         }
-        else if (nearGatherR <= 4.8)
+        else if (nearGatherR <= 6.5)
         {
             totalTaps = 19.0;
             float d1 = nearGatherR * 0.5;
+            float2 step1 = d1 * invHalf;
+            float2 step2 = nearGatherR * invHalf;
             [unroll] for (int k = 0; k < 6; ++k)
             {
-                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, 0.985, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, d1, maxR, 0.985, accColor, accWeight);
             }
             [unroll] for (int k2 = 0; k2 < 12; ++k2)
             {
-                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.90, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), step2, nearGatherR, maxR, 0.90, accColor, accWeight);
             }
         }
         else
         {
             float d1 = nearGatherR * (1.0 / 3.0);
             float d2 = nearGatherR * (2.0 / 3.0);
+            float2 step1 = d1 * invHalf;
+            float2 step2 = d2 * invHalf;
+            float2 step3 = nearGatherR * invHalf;
             [unroll] for (int k = 0; k < 6; ++k)
             {
-                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, 0.995, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), step1, d1, maxR, 0.995, accColor, accWeight);
             }
             [unroll] for (int k2 = 0; k2 < 12; ++k2)
             {
-                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, 0.96, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), step2, d2, maxR, 0.96, accColor, accWeight);
             }
             [unroll] for (int k3 = 0; k3 < 18; ++k3)
             {
-                accumNearTap(uv, rotDir(kRing3[k3], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.88, accColor, accWeight);
+                accumNearTap(uv, rotDir(kRing3[k3], rotCs, rotSn), step3, nearGatherR, maxR, 0.88, accColor, accWeight);
             }
         }
 

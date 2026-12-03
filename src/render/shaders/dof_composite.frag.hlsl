@@ -12,9 +12,28 @@ SamplerState nearSmoothSampler : register(s3, space2);
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-    float4 sharpSample = sceneTex.Load(int3(int2(position.xy), 0));
+    int2 pixel = int2(position.xy);
+    float4 sharpSample = sceneTex.Load(int3(pixel, 0));
 
-    float z = dofLinearDepth(depthTex, depthSampler, uv);
+    float z;
+    if (jitterAndDir.x == 0.0 && jitterAndDir.y == 0.0)
+    {
+        float d = depthTex.Load(int3(pixel, 0));
+        if (d <= 0.0 || d >= 1.0)
+        {
+            z = 1e5;
+        }
+        else
+        {
+            float denom = d * projection.y - projection.x;
+            float rawZ = abs(denom) > 1e-8 ? abs((projection.z - d * projection.w) / denom) : 1e5;
+            z = isfinite(rawZ) ? min(rawZ, 1e5) : 1e5;
+        }
+    }
+    else
+    {
+        z = dofLinearDepth(depthTex, depthSampler, uv);
+    }
     float coc = dofSignedCoC(z);
     float farCoC = max(coc, 0.0);
     float nearCoC = max(-coc, 0.0);
@@ -27,6 +46,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         return sharpSample;
     }
 
+    float4 nearBokeh = 0.0;
+    float nearAlpha = 0.0;
+    if (nearEnabled)
+    {
+        nearBokeh = nearSmoothTex.SampleLevel(nearSmoothSampler, uv, 0);
+        nearAlpha = saturate(nearBokeh.a);
+        if (nearCoC > 0.012 && nearAlpha > 1e-4)
+        {
+            nearAlpha = max(nearAlpha, smoothstep(0.012, 0.16, nearCoC));
+        }
+        if (farCoC < 0.015 && nearAlpha <= 1e-4)
+        {
+            return sharpSample;
+        }
+    }
+
     float3 sharpLinear = decodeSRGBFastHdr(sharpSample.rgb);
     float3 result = sharpLinear;
 
@@ -37,18 +72,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         result = lerp(result, farBokeh.rgb, farBlend);
     }
 
-    if (nearEnabled)
+    if (nearEnabled && nearAlpha > 1e-4)
     {
-        float4 nearBokeh = nearSmoothTex.SampleLevel(nearSmoothSampler, uv, 0);
-        float nearAlpha = saturate(nearBokeh.a);
-        if (nearCoC > 0.012 && nearAlpha > 1e-4)
-        {
-            nearAlpha = max(nearAlpha, smoothstep(0.012, 0.16, nearCoC));
-        }
-        if (nearAlpha > 1e-4)
-        {
-            result = lerp(result, nearBokeh.rgb, nearAlpha);
-        }
+        result = lerp(result, nearBokeh.rgb, nearAlpha);
     }
 
     return float4(encodeSRGBFastHdr(max(result, 0.0)), sharpSample.a);

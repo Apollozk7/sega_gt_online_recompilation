@@ -180,7 +180,7 @@ float4 blurWheel(float2 uv, float4 center, float4 wheel)
 // A spinning wheel moves in two ways during the exposure: it turns about its axle and its pivot
 // travels. Each pixel is integrated by walking the surface point under it back and forth through
 // both and reading what the current frame shows there. Positions are in canonical camera space.
-static const int   SPIN_MAX_TAPS        = 16;
+static const int   SPIN_MAX_TAPS        = 12;
 static const float SPIN_MIN_BLUR_PX     = 0.75;
 static const float SPIN_MAX_HALF_ANGLE  = 0.785398; // past 45 degrees each way a streak reads the same
 static const float SPIN_RIM_FRACTION    = 0.8;      // fraction of radius where open spokes give way to solid tire
@@ -371,12 +371,14 @@ float3 spinnerAnchor(spinner s, float2 uv)
     return faceHit(s, direction, t) ? direction * t : spinScenePoint(uv);
 }
 
-bool spinnerInFront(float2 uv, uint hitMask, out spinner nearest, out float3 anchor)
+bool spinnerInFront(float2 uv, uint hitMask, float sceneRange, out spinner nearest, out float3 anchor)
 {
     nearest = (spinner)0;
     anchor  = 0.0;
     float3 direction = normalize(spinViewRay(uv));
-    float tNearest   = 1e30;
+    float tLimit     = sceneRange + 0.02;
+    float tNearest   = tLimit;
+    bool  hitAny     = false;
     uint count = (uint)jitterUV.w;
     [loop] for (uint i = 0; i < count; ++i)
     {
@@ -387,6 +389,8 @@ bool spinnerInFront(float2 uv, uint hitMask, out spinner nearest, out float3 anc
             continue;
 
         float bound = s.radius * (1.0 + SPIN_LUG_REACH) + s.halfWidth;
+        if (s.pivot.z - bound > tNearest)
+            continue;
         float3 miss = cross(direction, s.pivot);
         if (dot(miss, miss) > bound * bound)
             continue;
@@ -396,10 +400,11 @@ bool spinnerInFront(float2 uv, uint hitMask, out spinner nearest, out float3 anc
         {
             tNearest = t;
             nearest  = s;
+            hitAny   = true;
         }
     }
     anchor = direction * tNearest;
-    return tNearest < 1e30 && spinSceneRange(uv) >= tNearest - 0.02;
+    return hitAny;
 }
 
 struct spinSweep
@@ -442,7 +447,12 @@ float3 sweepPointTrig(spinSweep w, float t, float sn, float cs)
     if (facing * facing > 0.0025 * dot(ray, ray))
     {
         float distance = w.centerAlongAxis / facing;
-        position = distance > 0.0 ? ray * distance : position;
+        if (distance > 0.0)
+        {
+            // Point lies on the spin plane, so offset is orthogonal to w.axis.
+            float3 offset = ray * distance - w.center;
+            return w.center + offset * cs + cross(w.axis, offset) * sn;
+        }
     }
 
     float3 offset = position - w.center;
@@ -505,7 +515,7 @@ struct spinBackdrop
     float  weight;
 };
 
-float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, spinner s, float3 anchor, bool isGap, float3 clearColor)
+float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, spinner s, float3 anchor, bool isGap, float3 clearColor, float sceneRange)
 {
     spinSweep w = sweepCreate(s, uv, anchor, resolution, exposureScale);
     float lengthPx = sweepLengthPx(w, uv, resolution);
@@ -514,7 +524,7 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
 
     float3 orbitOffset  = anchor - w.center;
     float  orbit        = length(orbitOffset);
-    float  ownBehind    = spinSceneRange(uv) - length(anchor);
+    float  ownBehind    = sceneRange - length(anchor);
     float  revealBehind = isGap ? -0.03 : ownBehind;
 
     float rubber     = 0.0;
@@ -523,14 +533,23 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
     {
         float rim   = s.radius * SPIN_RIM_FRACTION;
         rubber      = smoothstep(rim, rim * (1.0 + SPIN_TIRE_FADE), orbit);
-        float speed = abs(s.angle) / max(jitterUV.z, 0.001) * orbit;
-        colorReach  = lerp(1.0, min(1.0, SPIN_TIRE_MAX_SPEED / max(speed, 1e-6)), rubber);
+        if (rubber > 0.001)
+        {
+            float speed = abs(s.angle) / max(jitterUV.z, 0.001) * orbit;
+            colorReach  = lerp(1.0, min(1.0, SPIN_TIRE_MAX_SPEED / max(speed, 1e-6)), rubber);
+        }
     }
-    float tClosest;
-    float slack = max(orbit - axleApproach(s, normalize(w.ray), tClosest), 0.0);
+    bool  hasRubber     = rubber > 0.001;
+    float invColorReach = rcp(max(colorReach, 1e-6));
+    float slack         = 0.0;
+    if (hasRubber)
+    {
+        float tClosest;
+        slack = max(orbit - axleApproach(s, normalize(w.ray), tClosest), 0.0);
+    }
 
     float perceptualPx = lengthPx * (1080.0 / max(resolution.y, 1.0));
-    int   taps         = clamp((int)ceil(perceptualPx * 0.65), 6, SPIN_MAX_TAPS);
+    int   taps         = clamp((int)ceil(perceptualPx * 0.48), 5, SPIN_MAX_TAPS);
     float tapStep      = rcp((float)taps);
     float spacingSq    = max(4.0 * lengthPx * lengthPx * tapStep * tapStep, 1.0);
 
@@ -564,15 +583,19 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
         float  tapZ      = linearDepth(tapUV);
         float  sceneDist = tapZ < 1e5 ? min(range * tapZ / max(viewDepth, 1e-6), 1e6) : 1e6;
         float  behind    = sceneDist - range;
-        float3 surface   = position * (sceneDist / max(range, 1e-6));
         float  affinity  = tapAffinity(tapUV, uv, resolution, spacingSq);
-        float  rTap      = axleDistance(s, position);
-        float  rSurface  = axleDistance(s, surface);
 
         if (!spinnerCovers(s, tapUV))
         {
-            float pressed = saturate((rTap - rSurface) / 0.02) * step(abs(dot(s.axis, surface - s.pivot)), s.halfWidth);
-            float exposed = max(saturate((behind - revealBehind) / 0.02 + 0.5), rubber * pressed);
+            float exposed = saturate((behind - revealBehind) / 0.02 + 0.5);
+            if (hasRubber)
+            {
+                float3 surface  = position * (sceneDist / max(range, 1e-6));
+                float  rTap     = axleDistance(s, position);
+                float  rSurface = axleDistance(s, surface);
+                float  pressed  = saturate((rTap - rSurface) / 0.02) * step(abs(dot(s.axis, surface - s.pivot)), s.halfWidth);
+                exposed = max(exposed, rubber * pressed);
+            }
             still.weight += exposed;
             if (!isGap && exposed > 0.0)
             {
@@ -583,13 +606,33 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
         }
 
         float visible  = nearSide(behind, orbit);
-        float coverage = visible * lerp(1.0, saturate((rSurface - rTap + slack) / 0.02 + 1.5), rubber);
+        float coverage = visible;
+        if (hasRubber)
+        {
+            float3 surface  = position * (sceneDist / max(range, 1e-6));
+            float  rTap     = axleDistance(s, position);
+            float  rSurface = axleDistance(s, surface);
+            coverage = visible * lerp(1.0, saturate((rSurface - rTap + slack) / 0.02 + 1.5), rubber);
+        }
         still.weight  += visible - coverage;
 
         float  hidden = isGap ? 1.0 - saturate((ownBehind - behind) / 0.01) : saturate((behind - ownBehind) / 0.02 - 1.0);
         float  back   = coverage * hidden;
-        float  tail   = lerp(SPIN_TIRE_TAIL_MIN, 1.0, pow(saturate(1.0 - abs(t) / colorReach), SPIN_TIRE_TAIL_POWER));
-        float  tint   = (coverage - back) * max(abs(t) < colorReach ? lerp(1.0, tail, rubber) : 0.0, 1e-3);
+        float  tailWeight = 1.0;
+        if (hasRubber)
+        {
+            float absT = abs(t);
+            if (absT < colorReach)
+            {
+                float tail = lerp(SPIN_TIRE_TAIL_MIN, 1.0, pow(saturate(1.0 - absT * invColorReach), SPIN_TIRE_TAIL_POWER));
+                tailWeight = lerp(1.0, tail, rubber);
+            }
+            else
+            {
+                tailWeight = 0.0;
+            }
+        }
+        float  tint   = (coverage - back) * max(tailWeight, 1e-3);
         float3 color  = spinColorAt(tapUV);
         coveredColor += color * tint;
         coveredTint  += tint;
@@ -643,11 +686,16 @@ float4 main(Input input) : SV_Target0
     float outAlpha = fusedTemporal ? origScene.SampleLevel(origSampler, uv, 0).a : center.a;
 
     // Radial blur for spinning wheels (and background/calipers swept by spinning spokes).
+    bool alignedInputs = (dimensions.x == dimensions.z) && (dimensions.y == dimensions.w) &&
+                         (jitterUV.x == 0.0) && (jitterUV.y == 0.0);
     float spinNoise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
     spinner s       = (spinner)0;
     float3 anchor   = 0.0;
     bool spinning    = false;
     bool swept       = false;
+    bool hasCenterMotion = false;
+    float4 centerMotion = 0.0;
+    float spinCenterRange = 1e6;
     bool hasSpinners = exposure.x > 0.0 && jitterUV.w > 0.5 &&
                        all(uv >= radialBounds.xy) && all(uv <= radialBounds.zw);
     if (hasSpinners)
@@ -664,9 +712,13 @@ float4 main(Input input) : SV_Target0
         }
         if (hitMask != 0u)
         {
-            float centerLayer = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0).w;
+            centerMotion = alignedInputs
+                ? velocity.Load(int3(pixel, 0))
+                : velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
+            hasCenterMotion = true;
+            spinCenterRange = spinSceneRange(uv);
             uint spinIndex;
-            if (spinnerFind(centerLayer, spinIndex))
+            if (spinnerFind(centerMotion.w, spinIndex))
             {
                 s        = spinnerLoad(spinIndex);
                 spinning = abs(sweptHalfAngle(s, exposure.x)) >= 1e-4;
@@ -674,13 +726,13 @@ float4 main(Input input) : SV_Target0
             }
             else
             {
-                swept = spinnerInFront(uv, hitMask, s, anchor);
+                swept = spinnerInFront(uv, hitMask, spinCenterRange, s, anchor);
             }
         }
     }
     if (spinning)
     {
-        float3 result = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, false, linearColor(center.rgb));
+        float3 result = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, false, linearColor(center.rgb), spinCenterRange);
         return float4(outputColor(result), outAlpha);
     }
 #else
@@ -703,7 +755,7 @@ float4 main(Input input) : SV_Target0
 #ifdef XBOX_CAMERA_MOTION
         if (swept)
         {
-            float3 sweptColor = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, true, linearColor(center.rgb));
+            float3 sweptColor = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, true, linearColor(center.rgb), spinCenterRange);
             return float4(outputColor(sweptColor), outAlpha);
         }
         return float4(fusedTemporal ? outputColor(max(center.rgb, 0.0)) : center.rgb, outAlpha);
@@ -712,11 +764,12 @@ float4 main(Input input) : SV_Target0
 #endif
     }
 #ifdef XBOX_CAMERA_MOTION
-    bool alignedInputs = (dimensions.x == dimensions.z) && (dimensions.y == dimensions.w) &&
-                         (jitterUV.x == 0.0) && (jitterUV.y == 0.0);
-    float4 centerMotion = alignedInputs
-        ? velocity.Load(int3(pixel, 0))
-        : velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
+    if (!hasCenterMotion)
+    {
+        centerMotion = alignedInputs
+            ? velocity.Load(int3(pixel, 0))
+            : velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0);
+    }
     float2 local = halfMotion(centerMotion);
     float localLen = length(local);
     float invLocalLen = rcp(max(localLen, 0.001));
@@ -836,7 +889,7 @@ float4 main(Input input) : SV_Target0
     float3 finalLinear = sum / max(weight, 0.0001);
 #ifdef XBOX_CAMERA_MOTION
     if (swept)
-        finalLinear = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, true, finalLinear);
+        finalLinear = spinBlur(uv, dimensions.zw, exposure.x, spinNoise, s, anchor, true, finalLinear, spinCenterRange);
 #endif
     return float4(outputColor(finalLinear), outAlpha);
 }

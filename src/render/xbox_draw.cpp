@@ -3062,11 +3062,16 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
                 else
                 {
-                    if (slot == group_texture_count) group_textures[group_texture_count++] = bindings[0];
+                    const unsigned orig_count = group_texture_count;
+                    if (slot == orig_count) group_textures[group_texture_count++] = bindings[0];
                     if (table_mix)
                     {
                         if (match_pair(bindings[0], bindings[1])) slot1 = slot;
-                        else if (slot1 == group_texture_count) group_textures[group_texture_count++] = bindings[1];
+                        else if (slot1 == orig_count)
+                        {
+                            slot1 = group_texture_count;
+                            group_textures[group_texture_count++] = bindings[1];
+                        }
                     }
                 }
             }

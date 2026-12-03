@@ -188,10 +188,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         if (newBits != 0u && frontFacing)
         {
             float solidAngle = float(countbits(newBits)) * (1.0 / float(SSGI_RAY_COUNT));
-            float3 emitLin = decodeSRGBFastHdr(max(scene.Load(int3(samplePixel, 0)).rgb, 0));
+            float3 emitLin = decodeSRGBFastHdr(max(scene.SampleLevel(colorSampler, hitUV, 0).rgb, 0));
             if (hasSpecBuf)
             {
-                float4 emitSpec = pbrSpec.Load(int3(samplePixel, 0));
+                float4 emitSpec = pbrSpec.SampleLevel(specSampler, hitUV, 0);
                 if (emitSpec.a > 0.001)
                     emitLin = max(emitLin - max(emitSpec.rgb, 0) * 0.85, 0);
             }
