@@ -3726,6 +3726,36 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
              capture_baseline ? pipeline_for(packed_normal, false, false, true, false, false, false, capture_velocity) :
              capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, attach_pbr_spec, true, attach_ssr_surface, write_pbr_spec, write_ssr_surface) : nullptr);
     }
+    if (indexed_car && fixed && !hud_overlay_pass && depth_target && !mirror_active && !count_visibility &&
+        !points && !projected_texture && !preview && !showroom_floor_pass &&
+        !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480)
+    {
+        const uint32_t scene_id = cpu.rd32(0x51fc60);
+        if ((scene_id < 3u || indexed_mesh.owner == 0) && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX)
+        {
+            const auto& mv = model_view[0];
+            const float det3 = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9]) -
+                               mv[1] * (mv[4] * mv[10] - mv[6] * mv[8]) +
+                               mv[2] * (mv[4] * mv[9]  - mv[5] * mv[8]);
+            float view_det = 1.f;
+            if (current_camera.valid)
+            {
+                const auto& cv = current_camera.view;
+                view_det = cv[0] * (cv[5] * cv[10] - cv[6] * cv[9]) -
+                           cv[1] * (cv[4] * cv[10] - cv[6] * cv[8]) +
+                           cv[2] * (cv[4] * cv[9]  - cv[5] * cv[8]);
+            }
+            const float car_z = std::abs(mv[11]);
+            if (det3 * view_det > 0.f && std::isfinite(car_z) && car_z > 0.25f && car_z < 500.f)
+            {
+                if (player_car_dof_target != color_target || player_car_dof_z <= 0.f)
+                {
+                    player_car_dof_target = color_target;
+                    player_car_dof_z = car_z;
+                }
+            }
+        }
+    }
     if (use_shadows && fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active && !count_visibility &&
         !points && !projected_texture && !preview && !showroom_floor_pass && !translucent_particle && !emissive_only_material &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 && (!blend.enable_blend || alpha_test))
@@ -4270,7 +4300,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         cached_color_target_scene = want_scene;
     }
     if (!cached_color_target_depth_ready &&
-        ((use_mirror && temporal_provider != "off") || use_motion_blur || use_exposure || use_shafts || use_shadows || use_ssgi || use_gtao || use_ssr || use_pbr || use_modern_headlights() || check_geometry || showroom_ao_probe || garage_capture) &&
+        ((use_mirror && temporal_provider != "off") || use_motion_blur || use_dof || use_exposure || use_shafts || use_shadows || use_ssgi || use_gtao || use_ssr || use_pbr || use_modern_headlights() || check_geometry || showroom_ao_probe || garage_capture) &&
         fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480)
     {
@@ -4279,7 +4309,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             const auto scene = cpu.rd32(0x51fc60);
             const bool race = is_course_scene(scene) && course_renderer_entered && !cpu.rd32(0x4e42f4);
-            const bool parked_car = scene < 3u && ((use_mirror && temporal_provider != "off") || use_shadows || use_ssgi || use_gtao || use_ssr || showroom_ao_probe || garage_capture) &&
+            const bool parked_car = scene < 3u && ((use_mirror && temporal_provider != "off") || use_dof || use_shadows || use_ssgi || use_gtao || use_ssr || showroom_ao_probe || garage_capture) &&
                 indexed_car && original_material && lighting;
             // D3DDevice_GetTransform(1) reads the SDK projection after 0x16f650
             // has applied the Xbox Z convention. Keep it paired with this image.

@@ -79,7 +79,7 @@ const Presentation presentation[]{
     {"graphics", "gran_turismo_7_tonemapping", graphics_section, L"Tone mapping", "GT7 highlight curve and auto exposure"},
     {"graphics", "bloom", graphics_section, L"Bloom", "Soft glow on lights and highlights"},
     {"graphics", "motion_blur", graphics_section, L"Motion blur", "Camera, car and wheel motion blur"},
-    {"graphics", "depth_of_field", graphics_section, L"Depth of field", "Optical bokeh depth of field in replays"},
+    {"graphics", "depth_of_field", graphics_section, L"Depth of field", "Optical circular bokeh depth of field focused on your car"},
     {"graphics", "fidelityfx_cas", graphics_section, L"Sharpening", "Contrast-adaptive sharpening (CAS)"},
     {"graphics", "anisotropic_filtering", graphics_section, L"Texture filtering", "16x anisotropic 3D and smooth UI"},
     {"game", "skip_intro", gameplay_section, L"Skip intro", "Jump straight to the title screen"},

@@ -3116,9 +3116,13 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             shadow_casters_target = r_src;
             if (op.exposure_cut)
                 exposure_cut_pending = true;
-            pending_dof = {op.dof_active, op.dof_near_focus, op.dof_far_focus};
+            pending_dof = {op.dof_active, op.dof_near_focus, op.dof_far_focus, op.dof_near_scale, op.dof_radius_scale};
+            player_car_dof_target = op.dof_car_z > 0.f ? r_src : nullptr;
+            player_car_dof_z = op.dof_car_z;
             filter_scene(r_src, op.width, op.height, log);
             pending_dof = {};
+            player_car_dof_target = nullptr;
+            player_car_dof_z = 0.f;
             active_filtered_source = op.source;
             if (filter_dlss)
             {

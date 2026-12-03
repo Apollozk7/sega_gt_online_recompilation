@@ -702,7 +702,7 @@ SDL_GPUTexture* XboxGraphics::rasterized_glyph(SampledTexture& image, unsigned w
 
 void XboxGraphics::evict_hd_ui_cache()
 {
-    constexpr uint64_t k_max_hd_ui_bytes = 384ull << 20;
+    constexpr uint64_t k_max_hd_ui_bytes = 160ull << 20;
     while (hd_ui_vram_bytes > k_max_hd_ui_bytes)
     {
         SampledTexture* victim = nullptr;
@@ -735,7 +735,7 @@ SDL_GPUTexture* XboxGraphics::hd_ui_texture(SampledTexture& image, unsigned widt
         SDL_getenv("SGT_CAPTURE_BOOT_PPM") != nullptr ||
         SDL_getenv("SGT_CAPTURE_RESULT_PPM") != nullptr ||
         SDL_getenv("SGT_VERIFY_SCENES") != nullptr;
-    if (!unlimited_budget && hd_ui_frame_pixels > 0 && hd_ui_frame_pixels + pixels > 524288u)
+    if (!unlimited_budget && hd_ui_frame_pixels > 0 && hd_ui_frame_pixels + pixels > 131072u)
         return nullptr;
 
     auto* cmd = draw_commands();
@@ -755,8 +755,6 @@ SDL_GPUTexture* XboxGraphics::hd_ui_texture(SampledTexture& image, unsigned widt
                 width, height, width * 4u, height * 4u, has_alpha ? 1 : 0);
     }
     evict_hd_ui_cache();
-    pending_draw_count += has_alpha ? 8u : 4u;
-    if (pending_draw_count >= max_draws_per_submission) submit_draws();
     return image.hd_ui;
 }
 
@@ -1011,9 +1009,9 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         hd_ui_vram_bytes = hd_ui_vram_bytes > image.hd_ui_bytes ? hd_ui_vram_bytes - image.hd_ui_bytes : 0;
         image.hd_ui_bytes = 0;
     }
-    if (image.hd_ui_upload_frame && hd_ui_frame_index <= image.hd_ui_upload_frame + 4)
+    if (image.hd_ui_upload_frame && hd_ui_frame_index <= image.hd_ui_upload_frame + 120)
     {
-        if (++image.hd_ui_uploads >= 3) image.hd_ui_dynamic = true;
+        if (++image.hd_ui_uploads >= 2) image.hd_ui_dynamic = true;
     }
     else
     {

@@ -28,12 +28,11 @@ float dofSignedCoC(float z)
     float invZ = 1.0 / max(z, 0.05);
     float raw = (focusParams.x - invZ) / max(focusParams.y, 1e-5);
     float mag = abs(raw);
-    // Honor the lens's sharp [near_focus, far_focus] depth-of-field band so the entire
-    // subject car stays tack-sharp from front bumper to rear wing, then grow smoothly.
-    float deadZone = raw < 0.0 ? 0.95 : 0.80;
-    float softMag = max(mag - deadZone, 0.0);
-    float normalized = saturate((softMag * softMag) / (softMag * 2.35 + 0.60));
-    return raw < 0.0 ? -normalized : normalized;
+    // Honor the full [near_focus, far_focus] sharp band (|raw| <= 1.0) with zero blur,
+    // then ramp the optical circle of confusion smoothly beyond the depth of field.
+    float softMag = max(mag - 1.0, 0.0);
+    float normalized = saturate((softMag * softMag) / (softMag * 2.60 + 0.85));
+    return raw < 0.0 ? -(normalized * jitterAndDir.z) : normalized;
 }
 
 float dofIgn(float2 pixel)

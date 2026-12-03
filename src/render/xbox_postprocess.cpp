@@ -449,9 +449,65 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
     return blurred;
 }
 
+XboxGraphics::DofState XboxGraphics::resolve_scene_dof(SDL_GPUTexture* source, bool parked) const
+{
+    if (pending_dof.active)
+    {
+        // Widen the original Xbox replay DoF focal band so the focused car and nearby
+        // track remain tack-sharp while distant scenery still resolves into smooth bokeh.
+        const float near_m = (std::max)(pending_dof.near_focus, 0.1f);
+        const float far_m = (std::max)(pending_dof.far_focus, near_m + 0.5f);
+        const float inv_mid = 0.5f * (1.f / near_m + 1.f / far_m);
+        const float inv_half = (std::max)(0.5f * (1.f / near_m - 1.f / far_m), 1e-5f);
+        const float wide_half = inv_half * 2.0f;
+        const float wide_near = 1.f / (inv_mid + wide_half);
+        const float wide_far = (inv_mid > wide_half * 1.08f) ? (1.f / (inv_mid - wide_half)) : (far_m * 2.5f);
+        return {true, wide_near, wide_far, pending_dof.near_scale * 0.65f, pending_dof.radius_scale * 0.82f};
+    }
+
+    float car_z = (player_car_dof_target == source && player_car_dof_z > 0.25f) ? player_car_dof_z : 0.f;
+    if (interp.replaying && curr_car_worlds[0].valid && current_camera.valid)
+    {
+        const auto& w = curr_car_worlds[0].world;
+        const auto& v = current_camera.view;
+        const float vz = std::abs(w[12] * v[2] + w[13] * v[6] + w[14] * v[10] + v[14]);
+        if (std::isfinite(vz) && vz > 0.25f && vz < 500.f)
+        {
+            car_z = vz;
+        }
+    }
+
+    if (parked)
+    {
+        if (car_z <= 0.5f)
+        {
+            return {};
+        }
+        // Studio / garage depth of field: keep the entire car, floor, and immediate
+        // surroundings tack-sharp (near_scale = 0) and softly defocus the studio backdrop.
+        const float far_m = (std::max)(car_z * 2.75f, car_z + 8.f);
+        const float near_m = far_m * 0.38f;
+        return {true, near_m, far_m, 0.0f, 0.68f};
+    }
+
+    if (car_z >= 2.2f)
+    {
+        // Chase / exterior / orbit driving camera: keep your car, surrounding road, and
+        // rival cars ahead completely sharp (0..45m+) while distant scenery gently softens.
+        const float far_m = (std::max)(car_z * 7.5f, 45.f);
+        const float near_m = far_m * 0.42f;
+        return {true, near_m, far_m, 0.0f, 0.62f};
+    }
+
+    // Hood / bumper camera: keep the hood, braking zone, and cars ahead tack-sharp
+    // out to 75m (near_scale = 0) and softly defocus only distant background scenery.
+    return {true, 32.f, 75.f, 0.0f, 0.58f};
+}
+
 SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,
                                                    const std::array<float, 4>& depth_proj,
                                                    const std::array<float, 4>& jitter_uv,
+                                                   const DofState& dof,
                                                    unsigned width, unsigned height,
                                                    SDL_GPUTexture* out_target)
 {
@@ -491,39 +547,64 @@ SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GP
         if (!tex) throw std::runtime_error(SDL_GetError());
     };
 
-    const unsigned half_w = (std::max)(1u, (width + 1u) / 2u);
-    const unsigned half_h = (std::max)(1u, (height + 1u) / 2u);
-    const unsigned quart_w = (std::max)(1u, (half_w + 1u) / 2u);
-    const unsigned quart_h = (std::max)(1u, (half_h + 1u) / 2u);
+    // Cap DoF working resolution at half-1080p (<= 960x540 aspect-preserving) so 4x/5x
+    // supersampling doesn't waste fill-rate on a low-frequency optical blur; sharp pixels
+    // are always composited at 100% full native resolution from `input`.
+    unsigned half_w = (std::max)(1u, (width + 1u) / 2u);
+    unsigned half_h = (std::max)(1u, (height + 1u) / 2u);
+    if (half_w > 960u || half_h > 540u)
+    {
+        const float down = (std::min)(960.f / float(half_w), 540.f / float(half_h));
+        half_w = (std::max)(1u, unsigned(std::lround(float(half_w) * down)));
+        half_h = (std::max)(1u, unsigned(std::lround(float(half_h) * down)));
+    }
+    const bool near_active = dof.near_scale > 0.001f;
 
-    ensure_pipeline(dof_prefilter, "dof_prefilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
-    ensure_pipeline(dof_dilate_h, "dof_dilate", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2, 1);
-    ensure_pipeline(dof_bokeh, "dof_bokeh", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3, 2);
-    ensure_pipeline(dof_postfilter, "dof_postfilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
+    if (near_active)
+    {
+        ensure_pipeline(dof_prefilter, "dof_prefilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
+        ensure_pipeline(dof_dilate_h, "dof_dilate", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2, 1);
+        ensure_pipeline(dof_bokeh, "dof_bokeh", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3, 2);
+        ensure_pipeline(dof_postfilter, "dof_postfilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
+    }
+    else
+    {
+        ensure_pipeline(dof_prefilter_far, "dof_prefilter_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 1);
+        ensure_pipeline(dof_bokeh_far, "dof_bokeh_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, 1);
+        ensure_pipeline(dof_postfilter_far, "dof_postfilter_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, 1);
+    }
     ensure_pipeline(dof_composite, "dof_composite", rgba_target_format, 4, 1);
 
     unsigned dummy_w = dof_prefilter.width, dummy_h = dof_prefilter.height;
     ensure_tex(dof_prefilter.output, dof_prefilter.width, dof_prefilter.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-    ensure_tex(dof_near_pre, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-
-    ensure_tex(dof_dilate_h.output, dof_dilate_h.width, dof_dilate_h.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
-    ensure_tex(dof_dilate_v.output, dof_dilate_v.width, dof_dilate_v.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
-
     dummy_w = dof_bokeh.width; dummy_h = dof_bokeh.height;
     ensure_tex(dof_bokeh.output, dof_bokeh.width, dof_bokeh.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-    ensure_tex(dof_near_bokeh, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-
     dummy_w = dof_postfilter.width; dummy_h = dof_postfilter.height;
     ensure_tex(dof_postfilter.output, dof_postfilter.width, dof_postfilter.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-    ensure_tex(dof_near_smooth, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
 
-    const float near_m = (std::max)(pending_dof.near_focus, 0.1f);
-    const float far_m = (std::max)(pending_dof.far_focus, near_m + 0.5f);
+    const unsigned quart_w = (std::max)(1u, (half_w + 1u) / 2u);
+    const unsigned quart_h = (std::max)(1u, (half_h + 1u) / 2u);
+    if (near_active)
+    {
+        unsigned nw = dof_near_width, nh = dof_near_height;
+        ensure_tex(dof_near_pre, nw, nh, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+        ensure_tex(dof_dilate_h.output, dof_dilate_h.width, dof_dilate_h.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
+        ensure_tex(dof_dilate_v.output, dof_dilate_v.width, dof_dilate_v.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
+        nw = dof_near_width; nh = dof_near_height;
+        ensure_tex(dof_near_bokeh, nw, nh, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+        nw = dof_near_width; nh = dof_near_height;
+        ensure_tex(dof_near_smooth, nw, nh, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+        dof_near_width = half_w;
+        dof_near_height = half_h;
+    }
+
+    const float near_m = (std::max)(dof.near_focus, 0.1f);
+    const float far_m = (std::max)(dof.far_focus, near_m + 0.5f);
     const float inv_near = 1.f / near_m;
     const float inv_far = 1.f / far_m;
     const float inv_focus = 0.5f * (inv_near + inv_far);
     const float inv_range = (std::max)(0.5f * (inv_near - inv_far), 1e-5f);
-    const float max_half_radius = std::clamp(float(half_h) * 0.015f, 4.f, 16.f);
+    const float max_half_radius = std::clamp(float(half_h) * 0.015f, 4.f, 12.f) * dof.radius_scale;
 
     struct DofUniforms
     {
@@ -536,7 +617,7 @@ SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GP
     cb.dimensions = {float(width), float(height), float(half_w), float(half_h)};
     cb.focus_params = {inv_focus, inv_range, max_half_radius, float(half_h) / float(half_w)};
     cb.projection = depth_proj;
-    cb.jitter_and_dir = {jitter_uv[0], jitter_uv[1], 0.f, 0.f};
+    cb.jitter_and_dir = {jitter_uv[0], jitter_uv[1], near_active ? dof.near_scale : 0.f, 0.f};
 
     auto* cmd = draw_commands();
     const auto run_pass = [&](SDL_GPUGraphicsPipeline* pipe, SDL_GPUTexture* t0, SDL_GPUTexture* t1,
@@ -564,32 +645,47 @@ SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GP
         SDL_EndGPURenderPass(pass);
     };
 
-    // 1. Half-res CoC-weighted prefilter separating far and near fields cleanly.
-    const SDL_GPUTextureSamplerBinding prefilter_inputs[]{{input, screen_sampler}, {depth, point_sampler()}};
-    run_pass(dof_prefilter.pipeline, dof_prefilter.output, dof_near_pre, prefilter_inputs, 2, cb);
+    if (near_active)
+    {
+        // Full near + far optical bokeh path (replays with foreground + background blur).
+        const SDL_GPUTextureSamplerBinding prefilter_inputs[]{{input, screen_sampler}, {depth, point_sampler()}};
+        run_pass(dof_prefilter.pipeline, dof_prefilter.output, dof_near_pre, prefilter_inputs, 2, cb);
 
-    // 2. Separable quarter-res near/far CoC dilation so foreground bokeh bleeds softly over sharp edges.
-    DofUniforms dilate_h_cb = cb;
-    dilate_h_cb.jitter_and_dir = {0.f, 0.f, 1.f / float(quart_w), 0.f};
-    const SDL_GPUTextureSamplerBinding dilate_h_inputs[]{{dof_near_pre, screen_sampler}, {dof_prefilter.output, screen_sampler}};
-    run_pass(dof_dilate_h.pipeline, dof_dilate_h.output, nullptr, dilate_h_inputs, 2, dilate_h_cb);
+        DofUniforms dilate_h_cb = cb;
+        dilate_h_cb.jitter_and_dir = {0.f, 0.f, 1.f / float(quart_w), 0.f};
+        const SDL_GPUTextureSamplerBinding dilate_h_inputs[]{{dof_near_pre, screen_sampler}, {dof_prefilter.output, screen_sampler}};
+        run_pass(dof_dilate_h.pipeline, dof_dilate_h.output, nullptr, dilate_h_inputs, 2, dilate_h_cb);
 
-    DofUniforms dilate_v_cb = cb;
-    dilate_v_cb.jitter_and_dir = {1.f, 0.f, 0.f, 1.f / float(quart_h)};
-    const SDL_GPUTextureSamplerBinding dilate_v_inputs[]{{dof_dilate_h.output, screen_sampler}, {dof_dilate_h.output, screen_sampler}};
-    run_pass(dof_dilate_h.pipeline, dof_dilate_v.output, nullptr, dilate_v_inputs, 2, dilate_v_cb);
+        DofUniforms dilate_v_cb = cb;
+        dilate_v_cb.jitter_and_dir = {1.f, 0.f, 0.f, 1.f / float(quart_h)};
+        const SDL_GPUTextureSamplerBinding dilate_v_inputs[]{{dof_dilate_h.output, screen_sampler}, {dof_dilate_h.output, screen_sampler}};
+        run_pass(dof_dilate_h.pipeline, dof_dilate_v.output, nullptr, dilate_v_inputs, 2, dilate_v_cb);
 
-    // 3. Half-res 61-tap concentric circular bokeh gather for separated far and near fields.
-    const SDL_GPUTextureSamplerBinding bokeh_inputs[]{{dof_prefilter.output, screen_sampler}, {dof_near_pre, screen_sampler}, {dof_dilate_v.output, screen_sampler}};
-    run_pass(dof_bokeh.pipeline, dof_bokeh.output, dof_near_bokeh, bokeh_inputs, 3, cb);
+        const SDL_GPUTextureSamplerBinding bokeh_inputs[]{{dof_prefilter.output, screen_sampler}, {dof_near_pre, screen_sampler}, {dof_dilate_v.output, screen_sampler}};
+        run_pass(dof_bokeh.pipeline, dof_bokeh.output, dof_near_bokeh, bokeh_inputs, 3, cb);
 
-    // 4. Half-res 3x3 tent post-filter to smooth sampling while keeping circular bokeh discs crisp.
-    const SDL_GPUTextureSamplerBinding post_inputs[]{{dof_bokeh.output, screen_sampler}, {dof_near_bokeh, screen_sampler}};
-    run_pass(dof_postfilter.pipeline, dof_postfilter.output, dof_near_smooth, post_inputs, 2, cb);
+        const SDL_GPUTextureSamplerBinding post_inputs[]{{dof_bokeh.output, screen_sampler}, {dof_near_bokeh, screen_sampler}};
+        run_pass(dof_postfilter.pipeline, dof_postfilter.output, dof_near_smooth, post_inputs, 2, cb);
 
-    // 5. Full-res depth-aware composite merging sharp scene with smooth far and near bokeh.
-    const SDL_GPUTextureSamplerBinding comp_inputs[]{{input, point_sampler()}, {depth, point_sampler()}, {dof_postfilter.output, screen_sampler}, {dof_near_smooth, screen_sampler}};
-    run_pass(dof_composite.pipeline, out_target, nullptr, comp_inputs, 4, cb);
+        const SDL_GPUTextureSamplerBinding comp_inputs[]{{input, point_sampler()}, {depth, point_sampler()}, {dof_postfilter.output, screen_sampler}, {dof_near_smooth, screen_sampler}};
+        run_pass(dof_composite.pipeline, out_target, nullptr, comp_inputs, 4, cb);
+    }
+    else
+    {
+        // Far-only fast path (live racing, Showroom, My Garage): skips dilation passes
+        // and all near-field MRT writes/reads.
+        const SDL_GPUTextureSamplerBinding prefilter_inputs[]{{input, screen_sampler}, {depth, point_sampler()}};
+        run_pass(dof_prefilter_far.pipeline, dof_prefilter.output, nullptr, prefilter_inputs, 2, cb);
+
+        const SDL_GPUTextureSamplerBinding bokeh_inputs[]{{dof_prefilter.output, screen_sampler}};
+        run_pass(dof_bokeh_far.pipeline, dof_bokeh.output, nullptr, bokeh_inputs, 1, cb);
+
+        const SDL_GPUTextureSamplerBinding post_inputs[]{{dof_bokeh.output, screen_sampler}};
+        run_pass(dof_postfilter_far.pipeline, dof_postfilter.output, nullptr, post_inputs, 1, cb);
+
+        const SDL_GPUTextureSamplerBinding comp_inputs[]{{input, point_sampler()}, {depth, point_sampler()}, {dof_postfilter.output, screen_sampler}, {dof_postfilter.output, screen_sampler}};
+        run_pass(dof_composite.pipeline, out_target, nullptr, comp_inputs, 4, cb);
+    }
 
     return out_target;
 }
@@ -1420,9 +1516,12 @@ void XboxGraphics::start_pipeline_warmup()
     if (enable_dof)
     {
         add_filter("dof_prefilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 0, 2);
+        add_filter("dof_prefilter_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2);
         add_filter("dof_dilate", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2);
         add_filter("dof_bokeh", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3, 0, 2);
+        add_filter("dof_bokeh_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1);
         add_filter("dof_postfilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 0, 2);
+        add_filter("dof_postfilter_far", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1);
         add_filter("dof_composite", color_fmt, 4);
     }
     if (enable_blur || enable_gtao || enable_ssgi)
@@ -3819,13 +3918,18 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         fop.dof_active = pending_dof.active;
         fop.dof_near_focus = pending_dof.near_focus;
         fop.dof_far_focus = pending_dof.far_focus;
+        fop.dof_near_scale = pending_dof.near_scale;
+        fop.dof_radius_scale = pending_dof.radius_scale;
+        fop.dof_car_z = (player_car_dof_target == source) ? player_car_dof_z : 0.f;
         fop.shadow_caster_count = uint32_t(interp.current->shadow_casters.size());
         fop.shadow_casters_target = shadow_casters_target;
         record_interp_filter(fop);
         return source;
     }
     const auto depth_image_probe = scene_depths.find(source);
-    const bool do_dof = use_dof && pending_dof.active && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture;
+    const DofState active_dof = (use_dof && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture)
+        ? resolve_scene_dof(source, depth_image_probe->second.parked) : DofState{};
+    const bool do_dof = active_dof.active;
     if (filtered_scene_output && filtered_scene_source == source &&
         filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
         filtered_scene_width == width && filtered_scene_height == height &&
@@ -4213,7 +4317,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 : std::array<float, 4>{};
             auto* dof_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
             input = apply_depth_of_field(input, depth_image->second.texture, depth_image->second.projection,
-                                         dof_jitter, w, h, dof_out);
+                                         dof_jitter, active_dof, w, h, dof_out);
             modern_dof_applied = true;
             mark_pass("dof");
             continue;
@@ -4969,6 +5073,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     std::array<std::array<float, 4>, 8> radial_hubs;
                     std::array<std::array<float, 4>, 8> radial_axes;
                     std::array<std::array<float, 4>, 8> radial_extents;
+                    std::array<std::array<float, 4>, 8> radial_wheel_bounds;
                 } cb{};
                 const float subframe_dt = 1.0f / (std::max)(tick_rate * interp_blur_scale, 1.0f);
                 cb.dimensions = {float(blur_vel_w), float(blur_vel_h), float(width), float(height)};
@@ -5086,7 +5191,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                             half_width = 0.12f;
                         }
 
-                        const float reach_world = radius + half_width;
+                        const float reach_world = radius * 1.10f + half_width;
                         if (pivot[2] + reach_world < near_z || pivot[2] > 35.0f)
                             continue;
 
@@ -5145,6 +5250,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                         cb.radial_hubs[i] = {c.pivot[0], c.pivot[1], c.pivot[2], c.angle};
                         cb.radial_axes[i] = {c.axis[0], c.axis[1], c.axis[2], float(c.motion_layer)};
                         cb.radial_extents[i] = {-c.radius, c.half_width, c.travel_uv[0], c.travel_uv[1]};
+                        cb.radial_wheel_bounds[i] = c.bounds;
                         bounds[0] = (std::min)(bounds[0], c.bounds[0]);
                         bounds[1] = (std::min)(bounds[1], c.bounds[1]);
                         bounds[2] = (std::max)(bounds[2], c.bounds[2]);

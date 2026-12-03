@@ -34,12 +34,12 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | :---: | :---: |
 | ![Toyota Celica 1600GT starting grid with upgrades off](docs/media/compare-race-off.png) | ![Toyota Celica 1600GT starting grid with upgrades on](docs/media/compare-race-on.png) |
 
-### Replay Depth of Field — Optical Circular Bokeh
-*Replaces the Xbox's blocky 160×120 box-filtered replay depth-of-field pass with a 5-pass linear-HDR thin-lens circular bokeh DoF (keeping the subject cars tack-sharp across the lens focus band while smoothly defocusing both the foreground curb/grass and the receding pit wall and trees, with zero silhouette halos).*
+### Depth of Field — Optical Circular Bokeh
+*5-pass linear-HDR thin-lens circular bokeh depth of field focused on your car across the whole game — with a generous focal range keeping your car, surrounding track, and nearby traffic tack-sharp while smoothly defocusing foreground edges and distant scenery with zero silhouette halos.*
 
-| Original Xbox DoF (`depth_of_field = false`) | Optical Bokeh DoF (`depth_of_field = true`) |
+| Original (`depth_of_field = false`) | Optical Bokeh DoF (`depth_of_field = true`) |
 | :---: | :---: |
-| ![Buffalo Hill replay with original Xbox depth of field](docs/media/compare-dof-off.png) | ![Buffalo Hill replay with modern optical bokeh depth of field](docs/media/compare-dof-on.png) |
+| ![Buffalo Hill with depth of field off](docs/media/compare-dof-off.png) | ![Buffalo Hill with optical bokeh depth of field on](docs/media/compare-dof-on.png) |
 
 ### Feature Highlights
 
@@ -75,7 +75,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Volumetric sun shafts** | Filtered, shadowed volumetric sunlight shafts during races |
 | **HDR & GT7 tone mapping** | 16-bit linear HDR rendering & Windows HDR display output, Gran Turismo 7 highlight roll-off curve, and percentile auto-exposure |
 | **Bloom & motion blur** | Multiscale glow on headlights/highlights plus depth-aware camera/car motion blur and curved radial wheel motion blur around each spinning wheel's 3D hub (keeping tires, fenders, calipers, and HUD sharp) |
-| **Depth of field** | 5-pass linear-HDR thin-lens circular bokeh DoF replacing the original Xbox 160×120 replay blur, with near-field foreground bleed, halo-free subject edges, and live toggle (off restores the original Xbox DoF) |
+| **Depth of field** | 5-pass linear-HDR optical circular bokeh DoF across the whole game, automatically focused on your car with a wide focal range, halo-free car silhouettes, and a live graphics toggle |
 | **Sharpening & filtering** | AMD FidelityFX CAS sharpening, 16× anisotropic filtering on 3D surfaces, and smooth UI filtering |
 
 ### Display & Audio

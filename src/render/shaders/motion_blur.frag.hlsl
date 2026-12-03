@@ -180,7 +180,7 @@ float4 blurWheel(float2 uv, float4 center, float4 wheel)
 // A spinning wheel moves in two ways during the exposure: it turns about its axle and its pivot
 // travels. Each pixel is integrated by walking the surface point under it back and forth through
 // both and reading what the current frame shows there. Positions are in canonical camera space.
-static const int   SPIN_MAX_TAPS        = 20;
+static const int   SPIN_MAX_TAPS        = 16;
 static const float SPIN_MIN_BLUR_PX     = 0.75;
 static const float SPIN_MAX_HALF_ANGLE  = 0.785398; // past 45 degrees each way a streak reads the same
 static const float SPIN_RIM_FRACTION    = 0.8;      // fraction of radius where open spokes give way to solid tire
@@ -371,7 +371,7 @@ float3 spinnerAnchor(spinner s, float2 uv)
     return faceHit(s, direction, t) ? direction * t : spinScenePoint(uv);
 }
 
-bool spinnerInFront(float2 uv, out spinner nearest, out float3 anchor)
+bool spinnerInFront(float2 uv, uint hitMask, out spinner nearest, out float3 anchor)
 {
     nearest = (spinner)0;
     anchor  = 0.0;
@@ -380,6 +380,8 @@ bool spinnerInFront(float2 uv, out spinner nearest, out float3 anchor)
     uint count = (uint)jitterUV.w;
     [loop] for (uint i = 0; i < count; ++i)
     {
+        if ((hitMask & (1u << i)) == 0u)
+            continue;
         spinner s = spinnerLoad(i);
         if (!s.disc)
             continue;
@@ -404,6 +406,7 @@ struct spinSweep
 {
     float3 center;
     float3 axis;
+    float  centerAlongAxis;
     float  halfAngle;
     float3 anchor;
     float3 ray;
@@ -419,17 +422,18 @@ spinSweep sweepCreate(spinner s, float2 uv, float3 anchor, float2 resolution, fl
     float2 uvAhead    = uv + travelPx / resolution;
 
     spinSweep w;
-    w.center      = s.pivot + s.axis * dot(s.axis, anchor - s.pivot);
-    w.axis        = s.axis;
-    w.halfAngle   = sweptHalfAngle(s, exposureScale);
-    w.anchor      = anchor;
-    w.ray         = spinViewRay(uv);
-    w.rayDrift    = spinViewRay(uvAhead) - w.ray;
-    w.anchorDrift = w.rayDrift * anchor.z;
+    w.center          = s.pivot + s.axis * dot(s.axis, anchor - s.pivot);
+    w.axis            = s.axis;
+    w.centerAlongAxis = dot(w.center, s.axis);
+    w.halfAngle       = sweptHalfAngle(s, exposureScale);
+    w.anchor          = anchor;
+    w.ray             = spinViewRay(uv);
+    w.rayDrift        = spinViewRay(uvAhead) - w.ray;
+    w.anchorDrift     = w.rayDrift * anchor.z;
     return w;
 }
 
-float3 sweepPoint(spinSweep w, float t)
+float3 sweepPointTrig(spinSweep w, float t, float sn, float cs)
 {
     float3 position = w.anchor - w.anchorDrift * t;
     float3 ray      = w.ray - w.rayDrift * t;
@@ -437,32 +441,44 @@ float3 sweepPoint(spinSweep w, float t)
     float facing = dot(ray, w.axis);
     if (facing * facing > 0.0025 * dot(ray, ray))
     {
-        float distance = dot(w.center, w.axis) / facing;
+        float distance = w.centerAlongAxis / facing;
         position = distance > 0.0 ? ray * distance : position;
     }
 
     float3 offset = position - w.center;
+    return w.center + offset * cs + cross(w.axis, offset) * sn + w.axis * dot(w.axis, offset) * (1.0 - cs);
+}
+
+float3 sweepPoint(spinSweep w, float t)
+{
     float sn, cs;
     sincos(-t * w.halfAngle, sn, cs);
-    return w.center + offset * cs + cross(w.axis, offset) * sn + w.axis * dot(w.axis, offset) * (1.0 - cs);
+    return sweepPointTrig(w, t, sn, cs);
 }
 
 float sweepLengthPx(spinSweep w, float2 uv, float2 resolution)
 {
+    float snHalf, csHalf;
+    sincos(0.5 * w.halfAngle, snHalf, csHalf);
+    float snFull = 2.0 * snHalf * csHalf;
+    float csFull = csHalf * csHalf - snHalf * snHalf;
+
     float longest = 0.0;
     [unroll] for (int side = -1; side <= 1; side += 2)
     {
         float lengthPx = 0.0;
         float2 previous = uv;
-        [unroll] for (int k = 1; k <= 4; ++k)
+        float viewDepth;
+        float2 mid = spinScreenPoint(sweepPointTrig(w, side * 0.5, -side * snHalf, csHalf), viewDepth);
+        if (viewDepth > 0.0)
         {
-            float viewDepth;
-            float2 next = spinScreenPoint(sweepPoint(w, side * k * 0.25), viewDepth);
-            if (viewDepth > 0.0)
-            {
-                lengthPx += length((next - previous) * resolution);
-                previous  = next;
-            }
+            lengthPx += length((mid - previous) * resolution);
+            previous  = mid;
+        }
+        float2 endP = spinScreenPoint(sweepPointTrig(w, float(side), -side * snFull, csFull), viewDepth);
+        if (viewDepth > 0.0)
+        {
+            lengthPx += length((endP - previous) * resolution);
         }
         longest = max(longest, lengthPx);
     }
@@ -513,9 +529,10 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
     float tClosest;
     float slack = max(orbit - axleApproach(s, normalize(w.ray), tClosest), 0.0);
 
-    int   taps      = clamp((int)ceil(lengthPx * 0.75), 8, SPIN_MAX_TAPS);
-    float tapStep   = rcp((float)taps);
-    float spacingSq = max(4.0 * lengthPx * lengthPx * tapStep * tapStep, 1.0);
+    float perceptualPx = lengthPx * (1080.0 / max(resolution.y, 1.0));
+    int   taps         = clamp((int)ceil(perceptualPx * 0.65), 6, SPIN_MAX_TAPS);
+    float tapStep      = rcp((float)taps);
+    float spacingSq    = max(4.0 * lengthPx * lengthPx * tapStep * tapStep, 1.0);
 
     float3 coveredColor = 0.0;
     float  coveredTint  = 0.0;
@@ -523,10 +540,21 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
     spinBackdrop still  = (spinBackdrop)0;
     spinBackdrop deeper = (spinBackdrop)0;
 
+    float tCur = lerp(-1.0, 1.0, noise * tapStep);
+    float tStep = 2.0 * tapStep;
+    float snCur, csCur;
+    sincos(-tCur * w.halfAngle, snCur, csCur);
+    float dSn, dCs;
+    sincos(-tStep * w.halfAngle, dSn, dCs);
+
     [loop] for (int i = 0; i < taps; ++i)
     {
-        float  t        = lerp(-1.0, 1.0, ((float)i + noise) * tapStep);
-        float3 position = sweepPoint(w, t);
+        float  t        = tCur;
+        float3 position = sweepPointTrig(w, t, snCur, csCur);
+        tCur           += tStep;
+        float nextCs    = csCur * dCs - snCur * dSn;
+        snCur           = snCur * dCs + csCur * dSn;
+        csCur           = nextCs;
         float  viewDepth;
         float2 tapUV    = spinScreenPoint(position, viewDepth);
         if (viewDepth <= 0.0 || !isValidSpinUV(tapUV))
@@ -624,17 +652,30 @@ float4 main(Input input) : SV_Target0
                        all(uv >= radialBounds.xy) && all(uv <= radialBounds.zw);
     if (hasSpinners)
     {
-        float centerLayer = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0).w;
-        uint spinIndex;
-        if (spinnerFind(centerLayer, spinIndex))
+        // Tight per-wheel screen AABB test rejects >95% of non-wheel pixels inside the
+        // coarse union rectangle before any velocity/depth fetch or 3D ray intersection.
+        uint hitMask = 0u;
+        uint spinCount = (uint)jitterUV.w;
+        [loop] for (uint wi = 0u; wi < spinCount; ++wi)
         {
-            s        = spinnerLoad(spinIndex);
-            spinning = abs(sweptHalfAngle(s, exposure.x)) >= 1e-4;
-            anchor   = spinnerAnchor(s, uv);
+            float4 wb = radialWheelBounds[wi];
+            if (all(uv >= wb.xy) && all(uv <= wb.zw))
+                hitMask |= (1u << wi);
         }
-        else
+        if (hitMask != 0u)
         {
-            swept = spinnerInFront(uv, s, anchor);
+            float centerLayer = velocity.SampleLevel(velocitySampler, uv + jitterUV.xy, 0).w;
+            uint spinIndex;
+            if (spinnerFind(centerLayer, spinIndex))
+            {
+                s        = spinnerLoad(spinIndex);
+                spinning = abs(sweptHalfAngle(s, exposure.x)) >= 1e-4;
+                anchor   = spinnerAnchor(s, uv);
+            }
+            else
+            {
+                swept = spinnerInFront(uv, hitMask, s, anchor);
+            }
         }
     }
     if (spinning)

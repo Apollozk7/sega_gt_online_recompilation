@@ -1091,16 +1091,22 @@ class XboxGraphics
     void render_headlight_shadow_maps(SDL_GPUTexture* source);
     float ao_radius = 1, ao_intensity = 1;
     SceneFilter scene_depth, camera_velocity, race_velocity, motion_tiles, motion_neighbors, camera_blur;
-    SceneFilter dof_prefilter, dof_dilate_h, dof_dilate_v, dof_bokeh, dof_postfilter, dof_composite;
+    SceneFilter dof_prefilter, dof_prefilter_far, dof_dilate_h, dof_dilate_v, dof_bokeh, dof_bokeh_far, dof_postfilter, dof_postfilter_far, dof_composite;
     SDL_GPUTexture* dof_near_pre = nullptr, *dof_near_bokeh = nullptr, *dof_near_smooth = nullptr;
+    unsigned dof_near_width = 0, dof_near_height = 0;
     struct DofState
     {
         bool active = false;
         float near_focus = 0.f;
         float far_focus = 0.f;
+        float near_scale = 1.f;
+        float radius_scale = 1.f;
     };
     DofState pending_dof{};
     bool modern_dof_applied = false;
+    float player_car_dof_z = 0.f;
+    SDL_GPUTexture* player_car_dof_target = nullptr;
+    DofState resolve_scene_dof(SDL_GPUTexture* source, bool parked) const;
     SDL_GPUComputePipeline* motion_tile_compute = nullptr;
     std::array<SDL_GPUTexture*, 3> filter_color_pool{};
     unsigned filter_color_pool_w = 0, filter_color_pool_h = 0;
@@ -1127,6 +1133,7 @@ class XboxGraphics
     SDL_GPUTexture* apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,
                                          const std::array<float, 4>& depth_proj,
                                          const std::array<float, 4>& jitter_uv,
+                                         const DofState& dof,
                                          unsigned width, unsigned height,
                                          SDL_GPUTexture* out_target);
     SDL_GPUTexture* apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GPUTexture* source, SDL_GPUTexture* depth,

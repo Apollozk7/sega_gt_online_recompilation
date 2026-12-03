@@ -1,19 +1,149 @@
 #include "dof_common.hlsli"
 
 Texture2D<float4> farPreTex : register(t0, space2);
+SamplerState farPreSampler : register(s0, space2);
+#ifndef DOF_FAR_ONLY
 Texture2D<float4> nearPreTex : register(t1, space2);
 Texture2D<float2> dilatedCocTex : register(t2, space2);
-SamplerState farPreSampler : register(s0, space2);
 SamplerState nearPreSampler : register(s1, space2);
 SamplerState dilatedSampler : register(s2, space2);
+#endif
 
+// Precomputed concentric circular aperture disc offsets (1 + 6 + 12 + 18 = 37 taps)
+// with per-ring phase stagger so a single per-pixel 2x2 rotation eliminates all inner-loop trig.
+static const float2 kRing1[6] = {
+    float2( 0.8660254,  0.5000000), float2( 0.0000000,  1.0000000), float2(-0.8660254,  0.5000000),
+    float2(-0.8660254, -0.5000000), float2( 0.0000000, -1.0000000), float2( 0.8660254, -0.5000000)
+};
+
+static const float2 kRing2[12] = {
+    float2( 0.5000000,  0.8660254), float2( 0.0000000,  1.0000000), float2(-0.5000000,  0.8660254),
+    float2(-0.8660254,  0.5000000), float2(-1.0000000,  0.0000000), float2(-0.8660254, -0.5000000),
+    float2(-0.5000000, -0.8660254), float2( 0.0000000, -1.0000000), float2( 0.5000000, -0.8660254),
+    float2( 0.8660254, -0.5000000), float2( 1.0000000,  0.0000000), float2( 0.8660254,  0.5000000)
+};
+
+static const float2 kRing3[18] = {
+    float2( 1.0000000,  0.0000000), float2( 0.9396926,  0.3420201), float2( 0.7660444,  0.6427876),
+    float2( 0.5000000,  0.8660254), float2( 0.1736482,  0.9848078), float2(-0.1736482,  0.9848078),
+    float2(-0.5000000,  0.8660254), float2(-0.7660444,  0.6427876), float2(-0.9396926,  0.3420201),
+    float2(-1.0000000,  0.0000000), float2(-0.9396926, -0.3420201), float2(-0.7660444, -0.6427876),
+    float2(-0.5000000, -0.8660254), float2(-0.1736482, -0.9848078), float2( 0.1736482, -0.9848078),
+    float2( 0.5000000, -0.8660254), float2( 0.7660444, -0.6427876), float2( 0.9396926, -0.3420201)
+};
+
+static const float kTwoPi = 6.28318530718;
+
+float2 rotDir(float2 d, float cs, float sn)
+{
+    return float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+}
+
+void accumFarTap(float2 uv, float2 dir, float tapDist, float2 invHalf, float maxR, float centerA, float discEdge,
+                 inout float3 accColor, inout float accWeight)
+{
+    float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
+    float4 s = farPreTex.SampleLevel(farPreSampler, sampleUV, 0);
+    float sR = s.a * maxR;
+    float overlap = saturate((sR - tapDist + 0.85) / 1.5);
+    float bgGuard = smoothstep(centerA * 0.35, centerA * 0.75, s.a);
+    float w = overlap * bgGuard * discEdge;
+    float luma = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+    w *= (1.0 + 0.12 * saturate(luma - 0.9));
+    accColor += s.rgb * w;
+    accWeight += w;
+}
+
+float4 gatherFarBokeh(float2 uv, float4 centerFar, float2 invHalf, float maxR, float rotCs, float rotSn)
+{
+    if (centerFar.a <= 0.004)
+    {
+        return 0.0;
+    }
+
+    float gatherR = centerFar.a * maxR;
+    float3 accColor = centerFar.rgb;
+    float accWeight = 1.0;
+
+    // Adaptive ring count based on actual CoC pixel radius:
+    // small blur radii need only 1-2 rings, while large discs use all 3 rings (37 taps).
+    if (gatherR <= 2.2)
+    {
+        float tapDist = gatherR;
+        [unroll] for (int k = 0; k < 6; ++k)
+        {
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), tapDist, invHalf, maxR, centerFar.a, 0.92, accColor, accWeight);
+        }
+    }
+    else if (gatherR <= 4.8)
+    {
+        float d1 = gatherR * 0.5;
+        float d2 = gatherR;
+        [unroll] for (int k = 0; k < 6; ++k)
+        {
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, centerFar.a, 0.985, accColor, accWeight);
+        }
+        [unroll] for (int k2 = 0; k2 < 12; ++k2)
+        {
+            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, centerFar.a, 0.90, accColor, accWeight);
+        }
+    }
+    else
+    {
+        float d1 = gatherR * (1.0 / 3.0);
+        float d2 = gatherR * (2.0 / 3.0);
+        float d3 = gatherR;
+        [unroll] for (int k = 0; k < 6; ++k)
+        {
+            accumFarTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, centerFar.a, 0.995, accColor, accWeight);
+        }
+        [unroll] for (int k2 = 0; k2 < 12; ++k2)
+        {
+            accumFarTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, centerFar.a, 0.96, accColor, accWeight);
+        }
+        [unroll] for (int k3 = 0; k3 < 18; ++k3)
+        {
+            accumFarTap(uv, rotDir(kRing3[k3], rotCs, rotSn), d3, invHalf, maxR, centerFar.a, 0.88, accColor, accWeight);
+        }
+    }
+
+    return float4(accColor / max(accWeight, 1e-4), saturate(centerFar.a * 10.0));
+}
+
+#ifdef DOF_FAR_ONLY
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
+{
+    float4 centerFar = farPreTex.Load(int3(int2(position.xy), 0));
+    if (centerFar.a <= 0.004)
+    {
+        return 0.0;
+    }
+
+    float maxR = focusParams.z;
+    float2 invHalf = 1.0 / max(dimensions.zw, 1.0);
+    float baseAngle = (dofIgn(position.xy) - 0.5) * (kTwoPi / 18.0);
+    float rotSn, rotCs;
+    sincos(baseAngle, rotSn, rotCs);
+    return gatherFarBokeh(uv, centerFar, invHalf, maxR, rotCs, rotSn);
+}
+#else
 struct Output
 {
     float4 farBokeh : SV_Target0;
     float4 nearBokeh : SV_Target1;
 };
 
-static const float kTwoPi = 6.28318530718;
+void accumNearTap(float2 uv, float2 dir, float tapDist, float2 invHalf, float maxR, float discEdge,
+                  inout float3 accColor, inout float accWeight)
+{
+    float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
+    float4 s = nearPreTex.SampleLevel(nearPreSampler, sampleUV, 0);
+    float sR = s.a * maxR;
+    float overlap = saturate((sR - tapDist + 0.95) / 1.5) * smoothstep(0.002, 0.04, s.a);
+    float w = overlap * discEdge;
+    accColor += s.rgb * w;
+    accWeight += w;
+}
 
 Output main(float4 position : SV_Position, float2 uv : TEXCOORD0)
 {
@@ -29,55 +159,17 @@ Output main(float4 position : SV_Position, float2 uv : TEXCOORD0)
 
     float maxR = focusParams.z;
     float2 invHalf = 1.0 / max(dimensions.zw, 1.0);
-    // Subtle per-pixel angular jitter eliminates concentric ring stepping while staying smooth after tent post-filter.
-    float baseAngle = (dofIgn(position.xy) - 0.5) * (kTwoPi / 24.0);
+    float baseAngle = (dofIgn(position.xy) - 0.5) * (kTwoPi / 18.0);
+    float rotSn, rotCs;
+    sincos(baseAngle, rotSn, rotCs);
 
     int2 centerPx = int2(position.xy);
     float4 centerFar = farPreTex.Load(int3(centerPx, 0));
-    float4 centerNear = nearPreTex.Load(int3(centerPx, 0));
+    o.farBokeh = gatherFarBokeh(uv, centerFar, invHalf, maxR, rotCs, rotSn);
 
-    // --- Far-field concentric circular bokeh gather (4 rings: 1 + 6 + 12 + 18 + 24 = 61 taps) ---
-    if (centerFar.a > 0.004)
-    {
-        float gatherR = centerFar.a * maxR;
-        float3 accColor = centerFar.rgb;
-        float accWeight = 1.0;
-
-        [unroll] for (int ring = 1; ring <= 4; ++ring)
-        {
-            float ringFrac = float(ring) * 0.25;
-            float tapDist = ringFrac * gatherR;
-            int ringCount = ring * 6;
-            float angleStep = kTwoPi / float(ringCount);
-            float ringAngle0 = baseAngle + float(ring) * 0.52359877;
-            // Subtle optical aperture disc edge (creamy yet clearly circular).
-            float discEdge = lerp(1.0, 0.88, ringFrac * ringFrac * ringFrac);
-
-            [loop] for (int k = 0; k < ringCount; ++k)
-            {
-                float a = ringAngle0 + float(k) * angleStep;
-                float2 dir = float2(cos(a), sin(a));
-                float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
-                float4 s = farPreTex.SampleLevel(farPreSampler, sampleUV, 0);
-                float sR = s.a * maxR;
-                // Only accept samples whose CoC reaches the center AND isn't a sharp foreground silhouette.
-                float overlap = saturate((sR - tapDist + 0.85) / 1.5);
-                float bgGuard = smoothstep(centerFar.a * 0.35, centerFar.a * 0.75, s.a);
-                float w = overlap * bgGuard * discEdge;
-                // Preserve luminous HDR highlights naturally in bokeh discs.
-                float luma = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
-                w *= (1.0 + 0.12 * saturate(luma - 0.9));
-                accColor += s.rgb * w;
-                accWeight += w;
-            }
-        }
-
-        o.farBokeh = float4(accColor / max(accWeight, 1e-4), saturate(centerFar.a * 10.0));
-    }
-
-    // --- Near-field concentric circular bokeh gather (soft foreground bleed over sharp subjects) ---
     if (dilated.x > 0.004)
     {
+        float4 centerNear = nearPreTex.Load(int3(centerPx, 0));
         float nearGatherR = dilated.x * maxR;
         float3 accColor = 0.0;
         float accWeight = 0.0;
@@ -85,31 +177,47 @@ Output main(float4 position : SV_Position, float2 uv : TEXCOORD0)
         accColor += centerNear.rgb * centerW;
         accWeight += centerW;
 
-        [unroll] for (int ring = 1; ring <= 4; ++ring)
+        float totalTaps = 37.0;
+        if (nearGatherR <= 2.2)
         {
-            float ringFrac = float(ring) * 0.25;
-            float tapDist = ringFrac * nearGatherR;
-            int ringCount = ring * 6;
-            float angleStep = kTwoPi / float(ringCount);
-            float ringAngle0 = baseAngle + float(ring) * 0.52359877;
-            float discEdge = lerp(1.0, 0.88, ringFrac * ringFrac * ringFrac);
-
-            [loop] for (int k = 0; k < ringCount; ++k)
+            totalTaps = 7.0;
+            [unroll] for (int k = 0; k < 6; ++k)
             {
-                float a = ringAngle0 + float(k) * angleStep;
-                float2 dir = float2(cos(a), sin(a));
-                float2 sampleUV = saturate(uv + dir * tapDist * invHalf);
-                float4 s = nearPreTex.SampleLevel(nearPreSampler, sampleUV, 0);
-                float sR = s.a * maxR;
-                float overlap = saturate((sR - tapDist + 0.95) / 1.5) * smoothstep(0.002, 0.04, s.a);
-                float w = overlap * discEdge;
-                accColor += s.rgb * w;
-                accWeight += w;
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.92, accColor, accWeight);
+            }
+        }
+        else if (nearGatherR <= 4.8)
+        {
+            totalTaps = 19.0;
+            float d1 = nearGatherR * 0.5;
+            [unroll] for (int k = 0; k < 6; ++k)
+            {
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, 0.985, accColor, accWeight);
+            }
+            [unroll] for (int k2 = 0; k2 < 12; ++k2)
+            {
+                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.90, accColor, accWeight);
+            }
+        }
+        else
+        {
+            float d1 = nearGatherR * (1.0 / 3.0);
+            float d2 = nearGatherR * (2.0 / 3.0);
+            [unroll] for (int k = 0; k < 6; ++k)
+            {
+                accumNearTap(uv, rotDir(kRing1[k], rotCs, rotSn), d1, invHalf, maxR, 0.995, accColor, accWeight);
+            }
+            [unroll] for (int k2 = 0; k2 < 12; ++k2)
+            {
+                accumNearTap(uv, rotDir(kRing2[k2], rotCs, rotSn), d2, invHalf, maxR, 0.96, accColor, accWeight);
+            }
+            [unroll] for (int k3 = 0; k3 < 18; ++k3)
+            {
+                accumNearTap(uv, rotDir(kRing3[k3], rotCs, rotSn), nearGatherR, invHalf, maxR, 0.88, accColor, accWeight);
             }
         }
 
-        // Physical coverage fraction across the 61-tap aperture disc: ~0.5 at silhouette edges, 1.0 inside.
-        float coverage = saturate((accWeight / 61.0) * 1.25);
+        float coverage = saturate((accWeight / totalTaps) * 1.25);
         float interior = smoothstep(0.015, 0.16, centerNear.a);
         float nearAlpha = max(coverage, interior);
         if (accWeight > 1e-4)
@@ -120,3 +228,4 @@ Output main(float4 position : SV_Position, float2 uv : TEXCOORD0)
 
     return o;
 }
+#endif

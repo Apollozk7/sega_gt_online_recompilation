@@ -1509,6 +1509,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     frame_mirror_view = {};
     pending_dof = {};
     modern_dof_applied = false;
+    player_car_dof_z = 0.f;
+    player_car_dof_target = nullptr;
     cached_color_target = nullptr;
     cached_color_target_depth_ready = false;
     baseline_source = baseline_depth = nullptr;
@@ -1674,6 +1676,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     flip_read = (flip_read + 1) % flip_modulo;
     ++hd_ui_frame_index;
     hd_ui_frame_pixels = 0;
+    ui_upscaler.tick_frame();
     if (!logged_present)
     {
         log << "SDL presented Xbox scanout at 0x" << std::hex << address << std::dec << std::endl;
@@ -1790,7 +1793,7 @@ XboxGraphics::~XboxGraphics()
     for (auto* texture : pre_dlss_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_down) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_up) if (texture) SDL_ReleaseGPUTexture(device, texture);
-    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal, &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_postfilter, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
+    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal, &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far, &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
     {
         if (filter->output) SDL_ReleaseGPUTexture(device, filter->output);
         if (filter->pipeline) SDL_ReleaseGPUGraphicsPipeline(device, filter->pipeline);

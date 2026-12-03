@@ -236,6 +236,8 @@ struct XboxInterpFilterOp
     bool exposure_cut = false;
     bool dof_active = false;
     float dof_near_focus = 0.f, dof_far_focus = 0.f;
+    float dof_near_scale = 1.f, dof_radius_scale = 1.f;
+    float dof_car_z = 0.f;
     uint32_t shadow_caster_count = 0;
     SDL_GPUTexture* shadow_casters_target = nullptr;
 };
