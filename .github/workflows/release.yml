@@ -266,10 +266,10 @@ jobs:
             build-essential ninja-build pkg-config curl unzip \
             python3 python3-capstone \
             libfreetype-dev zlib1g-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
-            libwayland-dev libxkbcommon-dev wayland-protocols \
-            libegl-dev libgl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxrender-dev libxinerama-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev \
+            libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev libvulkan-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libibus-1.0-dev
           cmake --version
           g++ --version
           python3 -c "import capstone; print('capstone', capstone.__version__)"
