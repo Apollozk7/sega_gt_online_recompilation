@@ -756,8 +756,9 @@ void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr
     // and deferred replays (0x3f204 sorted car queue, 0x172690) are excluded so the room stays
     // stationary and deferred draws never rotate twice.
     // Showroom floor (0x572198 / asset 0x2914) and contact shadow (0x572188 / asset 0x2912) are
-    // rotated per-material inside sega_draw_material_list so pass 0x13 (0x7a4ca / 0x16262a) and
-    // pass 0x14 (0x5d070) apply the exact same 1x rotation without double-rotating mat[01].
+    // rotated per-material inside begin_material_draw / transparent_material_draw so pass 0x13
+    // (0x7a4ca / 0x16262a) and pass 0x14 (0x5d070) apply the exact same 1x rotation even across
+    // NV2A pushbuffer ring-wrap bailouts in sega_draw_material_list (0x172b50).
     bool is_turntable_part = false;
     switch (caller_16f8a0)
     {

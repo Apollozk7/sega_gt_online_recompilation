@@ -3500,11 +3500,75 @@ uint32_t prepare_material_flags(Cpu& cpu, XboxFiles& files, XboxGraphics* graphi
     return 0x172023;
 }
 
+struct ShowroomFloorWorldOverride
+{
+    bool active = false;
+    uint32_t world_addr = 0;
+    uint8_t saved_world[64]{};
+};
+
+static ShowroomFloorWorldOverride g_showroom_floor_world_override;
+
+static float showroom_floor_material_yaw(Cpu& cpu, XboxInput* input, uint32_t material)
+{
+    if (!material || !input || !input->qol || cpu.rd32(0x51fc60u) >= 3u) return 0.f;
+    const float yaw = input->qol->active_turntable_yaw();
+    if (std::abs(yaw) < 1e-6f) return 0.f;
+
+    const auto material_in_mesh = [&](uint32_t mesh_ptr) -> bool
+    {
+        if (!mesh_ptr) return false;
+        const uint32_t count = cpu.rd32(mesh_ptr + 0x24u);
+        if (count == 0 || count > 256u) return false;
+        const uint32_t base = cpu.rd32(mesh_ptr + 0x28u);
+        if (!base || material < base) return false;
+        const uint32_t diff = material - base;
+        return diff < count * 0xe8u && (diff % 0xe8u) == 0;
+    };
+
+    // Showroom floor 0x572198 (asset 0x2914): mat[00] (tex0==0) is the stationary outer border ring
+    // while mat[01] (tex0!=0, R<=6.25m) is the rotating circular tiled turntable floor.
+    if (material_in_mesh(cpu.rd32(0x572198u)) && cpu.rd32(material + 0x94u) != 0)
+        return yaw;
+    // Showroom contact shadow 0x572188 (asset 0x2912): rotate all materials with the car across
+    // both pass 3 and pass 0x13.
+    if (material_in_mesh(cpu.rd32(0x572188u)))
+        return yaw;
+    return 0.f;
+}
+
+static void restore_showroom_floor_world(Cpu& cpu, XboxGraphics* graphics, std::ostream& log)
+{
+    if (!g_showroom_floor_world_override.active) return;
+    if (graphics) graphics->consume_commands_inline(cpu, log);
+    std::memcpy(cpu.host(g_showroom_floor_world_override.world_addr), g_showroom_floor_world_override.saved_world, 64);
+    cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
+    g_showroom_floor_world_override.active = false;
+    g_showroom_floor_world_override.world_addr = 0;
+}
+
 uint32_t begin_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* graphics, XboxInput* input,
                              XboxAudio& audio, std::ostream& log)
 {
+    restore_showroom_floor_world(cpu, graphics, log);
     const uint32_t deferred_ret_pc = cpu.rd32(cpu.r[4]);
     const bool from_deferred_queue = (deferred_ret_pc == 0x1728fau || deferred_ret_pc == 0x172936u);
+    const uint32_t entry_material = cpu.rd32(cpu.r[4] + 4);
+    if (!from_deferred_queue)
+    {
+        const float floor_yaw = showroom_floor_material_yaw(cpu, input, entry_material);
+        if (std::abs(floor_yaw) >= 1e-6f)
+        {
+            if (graphics) graphics->consume_commands_inline(cpu, log);
+            const uint32_t dev = cpu.rd32(0x214f88);
+            const uint32_t world_addr = dev + 0xc60u + 6u * 64u;
+            g_showroom_floor_world_override.active = true;
+            g_showroom_floor_world_override.world_addr = world_addr;
+            std::memcpy(g_showroom_floor_world_override.saved_world, cpu.host(world_addr), 64);
+            XboxQol::rotate_world_matrix_y(cpu, world_addr, floor_yaw);
+            cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
+        }
+    }
     if (graphics)
     {
         if (from_deferred_queue)
@@ -3788,6 +3852,7 @@ uint32_t finish_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* graphics
         }
     }
     if (cpu.eip == 0x17208e) cpu.wr32(0x214dfc, cpu.r[6]);
+    restore_showroom_floor_world(cpu, graphics, log);
     cpu.r[7] = cpu.pop32();
     cpu.r[0] = (cpu.r[0] & ~0xffu) | 1;
     cpu.r[6] = cpu.pop32();
@@ -4653,8 +4718,10 @@ uint32_t transparent_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* gra
             return cpu.pop32();
         }
         if (graphics) graphics->record_deferred_car_mesh(cpu, uint32_t(count), material);
+        const float floor_yaw = showroom_floor_material_yaw(cpu, input, material);
+        const bool rotate_deferred_floor = std::abs(floor_yaw) >= 1e-6f;
         bool pushed_world = false;
-        if (cpu.rd32(0x5f5f40) == 0)
+        if (cpu.rd32(0x5f5f40) == 0 || rotate_deferred_floor)
         {
             const int32_t mcount = int32_t(cpu.rd32(0x5f5f44));
             if (mcount >= 0x1f4)
@@ -4662,10 +4729,13 @@ uint32_t transparent_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* gra
                 cpu.r[0] &= ~0xffu;
                 return cpu.pop32();
             }
-            cpu.wr32(0x5f5f40, 1u);
+            cpu.wr32(0x5f5f40, rotate_deferred_floor ? 0u : 1u);
             cpu.wr32(0x5f5f44, uint32_t(mcount + 1));
             const uint32_t dev = cpu.rd32(0x214f88);
-            std::memcpy(cpu.host(0x5ee240u + uint32_t(mcount) * 0x40u), cpu.host(dev + 0xde0u), 64);
+            const uint32_t dst_world = 0x5ee240u + uint32_t(mcount) * 0x40u;
+            std::memcpy(cpu.host(dst_world), cpu.host(dev + 0xde0u), 64);
+            if (rotate_deferred_floor)
+                XboxQol::rotate_world_matrix_y(cpu, dst_world, floor_yaw);
             pushed_world = true;
         }
         const uint32_t entry = 0x5f5f48u + uint32_t(count) * 0x74u;
@@ -4836,15 +4906,6 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             if (bail) return bail;
         }
     }
-    const uint32_t showroom_floor_mesh = cpu.rd32(0x572198);
-    const uint32_t showroom_shadow_mesh = cpu.rd32(0x572188);
-    const bool is_showroom_floor = showroom_floor_mesh && mesh_ptr == showroom_floor_mesh;
-    const bool is_showroom_shadow = showroom_shadow_mesh && mesh_ptr == showroom_shadow_mesh;
-    const float showroom_floor_yaw = (cpu.rd32(0x51fc60u) < 3u && (is_showroom_floor || is_showroom_shadow) && input && input->qol)
-                                         ? input->qol->active_turntable_yaw()
-                                         : 0.f;
-    if (std::abs(showroom_floor_yaw) >= 1e-6f)
-        graphics->consume_commands_inline(cpu, log);
     const int32_t count = int32_t(cpu.rd32(mesh_ptr + 0x24));
     cpu.wr32(frame_esp + 0x14, 0);
     for (int32_t i = 0; i < count; ++i)
@@ -4859,31 +4920,6 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             return 0x172bd0;
         }
         const uint32_t material = cpu.rd32(mesh_ptr + 0x28) + mat_offset;
-        // For showroom floor 0x572198 (asset 0x2914), mat[00] (tex0==0) is the stationary outer border ring
-        // while mat[01] (tex0!=0, R<=6.25m) is the circular tiled turntable floor. For showroom contact
-        // shadow 0x572188 (asset 0x2912), rotate all materials with the car across both pass 3 and pass 0x13.
-        const bool rotate_floor_mat = std::abs(showroom_floor_yaw) >= 1e-6f &&
-                                      (is_showroom_shadow || cpu.rd32(material + 0x94u) != 0);
-        uint32_t saved_world_addr = 0;
-        uint8_t saved_world[64];
-        const auto apply_floor_rot = [&]()
-        {
-            if (!rotate_floor_mat) return;
-            const uint32_t dev = cpu.rd32(0x214f88);
-            saved_world_addr = dev + 0xc60u + 6u * 64u;
-            std::memcpy(saved_world, cpu.host(saved_world_addr), 64);
-            XboxQol::rotate_world_matrix_y(cpu, saved_world_addr, showroom_floor_yaw);
-            cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
-            if (cpu.rd32(0x498c30) != 0) cpu.wr32(0x5f5f40, 0);
-        };
-        const auto restore_floor_rot = [&]()
-        {
-            if (!saved_world_addr) return;
-            std::memcpy(cpu.host(saved_world_addr), saved_world, 64);
-            cpu.wr32(0x214ae8, cpu.rd32(0x214ae8) | cpu.rd32(0x212c50 + 4 * 6));
-            if (cpu.rd32(0x498c30) != 0) cpu.wr32(0x5f5f40, 0);
-            saved_world_addr = 0;
-        };
         const bool override_mode = (cpu.rd8(0x628d19) != 0);
         const uint32_t mat_flags = cpu.rd32(material + 4);
         if (override_mode || (mat_flags & 0x40u))
@@ -4894,7 +4930,6 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
                 if (bail) return bail;
                 first_material = false;
             }
-            apply_floor_rot();
             cpu.r[3] = (cpu.r[3] & ~0xffu) | (first_material ? 1u : 0u);
             cpu.r[5] = mat_offset;
             cpu.r[6] = material;
@@ -4903,11 +4938,7 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
             cpu.push32(0x172d30);
             cpu.eip = 0x172220;
             const uint32_t next = transparent_material_draw(cpu, files, graphics, input, audio, log);
-            // Only restore the unrotated matrix after the draw actually completed; on a guest
-            // bailout (e.g. combiner compile during car switch), the guest code still needs
-            // the rotated matrix to draw the circular floor, and 0x172a4d restores WORLD after.
             if (next != 0x172d30) return next;
-            restore_floor_rot();
             cpu.r[4] += 4;
             continue;
         }
@@ -4941,7 +4972,6 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
         }
         // Populate registers matching 0x172d06: PUSH ESI; CALL 0x171db0 so any
         // interior bailout from begin_material_draw returns seamlessly to 0x172d0c.
-        apply_floor_rot();
         cpu.r[3] = (cpu.r[3] & ~0xffu) | (first_material ? 1u : 0u);
         cpu.r[5] = mat_offset;
         cpu.r[6] = material;
@@ -4951,7 +4981,6 @@ uint32_t sega_draw_material_list(Cpu& cpu, XboxFiles& files, XboxGraphics* graph
         cpu.eip = 0x171db0;
         const uint32_t next = begin_material_draw(cpu, files, graphics, input, audio, log);
         if (next != 0x172d0c) return next;
-        restore_floor_rot();
         cpu.r[4] += 4; // pop material arg
     }
     cpu.wr32(0x498b2c, cpu.rd32(0x498b28));
