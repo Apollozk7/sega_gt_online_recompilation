@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu.h"
+#include "app/crash_report.h"
 #include "app/frame_stats.h"
 #include "render/inferred_materials.h"
 #include "render/temporal_upscaler.h"
@@ -661,9 +662,11 @@ class XboxGraphics
         Vertex last_vertex{};
         std::vector<uint16_t> ib_shadow;
     };
-    static constexpr uint32_t static_packed_capacity = 2097152;   // 64 MiB of unified 32B StaticVertex
-    static constexpr uint32_t static_expanded_capacity = 48u * 1024u * 1024u; // 48 MiB of packed DrawVertex
-    static constexpr uint32_t static_ib_capacity = 8u * 1024u * 1024u; // 16 MiB of uint16_t
+    uint32_t static_packed_capacity = 2097152;   // 64 MiB of unified 32B StaticVertex (24 MiB on <=4 GB VRAM)
+    uint32_t static_expanded_capacity = 48u * 1024u * 1024u; // 48 MiB of packed DrawVertex (16 MiB on <=4 GB VRAM)
+    uint32_t static_ib_capacity = 8u * 1024u * 1024u; // 16 MiB of uint16_t (6 MiB on <=4 GB VRAM)
+    bool low_vram = false;
+    uint64_t dedicated_vram_mb = 0;
     SDL_GPUBuffer* static_packed_vb = nullptr;
     SDL_GPUBuffer* static_expanded_vb = nullptr;
     SDL_GPUBuffer* static_ib = nullptr;
@@ -674,8 +677,13 @@ class XboxGraphics
     uint32_t static_upload_capacity = 0, static_upload_cursor = 0;
     uint32_t static_packed_cursor = 0, static_expanded_cursor = 0, static_ib_cursor = 0;
     uint32_t static_cache_generation = 1;
+    uint32_t static_draw_victim = 0;
+    uint32_t static_expanded_victim = 0;
     std::vector<StaticDrawEntry> static_draws;
     std::vector<StaticExpandedDrawEntry> static_expanded_draws;
+    std::vector<StaticVertex> static_packed_scratch;
+    std::vector<uint16_t> static_ib_scratch;
+    std::vector<uint8_t> static_expanded_scratch;
     void ensure_static_buffers();
     void reset_static_cache();
     bool try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned count, PackedSpan& out);
@@ -1034,12 +1042,12 @@ class XboxGraphics
         unsigned count = 0;
         std::array<HeadlightSource, 6> lamps{};
     };
-    static constexpr unsigned sun_cascade_size = 2048;
+    unsigned sun_cascade_size = 2048;
     static constexpr unsigned sun_cascade_count = 4;
     static constexpr unsigned sun_atlas_cols = 2;
     static constexpr unsigned sun_atlas_rows = 2;
-    static constexpr unsigned player_shadow_size = 2048;
-    static constexpr unsigned point_shadow_size = 1536;
+    unsigned player_shadow_size = 2048;
+    unsigned point_shadow_size = 1536;
     static constexpr unsigned point_atlas_cols = 3;
     static constexpr unsigned point_atlas_rows = 2;
     static constexpr unsigned max_headlight_cars = 6;
@@ -1787,10 +1795,32 @@ public:
         mark_submission = reinterpret_cast<MarkSubmission>(SDL_GetPointerProperty(properties, "sgt.d3d12.mark_submission", nullptr));
         signal_queue = reinterpret_cast<SignalQueue>(SDL_GetPointerProperty(properties, "sgt.d3d12.signal_queue", nullptr));
         share_vertex_uniform = reinterpret_cast<ShareVertexUniform>(SDL_GetPointerProperty(properties, "sgt.d3d12.share_vertex_uniform", nullptr));
-        create_mapped_draw = reinterpret_cast<CreateDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.create_draw_buffer", nullptr));
-        map_mapped_draw = reinterpret_cast<MapDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.map_draw_buffer", nullptr));
+        // Only use persistently-mapped draw/static buffers when the GPU supports D3D12_HEAP_TYPE_GPU_UPLOAD (ReBAR).
+        // Without it, SGT_CreateMappedDrawBuffer falls back to D3D12_HEAP_TYPE_UPLOAD (system RAM over PCIe),
+        // which forces every vertex fetch, index fetch, and draw_table/draw_lights shader read across the PCIe bus.
+        const bool has_gpu_upload_heap = SDL_GetBooleanProperty(properties, "sgt.d3d12.gpu_upload_heap", false) &&
+            !SDL_getenv("SGT_FORCE_NO_GPU_UPLOAD_HEAP");
+        if (has_gpu_upload_heap)
+        {
+            create_mapped_draw = reinterpret_cast<CreateDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.create_draw_buffer", nullptr));
+            map_mapped_draw = reinterpret_cast<MapDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.map_draw_buffer", nullptr));
+        }
+        dedicated_vram_mb = sgt::host::d3d12_dedicated_vram_mb();
+        low_vram = (dedicated_vram_mb > 0 && dedicated_vram_mb <= 4096) || SDL_getenv("SGT_LOW_VRAM") != nullptr;
+        if (low_vram)
+        {
+            static_packed_capacity = 786432;             // 24 MiB of 32B StaticVertex
+            static_expanded_capacity = 16u * 1024u * 1024u; // 16 MiB of packed DrawVertex
+            static_ib_capacity = 3u * 1024u * 1024u;     // 6 MiB of uint16_t indices
+            sun_cascade_size = 1024;                     // 2048x2048 atlas (16 MB vs 64 MB)
+            player_shadow_size = 1024;                   // 1024x1024 (4 MB vs 16 MB)
+            point_shadow_size = 768;                     // 2304x1536 atlas (13.5 MB vs 54 MB)
+        }
+        prev_use_mirror = use_mirror;
         start_pipeline_warmup();
     }
+    bool prev_use_mirror = true;
+    void release_enhanced_resources();
     XboxInterpolationState interp{};
     float interp_blur_scale = 1.0f;
     bool interp_recording_active() const { return interp.enabled && interp.scene_active && !interp.replaying && interp.current != nullptr; }

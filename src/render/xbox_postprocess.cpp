@@ -2588,18 +2588,6 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         player_shadow_map = SDL_CreateGPUTexture(device, &desc);
         if (!player_shadow_map) throw std::runtime_error(SDL_GetError());
     }
-    if (!point_shadow_atlas)
-    {
-        SDL_GPUTextureCreateInfo desc{};
-        desc.type = SDL_GPU_TEXTURETYPE_2D;
-        desc.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-        desc.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        desc.width = point_shadow_size * point_atlas_cols;
-        desc.height = point_shadow_size * point_atlas_rows;
-        desc.layer_count_or_depth = desc.num_levels = 1;
-        point_shadow_atlas = SDL_CreateGPUTexture(device, &desc);
-        if (!point_shadow_atlas) throw std::runtime_error(SDL_GetError());
-    }
     ensure_shadow_compare_sampler();
     const bool has_local_point = !csm_only && stage_lighting.valid && stage_lighting.local_light_count > 0;
     const bool has_dir_light = depth_info.key_light[3] > 0.f;
@@ -3225,6 +3213,19 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             {{-1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, { 0.f, 0.f,-1.f}}, // 5: -Z
         };
 
+        if (!point_shadow_atlas)
+        {
+            SDL_GPUTextureCreateInfo desc{};
+            desc.type = SDL_GPU_TEXTURETYPE_2D;
+            desc.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+            desc.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            desc.width = point_shadow_size * point_atlas_cols;
+            desc.height = point_shadow_size * point_atlas_rows;
+            desc.layer_count_or_depth = desc.num_levels = 1;
+            point_shadow_atlas = SDL_CreateGPUTexture(device, &desc);
+            if (!point_shadow_atlas) throw std::runtime_error(SDL_GetError());
+        }
+
         SDL_GPUDepthStencilTargetInfo depth_target_info{};
         depth_target_info.texture = point_shadow_atlas;
         depth_target_info.clear_depth = 1.f;
@@ -3485,8 +3486,12 @@ void XboxGraphics::render_headlight_shadow_maps(SDL_GPUTexture* source)
     frame_headlights = sampled_headlights;
     frame_headlights.has_shadows = false;
 
-    // Lazy-create headlight shadow atlas and comparison sampler once so headlights_apply
-    // always binds valid comparison-enabled resources even when shadows are toggled off.
+    ensure_shadow_compare_sampler();
+
+    if (!use_shadows || !frame_headlights.active || frame_headlights.count == 0u ||
+        shadow_casters_target != source || shadow_casters.empty() || !current_camera.valid)
+        return;
+
     if (!headlight_shadow_atlas)
     {
         SDL_GPUTextureCreateInfo desc{};
@@ -3499,21 +3504,6 @@ void XboxGraphics::render_headlight_shadow_maps(SDL_GPUTexture* source)
         headlight_shadow_atlas = SDL_CreateGPUTexture(device, &desc);
         if (!headlight_shadow_atlas) throw std::runtime_error(SDL_GetError());
     }
-    if (!shadow_compare_sampler)
-    {
-        SDL_GPUSamplerCreateInfo smp{};
-        smp.min_filter = smp.mag_filter = SDL_GPU_FILTER_LINEAR;
-        smp.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-        smp.address_mode_u = smp.address_mode_v = smp.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-        smp.enable_compare = true;
-        smp.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-        shadow_compare_sampler = SDL_CreateGPUSampler(device, &smp);
-        if (!shadow_compare_sampler) throw std::runtime_error(SDL_GetError());
-    }
-
-    if (!use_shadows || !frame_headlights.active || frame_headlights.count == 0u ||
-        shadow_casters_target != source || shadow_casters.empty() || !current_camera.valid)
-        return;
 
     const auto& inv = current_inv_view;
     const std::array<float, 16> eye_to_world_col{
@@ -3651,8 +3641,22 @@ void XboxGraphics::render_headlight_shadow_maps(SDL_GPUTexture* source)
                 SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
                 SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                 SDL_PushGPUVertexUniformData(cmd, 0, world_to_clip.data(), sizeof(world_to_clip));
+                uint32_t run_first = 0, run_count = 0;
                 for (const auto& ch : course_shadow_cache.opaque_chunks)
-                    if (lamp_overlaps(ch)) SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                {
+                    if (!lamp_overlaps(ch)) continue;
+                    if (run_count && ch.first_index == run_first + run_count)
+                    {
+                        run_count += ch.index_count;
+                    }
+                    else
+                    {
+                        if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
+                        run_first = ch.first_index;
+                        run_count = ch.index_count;
+                    }
+                }
+                if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
                 bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
             }
             if (course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())

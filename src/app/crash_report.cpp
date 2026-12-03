@@ -257,6 +257,7 @@ SRWLOCK context_lock = SRWLOCK_INIT;
 SRWLOCK d3d12_lock = SRWLOCK_INIT;
 SRWLOCK fatal_throw_lock = SRWLOCK_INIT;
 ID3D12Device* registered_d3d12_device = nullptr;
+std::atomic<uint64_t> registered_d3d12_vram_mb{0};
 char d3d12_adapter_info[768]{};
 char d3d12_captured_dred[16384]{};
 bool d3d12_dred_enabled = false;
@@ -1257,6 +1258,8 @@ void set_crash_d3d12_device(void* device)
 {
     AcquireSRWLockExclusive(&d3d12_lock);
     registered_d3d12_device = static_cast<ID3D12Device*>(device);
+    if (!registered_d3d12_device)
+        registered_d3d12_vram_mb.store(0, std::memory_order_relaxed);
     if (registered_d3d12_device)
     {
         if (GetEnvironmentVariableA("SGT_GPU_DEBUG", nullptr, 0) > 0)
@@ -1300,12 +1303,14 @@ void set_crash_d3d12_device(void* device)
                     D3D12_FEATURE_DATA_D3D12_OPTIONS13 opt13{};
                     const bool has_unrestricted_pitch = SUCCEEDED(registered_d3d12_device->CheckFeatureSupport(
                         D3D12_FEATURE_D3D12_OPTIONS13, &opt13, sizeof(opt13))) && opt13.UnrestrictedBufferTextureCopyPitchSupported;
+                    const uint64_t vram_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory / (1024 * 1024));
+                    registered_d3d12_vram_mb.store(vram_mb, std::memory_order_relaxed);
                     std::snprintf(d3d12_adapter_info, sizeof(d3d12_adapter_info),
                                   "Adapter: %s (VEN_%04X DEV_%04X SUBSYS_%08X REV_%02X)  "
                                   "Dedicated VRAM: %llu MB  Shared: %llu MB\n"
                                   "D3D12 features: GPUUploadHeap=%d UnrestrictedCopyPitch=%d\n",
                                   name, desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision,
-                                  static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024 * 1024)),
+                                  static_cast<unsigned long long>(vram_mb),
                                   static_cast<unsigned long long>(desc.SharedSystemMemory / (1024 * 1024)),
                                   has_gpu_upload ? 1 : 0, has_unrestricted_pitch ? 1 : 0);
                 }
@@ -1315,6 +1320,11 @@ void set_crash_d3d12_device(void* device)
         }
     }
     ReleaseSRWLockExclusive(&d3d12_lock);
+}
+
+uint64_t d3d12_dedicated_vram_mb()
+{
+    return registered_d3d12_vram_mb.load(std::memory_order_relaxed);
 }
 
 void capture_d3d12_diagnostics()

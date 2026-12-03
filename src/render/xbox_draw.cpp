@@ -782,62 +782,74 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
 
             if (static_expanded_draws.empty()) static_expanded_draws.resize(8192);
             const uint32_t key_hash = ((src_addr * 31u + idx_count) * 31u + vertex_offsets[0] + uint32_t(pack_key)) * 2654435761u;
-            auto& entry = static_expanded_draws[(uint64_t(key_hash) * static_expanded_draws.size()) >> 32];
+            const uint32_t set_base = (key_hash >> 21) * 4u;
             const auto revision = guest_memory->dma_mapping_revision();
             const auto* index_bytes = deferred_indexed ? cpu.host(src_addr) : nullptr;
 
-            bool hit = entry.generation == static_cache_generation && entry.source == src_addr &&
-                entry.count == idx_count && entry.primitive == primitive && entry.stride == vertex_stride &&
-                entry.dma_revision == revision && entry.pack_key == pack_key &&
-                entry.used_defaults_mask == used_defaults_mask &&
-                entry.vertex_formats == vertex_formats && entry.vertex_offsets == vertex_offsets;
-            if (hit && preview)
+            bool hit = false;
+            StaticExpandedDrawEntry* victim = nullptr;
+            for (uint32_t way = 0; way < 4u; ++way)
             {
-                hit = !std::memcmp(entry.preview_color.data(), vertex_constants[108].data(), 16) &&
-                      (!specular || !std::memcmp(entry.preview_secondary.data(), vertex_constants[113].data(), 16));
-            }
-            if (hit && used_defaults_mask)
-            {
-                for (uint32_t m = used_defaults_mask; m && hit; m &= m - 1)
+                auto& candidate = static_expanded_draws[set_base + way];
+                bool match = candidate.generation == static_cache_generation && candidate.source == src_addr &&
+                    candidate.count == idx_count && candidate.primitive == primitive && candidate.stride == vertex_stride &&
+                    candidate.dma_revision == revision && candidate.pack_key == pack_key &&
+                    candidate.used_defaults_mask == used_defaults_mask &&
+                    candidate.vertex_formats == vertex_formats && candidate.vertex_offsets == vertex_offsets;
+                if (match && preview)
                 {
-                    unsigned long s;
-                    _BitScanForward(&s, m);
-                    if (entry.used_defaults[s] != vertex_attributes[s]) hit = false;
+                    match = !std::memcmp(candidate.preview_color.data(), vertex_constants[108].data(), 16) &&
+                            (!specular || !std::memcmp(candidate.preview_secondary.data(), vertex_constants[113].data(), 16));
                 }
-            }
-            if (hit)
-            {
-                bool clean = true;
-                for (uint8_t r = 0; r < entry.vb_range_count && clean; ++r)
+                if (match && used_defaults_mask)
                 {
-                    auto& rng = entry.vb_ranges[r];
-                    if (!range_pages_clean(rng.first_page, rng.last_page, rng.validated_write))
-                        clean = false;
-                }
-                if (clean && deferred_indexed)
-                {
-                    if (entry.ib_protected)
-                    {
-                        if (!range_pages_clean(entry.ib_first_page, entry.ib_last_page, entry.ib_validated_write))
-                            clean = false;
-                    }
-                    else if (entry.ib_shadow.size() != idx_count ||
-                             std::memcmp(entry.ib_shadow.data(), index_bytes, idx_count * 2) != 0)
-                        clean = false;
-                }
-                if (clean)
-                {
-                    static_expanded_entry = &entry;
-                    for (uint32_t m = active_vertex_slots; m; m &= m - 1)
+                    for (uint32_t m = used_defaults_mask; m && match; m &= m - 1)
                     {
                         unsigned long s;
                         _BitScanForward(&s, m);
-                        vertex_attributes[s] = entry.last_vertex[s];
+                        if (candidate.used_defaults[s] != vertex_attributes[s]) match = false;
                     }
-                    if (profile_end_ms) ++profile_static_expanded_hits;
                 }
-                else hit = false;
+                if (match)
+                {
+                    bool clean = true;
+                    for (uint8_t r = 0; r < candidate.vb_range_count && clean; ++r)
+                    {
+                        auto& rng = candidate.vb_ranges[r];
+                        if (!range_pages_clean(rng.first_page, rng.last_page, rng.validated_write))
+                            clean = false;
+                    }
+                    if (clean && deferred_indexed)
+                    {
+                        if (candidate.ib_protected)
+                        {
+                            if (!range_pages_clean(candidate.ib_first_page, candidate.ib_last_page, candidate.ib_validated_write))
+                                clean = false;
+                        }
+                        else if (candidate.ib_shadow.size() != idx_count ||
+                                 std::memcmp(candidate.ib_shadow.data(), index_bytes, idx_count * 2) != 0)
+                            clean = false;
+                    }
+                    if (clean)
+                    {
+                        static_expanded_entry = &candidate;
+                        for (uint32_t m = active_vertex_slots; m; m &= m - 1)
+                        {
+                            unsigned long s;
+                            _BitScanForward(&s, m);
+                            vertex_attributes[s] = candidate.last_vertex[s];
+                        }
+                        if (profile_end_ms) ++profile_static_expanded_hits;
+                        hit = true;
+                        break;
+                    }
+                    victim = &candidate;
+                    break;
+                }
+                if (!victim && candidate.generation != static_cache_generation)
+                    victim = &candidate;
             }
+            auto& entry = victim ? *victim : static_expanded_draws[set_base + ((static_expanded_victim++) & 3u)];
             if (!hit)
             {
                 const auto* src_idx = deferred_indexed ? reinterpret_cast<const uint16_t*>(index_bytes) : nullptr;
@@ -917,7 +929,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     }
                     if (vb_bytes <= static_expanded_capacity && ib_words <= static_ib_capacity)
                     {
-                        std::vector<uint8_t> packed_buf(vb_bytes);
+                        static_expanded_scratch.resize(vb_bytes);
+                        auto& packed_buf = static_expanded_scratch;
                         uint8_t* dst = packed_buf.data();
                         const auto write_packed = [&](const Vertex& source_v) {
                             if (!fixed && !preview && !projected_texture && !points && (source_v[0][3] <= 0 || (specular && (source_v[4][0] || source_v[4][1] || source_v[4][2]))))
@@ -1023,7 +1036,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         const uint32_t ib_first = static_ib_cursor;
                         if (use_indexed)
                         {
-                            std::vector<uint16_t> rebased(ib_words, 0);
+                            static_ib_scratch.assign(ib_words, 0);
+                            auto& rebased = static_ib_scratch;
                             for (unsigned i = 0; i < idx_count; ++i) rebased[i] = uint16_t(src_idx[i] - lowest);
                             upload_static_buffer(static_ib, ib_first * 2, rebased.data(), ib_words * 2);
                             static_ib_cursor += ib_words;

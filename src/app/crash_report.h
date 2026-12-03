@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace sgt::host
@@ -23,6 +24,7 @@ void crash_context(const char* message);
 // device-removed / breadcrumb / page-fault diagnostics in crash reports.
 void enable_d3d12_dred();
 void set_crash_d3d12_device(void* device);
+uint64_t d3d12_dedicated_vram_mb();
 void capture_d3d12_diagnostics();
 
 // Preserve the current thread's throw stack and live D3D12 diagnostics before

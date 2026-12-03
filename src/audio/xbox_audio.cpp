@@ -1563,7 +1563,7 @@ uint32_t XboxAudio::buffer(Cpu& cpu, std::ostream& log)
                 }
                 v.speaker_output = true;
             }
-            if (flags > 1 || v.samples.empty() || (!v.carrier && !v.speaker_output))
+            if (flags > 1 || v.samples.empty())
             {
                 const auto parent = cpu.rd32(settings + 0xb0);
                 log << "Xbox voice play/loop byte regions " << cpu.rd32(settings + 0xc4) << '+' << cpu.rd32(settings + 0xc8)

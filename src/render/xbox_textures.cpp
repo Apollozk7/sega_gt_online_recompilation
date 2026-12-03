@@ -702,7 +702,7 @@ SDL_GPUTexture* XboxGraphics::rasterized_glyph(SampledTexture& image, unsigned w
 
 void XboxGraphics::evict_hd_ui_cache()
 {
-    constexpr uint64_t k_max_hd_ui_bytes = 160ull << 20;
+    const uint64_t k_max_hd_ui_bytes = low_vram ? (48ull << 20) : (160ull << 20);
     while (hd_ui_vram_bytes > k_max_hd_ui_bytes)
     {
         SampledTexture* victim = nullptr;

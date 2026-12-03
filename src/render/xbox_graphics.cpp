@@ -1427,6 +1427,14 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         }
     };
     if (!SDL_RunOnMainThread(display, &frame, true)) throw std::runtime_error(SDL_GetError());
+    if (use_mirror != prev_use_mirror)
+    {
+        prev_use_mirror = use_mirror;
+        if (!use_mirror)
+        {
+            release_enhanced_resources();
+        }
+    }
     if (profiling_grid && frame_stats.profile_finished())
     {
         profiling_grid = false;
@@ -1835,6 +1843,108 @@ XboxGraphics::~XboxGraphics()
     release_interpolation_resources();
 }
 
+void XboxGraphics::release_enhanced_resources()
+{
+    invalidate_interpolation();
+    submit_draws();
+    SDL_WaitForGPUIdle(device);
+    temporal.reset();
+    xbox_ssr.reset();
+    xbox_ssr_width = xbox_ssr_height = 0;
+    ssr_history_frame = 0;
+    for (auto** tex : {&ssr_prep_depth, &ssr_prep_normals, &ssr_prep_material, &ssr_prep_baseline, &ssr_zero_velocity})
+    {
+        if (*tex)
+        {
+            SDL_ReleaseGPUTexture(device, *tex);
+            *tex = nullptr;
+        }
+    }
+    for (auto*& tex : temporal_textures)
+    {
+        if (tex)
+        {
+            SDL_ReleaseGPUTexture(device, tex);
+            tex = nullptr;
+        }
+    }
+    temporal_width = temporal_height = 0;
+    for (auto** tex : {&sun_shadow_atlas, &player_shadow_map, &point_shadow_atlas, &headlight_shadow_atlas,
+                       &contact_mask, &race_baseline, &pbr_spec_target, &ssr_surface_target, &scene_velocity,
+                       &ao_bent, &dof_near_pre, &dof_near_bokeh, &dof_near_smooth})
+    {
+        if (*tex)
+        {
+            SDL_ReleaseGPUTexture(device, *tex);
+            *tex = nullptr;
+        }
+    }
+    contact_width = contact_height = 0;
+    baseline_width = baseline_height = 0;
+    pbr_spec_width = pbr_spec_height = 0;
+    ssr_surface_width = ssr_surface_height = 0;
+    velocity_width = velocity_height = 0;
+    ao_bent_width = ao_bent_height = 0;
+    dof_near_width = dof_near_height = 0;
+    release_course_shadow_cache();
+    for (auto*& tex : filter_color_pool)
+    {
+        if (tex)
+        {
+            SDL_ReleaseGPUTexture(device, tex);
+            tex = nullptr;
+        }
+    }
+    filter_color_pool_w = filter_color_pool_h = 0;
+    for (auto*& tex : pre_dlss_color_pool)
+    {
+        if (tex)
+        {
+            SDL_ReleaseGPUTexture(device, tex);
+            tex = nullptr;
+        }
+    }
+    pre_dlss_color_pool_w = pre_dlss_color_pool_h = 0;
+    for (auto*& tex : bloom_down)
+    {
+        if (tex)
+        {
+            SDL_ReleaseGPUTexture(device, tex);
+            tex = nullptr;
+        }
+    }
+    for (auto*& tex : bloom_up)
+    {
+        if (tex)
+        {
+            SDL_ReleaseGPUTexture(device, tex);
+            tex = nullptr;
+        }
+    }
+    bloom_width = bloom_height = 0;
+    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply,
+                         &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply,
+                         &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal,
+                         &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors,
+                         &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter,
+                         &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far,
+                         &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt,
+                         &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite,
+                         &tonemap, &cas})
+    {
+        if (filter->output)
+        {
+            SDL_ReleaseGPUTexture(device, filter->output);
+            filter->output = nullptr;
+        }
+        filter->width = filter->height = 0;
+    }
+    filtered_scene_source = filtered_scene_output = nullptr;
+    filtered_scene_revision = filtered_scene_frame = 0;
+    geom_frame = ao_frame = ssgi_frame = 0;
+    ao_history_valid = ssgi_history_valid = false;
+}
+
 void XboxGraphics::reserve_push_buffer(Cpu& cpu, XboxVirtualMemory& memory)
 {
     guest_memory = &memory;
@@ -2087,6 +2197,9 @@ uint32_t XboxGraphics::create_device(Cpu& cpu, std::ostream& log)
             << ", swapchain_fmt=" << sc_fmt
             << ", output_colorspace=" << out_cs
             << ", gpu_upload_heap=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.gpu_upload_heap", false))
+            << ", mapped_draw=" << int(create_mapped_draw != nullptr)
+            << ", vram_mb=" << dedicated_vram_mb
+            << ", low_vram=" << int(low_vram)
             << ", unrestricted_copy_pitch=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.unrestricted_copy_pitch", false))
             << ", blit_shaders_ok=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.blit_shaders_ok", false))
             << ", tearing=" << int(SDL_GetBooleanProperty(dev_props, "sgt.d3d12.supports_tearing", false))
@@ -3680,7 +3793,7 @@ void XboxGraphics::ensure_static_buffers()
 void XboxGraphics::reset_static_cache()
 {
     invalidate_interpolation();
-    submit_draws();
+    submit_draws(!static_packed_mapped);
     static_packed_cursor = static_expanded_cursor = static_ib_cursor = 0;
     ++static_cache_generation;
     if (map_mapped_draw)
@@ -3774,35 +3887,47 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
 
     if (static_draws.empty()) static_draws.resize(16384);
     const uint32_t hash = (((source * 31u + count) * 31u + base) ^ (uint32_t(normal) << 31)) * 2654435761u;
-    auto& entry = static_draws[hash >> 18];
+    const uint32_t set_base = (hash >> 20) * 4u;
     const auto revision = guest_memory->dma_mapping_revision();
     const auto* index_bytes = cpu.host(source);
-    if (entry.generation == static_cache_generation && entry.source == source &&
-        entry.count == count && entry.vb_base == base && entry.normal == normal &&
-        entry.dma_revision == revision &&
-        range_pages_clean(entry.vb_first_page, entry.vb_last_page, entry.vb_validated_write) &&
-        (entry.ib_protected ? range_pages_clean(entry.ib_first_page, entry.ib_last_page, entry.ib_validated_write)
-                            : (!entry.ib_shadow.empty() && !std::memcmp(index_bytes, entry.ib_shadow.data(), count * 2))))
+    StaticDrawEntry* victim = nullptr;
+    for (uint32_t way = 0; way < 4u; ++way)
     {
-        latch_static_entry(entry);
-        out.data = entry.guest_vb_data;
-        out.count = count;
-        out.normal = normal;
-        out.static_vb = true;
-        out.static_ib = entry.indexed;
-        out.static_vb_first = entry.vb_first_vertex;
-        out.static_ib_first = entry.ib_first_index;
-        out.static_vb_lowest = entry.vb_lowest;
-        out.static_ib_guest = entry.guest_ib_data;
-        out.pos_first = entry.pos_first;
-        out.pos_mid = entry.pos_mid;
-        out.pos_last = entry.pos_last;
-        out.pos_min = entry.pos_min;
-        out.pos_max = entry.pos_max;
-        out.pos_varies = entry.pos_varies;
-        out.has_bounds = entry.has_bounds;
-        return true;
+        auto& candidate = static_draws[set_base + way];
+        if (candidate.generation == static_cache_generation && candidate.source == source &&
+            candidate.count == count && candidate.vb_base == base && candidate.normal == normal &&
+            candidate.dma_revision == revision)
+        {
+            if (range_pages_clean(candidate.vb_first_page, candidate.vb_last_page, candidate.vb_validated_write) &&
+                (candidate.ib_protected ? range_pages_clean(candidate.ib_first_page, candidate.ib_last_page, candidate.ib_validated_write)
+                                        : (!candidate.ib_shadow.empty() && !std::memcmp(index_bytes, candidate.ib_shadow.data(), count * 2))))
+            {
+                latch_static_entry(candidate);
+                out.data = candidate.guest_vb_data;
+                out.count = count;
+                out.normal = normal;
+                out.static_vb = true;
+                out.static_ib = candidate.indexed;
+                out.static_vb_first = candidate.vb_first_vertex;
+                out.static_ib_first = candidate.ib_first_index;
+                out.static_vb_lowest = candidate.vb_lowest;
+                out.static_ib_guest = candidate.guest_ib_data;
+                out.pos_first = candidate.pos_first;
+                out.pos_mid = candidate.pos_mid;
+                out.pos_last = candidate.pos_last;
+                out.pos_min = candidate.pos_min;
+                out.pos_max = candidate.pos_max;
+                out.pos_varies = candidate.pos_varies;
+                out.has_bounds = candidate.has_bounds;
+                return true;
+            }
+            victim = &candidate;
+            break;
+        }
+        if (!victim && candidate.generation != static_cache_generation)
+            victim = &candidate;
     }
+    auto& entry = victim ? *victim : static_draws[set_base + ((static_draw_victim++) & 3u)];
 
     // Cache miss: inspect index span, arm write-barrier on static guest pages, and upload once to VRAM.
     const auto [lowest, highest] = strip_index_range(index_bytes, count);
@@ -3851,11 +3976,13 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
     bool pos_varies = false;
     if (use_indexed)
     {
-        std::vector<StaticVertex> converted(upload_verts);
+        static_packed_scratch.resize(upload_verts);
+        auto& converted = static_packed_scratch;
         for (uint32_t i = 0; i < upload_verts; ++i)
             pack_static(vb_src + size_t(i) * stride, converted[i]);
         upload_static_buffer(static_packed_vb, vb_first * sizeof(StaticVertex), converted.data(), upload_verts * sizeof(StaticVertex));
-        std::vector<uint16_t> rebased(ib_words, 0);
+        static_ib_scratch.assign(ib_words, 0);
+        auto& rebased = static_ib_scratch;
         const auto* src_idx = reinterpret_cast<const uint16_t*>(index_bytes);
         for (unsigned i = 0; i < count; ++i)
         {
@@ -3876,7 +4003,8 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
     }
     else
     {
-        std::vector<StaticVertex> converted(count);
+        static_packed_scratch.resize(count);
+        auto& converted = static_packed_scratch;
         const auto* src_idx = reinterpret_cast<const uint16_t*>(index_bytes);
         for (unsigned i = 0; i < count; ++i)
         {
@@ -4017,32 +4145,44 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
     const uint32_t key_src = uint32_t(vb_begin) | 0x80000000u; // Distinct from guest index pointers (< 0x80000000 or odd/aligned)
     if (static_draws.empty()) static_draws.resize(16384);
     const uint32_t hash = (((key_src * 31u + count) * 31u + base) ^ (uint32_t(normal) << 31) ^ 0x55555555u) * 2654435761u;
-    auto& entry = static_draws[hash >> 18];
+    const uint32_t set_base = (hash >> 20) * 4u;
     const auto revision = guest_memory->dma_mapping_revision();
-    if (entry.generation == static_cache_generation && entry.source == key_src &&
-        entry.count == count && entry.vb_base == base && entry.normal == normal &&
-        !entry.indexed && entry.guest_ib_data == nullptr && entry.dma_revision == revision &&
-        range_pages_clean(entry.vb_first_page, entry.vb_last_page, entry.vb_validated_write))
+    StaticDrawEntry* victim = nullptr;
+    for (uint32_t way = 0; way < 4u; ++way)
     {
-        latch_static_entry(entry);
-        out.data = entry.guest_vb_data;
-        out.count = count;
-        out.normal = normal;
-        out.static_vb = true;
-        out.static_ib = false;
-        out.static_vb_first = entry.vb_first_vertex;
-        out.static_ib_first = 0;
-        out.static_vb_lowest = 0;
-        out.static_ib_guest = nullptr;
-        out.pos_first = entry.pos_first;
-        out.pos_mid = entry.pos_mid;
-        out.pos_last = entry.pos_last;
-        out.pos_min = entry.pos_min;
-        out.pos_max = entry.pos_max;
-        out.pos_varies = entry.pos_varies;
-        out.has_bounds = entry.has_bounds;
-        return true;
+        auto& candidate = static_draws[set_base + way];
+        if (candidate.generation == static_cache_generation && candidate.source == key_src &&
+            candidate.count == count && candidate.vb_base == base && candidate.normal == normal &&
+            !candidate.indexed && candidate.guest_ib_data == nullptr && candidate.dma_revision == revision)
+        {
+            if (range_pages_clean(candidate.vb_first_page, candidate.vb_last_page, candidate.vb_validated_write))
+            {
+                latch_static_entry(candidate);
+                out.data = candidate.guest_vb_data;
+                out.count = count;
+                out.normal = normal;
+                out.static_vb = true;
+                out.static_ib = false;
+                out.static_vb_first = candidate.vb_first_vertex;
+                out.static_ib_first = 0;
+                out.static_vb_lowest = 0;
+                out.static_ib_guest = nullptr;
+                out.pos_first = candidate.pos_first;
+                out.pos_mid = candidate.pos_mid;
+                out.pos_last = candidate.pos_last;
+                out.pos_min = candidate.pos_min;
+                out.pos_max = candidate.pos_max;
+                out.pos_varies = candidate.pos_varies;
+                out.has_bounds = candidate.has_bounds;
+                return true;
+            }
+            victim = &candidate;
+            break;
+        }
+        if (!victim && candidate.generation != static_cache_generation)
+            victim = &candidate;
     }
+    auto& entry = victim ? *victim : static_draws[set_base + ((static_draw_victim++) & 3u)];
 
     const uint32_t vb_bytes = uint32_t(vb_end - vb_begin);
     uint32_t dma_remaining = 0;
@@ -4057,7 +4197,8 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
         reset_static_cache();
     const auto* vb_src = cpu.host(vb_guest_addr);
     const uint32_t vb_first = static_packed_cursor;
-    std::vector<StaticVertex> converted(count);
+    static_packed_scratch.resize(count);
+    auto& converted = static_packed_scratch;
     std::array<float, 3> pos_first{}, pos_mid{}, pos_last{};
     std::array<float, 3> pos_min{FLT_MAX, FLT_MAX, FLT_MAX}, pos_max{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool pos_varies = false;
