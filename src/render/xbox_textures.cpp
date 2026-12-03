@@ -770,19 +770,22 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     const uint32_t width = pitched ? unit.width : 1u << ((unit.format >> 20) & 15);
     const uint32_t height = pitched ? unit.height : 1u << ((unit.format >> 24) & 15);
     glyph = glyph && !volume && width <= 1024 && height <= 1024;
-    if (const auto it = custom_sprite_textures.find(unit.offset); it != custom_sprite_textures.end())
+    if (!custom_sprite_textures.empty())
     {
-        if (!it->second.gpu && !it->second.bgra.empty())
-            it->second.gpu = upload_bgra_texture(it->second.bgra.data(), it->second.width, it->second.height);
-        if (it->second.gpu) return it->second.gpu;
+        if (const auto it = custom_sprite_textures.find(unit.offset); it != custom_sprite_textures.end())
+        {
+            if (!it->second.gpu && !it->second.bgra.empty())
+                it->second.gpu = upload_bgra_texture(it->second.bgra.data(), it->second.width, it->second.height);
+            if (it->second.gpu) return it->second.gpu;
+        }
     }
-    if (playstation_prompts && width <= 128 && height <= 128)
+    if (playstation_prompts && !prompt_offsets.empty() && width <= 128 && height <= 128)
     {
         const auto it = prompt_offsets.find(unit.offset);
         if (it != prompt_offsets.end())
             if (auto* prompt = prompt_texture(it->second)) return prompt;
     }
-    if (greek_language && high_quality_fonts)
+    if (greek_language && high_quality_fonts && !greek_font_atlases.empty())
     {
         if (const auto it = greek_font_atlases.find(unit.offset); it != greek_font_atlases.end())
         {
@@ -795,8 +798,11 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     if ((greek_language || high_quality_fonts) && !volume && width <= 1024 && height <= 1024)
     {
         if (!sprite_offsets_refreshed) refresh_sprite_offsets(cpu);
-        if (const auto it = hd_sprite_offsets.find(unit.offset); it != hd_sprite_offsets.end())
-            hd_sprite_id = it->second;
+        if (!hd_sprite_offsets.empty())
+        {
+            if (const auto it = hd_sprite_offsets.find(unit.offset); it != hd_sprite_offsets.end())
+                hd_sprite_id = it->second;
+        }
     }
     if (pitched && (!width || !height || unit.pitch < width * texel_bytes || unit.pitch % texel_bytes))
         cpu.stop(cpu.eip, "Xbox linear texture pitch or extent");

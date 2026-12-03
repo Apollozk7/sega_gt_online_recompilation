@@ -855,8 +855,15 @@ class XboxGraphics
         uint32_t actor, mode, slot;
         int width, height;
         unsigned tick_rate;
+        float view_det = 1.f;
         bool valid = false;
     };
+    static float matrix_det3(const std::array<float, 16>& m)
+    {
+        return m[0] * (m[5] * m[10] - m[6] * m[9]) -
+               m[1] * (m[4] * m[10] - m[6] * m[8]) +
+               m[2] * (m[4] * m[9]  - m[5] * m[8]);
+    }
     RaceCamera current_camera{}, previous_camera{};
     std::array<float, 16> previous_clip{};
     bool camera_moved = false;
@@ -1027,11 +1034,11 @@ class XboxGraphics
         unsigned count = 0;
         std::array<HeadlightSource, 6> lamps{};
     };
-    static constexpr unsigned sun_cascade_size = 4096;
+    static constexpr unsigned sun_cascade_size = 2048;
     static constexpr unsigned sun_cascade_count = 4;
     static constexpr unsigned sun_atlas_cols = 2;
     static constexpr unsigned sun_atlas_rows = 2;
-    static constexpr unsigned player_shadow_size = 4096;
+    static constexpr unsigned player_shadow_size = 2048;
     static constexpr unsigned point_shadow_size = 1536;
     static constexpr unsigned point_atlas_cols = 3;
     static constexpr unsigned point_atlas_rows = 2;
@@ -1073,6 +1080,11 @@ class XboxGraphics
         uint32_t course_desc = 0;
         uint8_t night_flag = 0;
         uint64_t fingerprint = 0;
+        uint32_t pvs_range_array = 0;
+        uint32_t pvs_grid = 0;
+        uint32_t pvs_lists = 0;
+        uint32_t sample_count = 0;
+        std::array<std::pair<uint32_t, uint32_t>, 64> sample_slots{};
         SDL_GPUBuffer* opaque_vb = nullptr;
         SDL_GPUBuffer* opaque_ib = nullptr;
         SDL_GPUBuffer* alpha_vb = nullptr;
@@ -1080,7 +1092,49 @@ class XboxGraphics
         std::vector<CourseShadowChunk> opaque_chunks;
         std::vector<CourseShadowChunk> alpha_chunks;
         std::unordered_set<uint32_t> baked_materials;
+        std::vector<uint32_t> baked_material_table;
+        uint32_t baked_material_mask = 0;
+        bool has_baked_material(uint32_t addr) const
+        {
+            if (!addr || !baked_material_mask) return false;
+            uint32_t slot = (addr * 2654435761u) & baked_material_mask;
+            while (const uint32_t key = baked_material_table[slot])
+            {
+                if (key == addr) return true;
+                slot = (slot + 1u) & baked_material_mask;
+            }
+            return false;
+        }
+        void rebuild_baked_material_table()
+        {
+            baked_material_table.clear();
+            baked_material_mask = 0;
+            if (baked_materials.empty()) return;
+            uint32_t cap = 64u;
+            while (cap < baked_materials.size() * 2u) cap <<= 1u;
+            baked_material_table.assign(cap, 0u);
+            baked_material_mask = cap - 1u;
+            for (const uint32_t addr : baked_materials)
+            {
+                if (!addr) continue;
+                uint32_t slot = (addr * 2654435761u) & baked_material_mask;
+                while (baked_material_table[slot]) slot = (slot + 1u) & baked_material_mask;
+                baked_material_table[slot] = addr;
+            }
+        }
     };
+    struct RevZCache
+    {
+        bool valid = false;
+        std::array<float, 8> comp_rows23{};
+        std::array<float, 8> mv_rows23{};
+        float depth_scale = 0.f;
+        float m10 = 0.f, m11 = 0.f, m14 = 0.f, m15 = 0.f;
+        bool built_from_mv = false;
+        float w_scale = 1.f;
+        std::array<float, 4> row2{};
+    };
+    RevZCache rev_z_cache{};
     CourseShadowCache course_shadow_cache{};
     void build_course_shadow_cache(Cpu& cpu);
     void release_course_shadow_cache();

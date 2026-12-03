@@ -26,17 +26,48 @@ float3 encode(float3 x) { return encodeSRGBFast(x); }
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 pixel = int2(position.xy);
-#ifdef XBOX_SHAFTS
-    float4 color = sceneColor.SampleLevel(colorSampler, uv, 0);
-#else
     float4 color = sceneColor.Load(int3(pixel, 0));
-#endif
 #ifdef XBOX_SHAFTS
     if (inShaftMirror(uv)) return color;
-    float rawDepth = sceneDepth.SampleLevel(depthSampler, uv, 0);
+    float rawDepth = sceneDepth.Load(int3(pixel, 0));
     float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
     float zLinear = shaftLinearDepth(rawDepth);
     float z = min(zLinear, maxRange);
+
+    float2 resolvedScatter = 0;
+    float4 gZ = scattering.GatherAlpha(scatteringSampler, uv);
+    float zTol = max(0.5, z * 0.05);
+    if (all(abs(gZ - z) <= zTol))
+    {
+        float4 tap = scattering.SampleLevel(scatteringSampler, uv, 0);
+        resolvedScatter = max(tap.rb, 0);
+    }
+    else
+    {
+        uint w, h;
+        scattering.GetDimensions(w, h);
+        float2 coord = uv * float2(w, h);
+        int2 center = int2(floor(coord));
+        int2 maxCoord = int2(w, h) - 1;
+        float invDepthDenomLog2 = (1.0 / max(0.35, z * 0.045)) * 1.44269504;
+        const float spatialLog2 = 0.56 * 1.44269504;
+        float2 scatter = 0;
+        float weights = 0;
+        // 3x3 depth-aware joint bilateral upsample on silhouette/depth discontinuities.
+        [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x)
+        {
+            int2 p = clamp(center + int2(x, y), 0, maxCoord);
+            float4 tap = scattering.Load(int3(p, 0));
+            float2 offset = (float2(p) + 0.5) - coord;
+            float weight = exp2(-(dot(offset, offset) * spatialLog2 + abs(tap.a - z) * invDepthDenomLog2));
+            scatter += max(tap.rb, 0) * weight;
+            weights += weight;
+        }
+        resolvedScatter = weights > 1e-5 ? max(scatter / weights, 0) : 0;
+    }
+    if (resolvedScatter.x + resolvedScatter.y <= 1e-5) return color;
+
     bool isClearedSky = rawDepth <= 0.0 || rawDepth >= 1.0 || zLinear >= shaftSkyDepth * 0.5;
     float farPlane = sunRadiance.w > maxRange ? sunRadiance.w : 1600.0;
     // Keep full aerial perspective on all distant course terrain (cliffs, trees, grandstands)
@@ -91,45 +122,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float skyMieMask = lerp(1.0, skyMieBase, skyMask);
     float mieIntensity = (isNight ? 0.12 : (lerp(0.26, 0.48, sunStrength) * airmassBoost)) * skyMieMask;
     float3 mieColor = sunBeamBase * mieIntensity;
-#else
-    float depth = sceneDepth.Load(int3(pixel, 0));
-    float z = min(projection.z / max(1 - depth, 1e-7), dimensions.w);
-    bool hdr = dimensions.z != 0;
-#endif
-    uint w, h;
-    scattering.GetDimensions(w, h);
-#ifdef XBOX_SHAFTS
-    float2 resolvedScatter = 0;
-    float4 gZ = scattering.GatherAlpha(scatteringSampler, uv);
-    float zTol = max(0.5, z * 0.05);
-    if (all(abs(gZ - z) <= zTol))
-    {
-        float4 tap = scattering.SampleLevel(scatteringSampler, uv, 0);
-        resolvedScatter = max(tap.rb, 0);
-    }
-    else
-    {
-        float2 coord = uv * float2(w, h);
-        int2 center = int2(floor(coord));
-        int2 maxCoord = int2(w, h) - 1;
-        float invDepthDenomLog2 = (1.0 / max(0.35, z * 0.045)) * 1.44269504;
-        const float spatialLog2 = 0.56 * 1.44269504;
-        float2 scatter = 0;
-        float weights = 0;
-        // 3x3 depth-aware joint bilateral upsample on silhouette/depth discontinuities.
-        [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-        {
-            int2 p = clamp(center + int2(x, y), 0, maxCoord);
-            float4 tap = scattering.Load(int3(p, 0));
-            float2 offset = (float2(p) + 0.5) - coord;
-            float weight = exp2(-(dot(offset, offset) * spatialLog2 + abs(tap.a - z) * invDepthDenomLog2));
-            scatter += max(tap.rb, 0) * weight;
-            weights += weight;
-        }
-        resolvedScatter = weights > 1e-5 ? max(scatter / weights, 0) : 0;
-    }
-    if (resolvedScatter.x + resolvedScatter.y <= 1e-5) return color;
 
     // 3) Physically energy-conserving radiative transfer:
     //    L_out = L_scene * T + L_rayleigh_aerial + L_mie_shafts
@@ -177,6 +169,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
     return color;
 #else
+    float depth = sceneDepth.Load(int3(pixel, 0));
+    float z = min(projection.z / max(1 - depth, 1e-7), dimensions.w);
+    bool hdr = dimensions.z != 0;
+    uint w, h;
+    scattering.GetDimensions(w, h);
     float2 coord = (position.xy - .5) * .5;
     float3 light = 0;
     float weights = 0;

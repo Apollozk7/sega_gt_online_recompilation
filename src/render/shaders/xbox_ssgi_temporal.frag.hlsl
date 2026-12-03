@@ -27,6 +27,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (options.z == 0 || geom.w >= 0.999999 || now.a <= 0.001) return now;
 
     float zNow = 1.0 / max(1.0 - geom.w, 1e-7);
+    if (zNow >= 58.0) return now;
     float3 n = safeNormal(geom.xyz);
     float3 world = safeNormal(right.xyz * n.x + up.xyz * n.y + forward.xyz * n.z);
 

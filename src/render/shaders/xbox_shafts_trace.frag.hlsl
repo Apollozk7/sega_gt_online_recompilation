@@ -7,14 +7,15 @@ SamplerState pointClamp : register(s0, space2);
 SamplerComparisonState sunShadowSampler : register(s1, space2);
 SamplerComparisonState playerShadowSampler : register(s2, space2);
 
-float sampleCsmVolumeSunFast(float3 cOriginUVZ[4], float3 cStepUVZ[4], bool cValid[4], float z)
+float sampleCsmVolumeSunFast(float3 cOriginUVZ[4], float3 cStepUVZ[4], bool cValid[4], float z, inout int activeCascade)
 {
     [unroll] for (int c = 0; c < 4; ++c)
     {
-        if (!cValid[c]) continue;
+        if (c < activeCascade || !cValid[c]) continue;
         float3 uvd = cOriginUVZ[c] + cStepUVZ[c] * z;
         if (all(uvd.xy > 0.005) && all(uvd.xy < 0.995) && uvd.z > 0.002 && uvd.z < 0.998)
         {
+            activeCascade = c;
             float2 atlasUV = (uvd.xy + float2(float(c & 1), float(c >> 1))) * 0.5;
             return sunShadow.SampleCmpLevelZero(sunShadowSampler, atlasUV, saturate(uvd.z - 0.0004));
         }
@@ -83,8 +84,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     // Fixed camera-space exponential depth grid independent of scene zEnd so background depth
     // discontinuities and camera motion never stretch, shift, or slice volumetric shafts.
-    // 64 exponential steps with early-out at zEnd keep thin tree/pillar shadows continuous.
-    const int steps = 64;
+    // 48 exponential steps with IGN jitter and early-out at zEnd keep thin shadows continuous.
+    const int steps = 48;
     const float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
     const float zNearGrid = 1.0;
     const float stepScale = exp(log(max(maxRange / zNearGrid, 1.01)) / float(steps));
@@ -138,6 +139,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
 
     float z0 = zNearGrid;
+    int activeCascade = 0;
     [loop] for (int i = 0; i < steps; ++i)
     {
         if (z0 >= zEnd) break;
@@ -151,7 +153,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
         if (hasCSM)
         {
-            visibility = sampleCsmVolumeSunFast(cOriginUVZ, cStepUVZ, cValid, z);
+            visibility = sampleCsmVolumeSunFast(cOriginUVZ, cStepUVZ, cValid, z, activeCascade);
             if (playerValid && z < 42.0)
                 visibility = min(visibility, samplePlayerVolumeSunFast(pOriginUVZ, pStepUVZ, z));
         }

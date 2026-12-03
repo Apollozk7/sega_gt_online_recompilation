@@ -556,10 +556,10 @@ float3 gtaoMultiBounce(float vis, float3 albedo)
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 pixel = int2(position.xy);
-    float4 color = scene.SampleLevel(colorSampler, uv, 0);
+    float4 color = scene.Load(int3(pixel, 0));
 #ifdef XBOX_CONTACT_SHADOWS
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw)) return color;
-    float depth = sceneDepth.SampleLevel(depthSampler, uv, 0);
+    float depth = sceneDepth.Load(int3(pixel, 0));
     if (depth <= 0.0 || depth >= 1.0) return color;
     float eyeZ = abs((clipZW.z - depth * clipZW.w) / (depth * clipZW.y - clipZW.x));
 
@@ -583,15 +583,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool isParked = (flags & 16u) != 0u;
     bool hasPoint = inShadowRange && (flags & 32u) != 0u && pointLightColor.w > 0.001;
     bool hasDir = (hasCSM || hasPlayer || hasSSS) && options.x > 0.001;
-
-    float sssVis = 1.0;
-    if (hasSSS)
-    {
-        uint sw = 1u, sh = 1u;
-        visibility.GetDimensions(sw, sh);
-        int2 sssPx = clamp(int2(uv * float2(sw, sh)), int2(0, 0), int2(sw, sh) - 1);
-        sssVis = visibility.Load(int3(sssPx, 0));
-    }
 
     float3 N = V;
     float ao = 1.0;
@@ -641,6 +632,57 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
     else
     {
+        // Fast hardware-bilinear upsample when all 4 half-res depth corners lie on the same
+        // smooth surface; fall back to the 2x2 plane-aware bilateral loop only on depth/normal edges.
+        float4 gW = surfaces.GatherAlpha(surfaceSampler, uv);
+        float zTolFast = max(0.25, eyeZ * 0.018);
+        float wMin = 1.0 - 1.0 / max(eyeZ - zTolFast, 0.01);
+        float wMax = 1.0 - 1.0 / (eyeZ + zTolFast);
+        bool fastBilinear = false;
+        if (all(gW < 0.999999) && all(gW >= wMin) && all(gW <= wMax))
+        {
+            float4 surfLin = surfaces.SampleLevel(surfaceSampler, uv, 0);
+            if (dot(surfLin.xyz, surfLin.xyz) > 0.92)
+            {
+                N = eyeZ > 100.0 ? reconstructDepthNormal(uv, V, true) : surfLin.xyz;
+                if (doAo)
+                {
+                    float4 visLin = aoVisibility.SampleLevel(aoVisSampler, uv, 0);
+                    ao = visLin.x;
+                    B = visLin.yzw;
+                    aoValid = true;
+                }
+                if (doSsgi)
+                {
+                    float4 gSa = ssgiBounce.GatherAlpha(ssgiSampler, uv);
+                    if (all(gSa > 0.001))
+                    {
+                        ssgiIncident = ssgiBounce.SampleLevel(ssgiSampler, uv, 0).rgb;
+                        ssgiWeight = 1.0;
+                    }
+                    else if (any(gSa > 0.001))
+                    {
+                        float2 sc = uv * options.yz - 0.5;
+                        int2 sb = int2(floor(sc));
+                        float2 sf = frac(sc);
+                        [unroll] for (int sy = 0; sy < 2; ++sy) [unroll] for (int sx = 0; sx < 2; ++sx)
+                        {
+                            int2 sq = clamp(sb + int2(sx, sy), int2(0, 0), int2(options.yz) - 1);
+                            float4 sl = ssgiBounce.Load(int3(sq, 0));
+                            if (sl.a > 0.001)
+                            {
+                                float sw = (sx ? sf.x : 1.0 - sf.x) * (sy ? sf.y : 1.0 - sf.y);
+                                ssgiIncident += sw * sl.rgb;
+                                ssgiWeight += sw;
+                            }
+                        }
+                    }
+                }
+                fastBilinear = true;
+            }
+        }
+        if (!fastBilinear)
+        {
         float2 coord = uv * options.yz - 0.5;
         int2 base = int2(floor(coord));
         float2 f = frac(coord);
@@ -721,13 +763,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             ssgiIncident = bestSsgiLight;
             ssgiWeight = 1.0;
         }
+        }
     }
     N = normalize(N);
     bool hasSsrSurface = (flags & 64u) != 0u;
     bool isLitSmooth = false;
     if (hasSsrSurface)
     {
-        float4 smoothSurf = ssrSurface.SampleLevel(ssrSurfaceSampler, uv, 0);
+        float4 smoothSurf = ssrSurface.Load(int3(pixel, 0));
         if (smoothSurf.a > 0.001)
         {
             N = normalize(decodeOctNormal(smoothSurf.rg) * viewSign.xyz);
@@ -759,6 +802,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 diffShadow = float3(1.0, 1.0, 1.0);
     float specShadow = 1.0;
     bool hasShadow = false;
+    bool loadedStageIbl = false;
+    StageIblData cachedStageIbl = (StageIblData)0;
     if (hasDir || hasPoint)
     {
         float4 eyePos = float4(p * viewSign.xyz, 1.0);
@@ -797,16 +842,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float dirVis = 1.0;
             if (dirFacing > 0.001)
             {
-                if (hasSSS && litFacing > 0.001)
+                float sssVis = 1.0;
+                if (hasSSS && litFacing > 0.001 && eyeZ < 32.0)
                 {
+                    uint sw = 1u, sh = 1u;
+                    visibility.GetDimensions(sw, sh);
+                    int2 sssPx = clamp(int2(uv * float2(sw, sh)), int2(0, 0), int2(sw, sh) - 1);
+                    float rawSss = visibility.Load(int3(sssPx, 0));
                     float2 screenEdge = min(uv, 1.0 - uv);
                     float edgeFade = smoothstep(0.0, 0.06, min(screenEdge.x, screenEdge.y));
                     float sssFade = smoothstep(32.0, 14.0, eyeZ) * edgeFade * saturate(sunLightView.w) * litFacing;
-                    sssVis = lerp(1.0, saturate(sssVis), sssFade);
-                }
-                else
-                {
-                    sssVis = 1.0;
+                    sssVis = lerp(1.0, saturate(rawSss), sssFade);
                 }
                 if (sssVis <= 0.001)
                 {
@@ -824,9 +870,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                         float csmVis = 1.0;
                         if (hasCSM)
                         {
-                            uint depthW, depthH;
-                            sceneDepth.GetDimensions(depthW, depthH);
-                            float renderH = min(float(depthH), max(options.z * options.w, 1.0));
+                            float renderH = max(options.z * options.w, 1.0);
                             float pixelWorld = (2.0 * eyeZ) / max(focalOffset.y * renderH, 1.0);
                             int chosen = -1;
                             float2 chosenUV = 0.0;
@@ -895,7 +939,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                 float shadowFactor = (1.0 - dirVis) * dirFacing;
                 if (shadowFactor > 0.0005)
                 {
-                    StageIblData shadowIbl = loadStageIbl(stageIbl);
+                    cachedStageIbl = loadStageIbl(stageIbl);
+                    loadedStageIbl = true;
+                    StageIblData shadowIbl = cachedStageIbl;
                     bool shadowIblOk = stageIblValid(shadowIbl);
                     bool isNightShadow = shadowIblOk && stageIblIsCourse(shadowIbl) && stageIblIsNight(shadowIbl);
                     float directDarken;
@@ -940,7 +986,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (!hasShadow && !hasAo && !hasSsgi) return color;
 
     float3 linColor = decodeSRGBFastHdr(color.rgb);
-    float4 specBuf = hasPbrSpec ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
+    float4 specBuf = hasPbrSpec ? pbrSpec.Load(int3(pixel, 0)) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
 
     // Apply shadows.
@@ -975,17 +1021,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float NoV = max(dot(N, V), 0.001);
             float3 R = reflect(-V, N);
 
-            float4 iblS0 = asfloat(stageIbl.Load4(0u));
-            float4 iblS1 = asfloat(stageIbl.Load4(16u));
-            float4 iblS3 = asfloat(stageIbl.Load4(48u));
-            uint iblFlags = uint(asfloat(stageIbl.Load4(112u)).w + 0.5);
+            float groundLuma;
+            float skyLuma;
+            uint iblFlags;
+            if (loadedStageIbl)
+            {
+                groundLuma = dot(max(cachedStageIbl.skyGround, 0.0), float3(0.2126, 0.7152, 0.0722));
+                skyLuma = max(max(cachedStageIbl.skyLuma, 0.0), max(cachedStageIbl.horizonLuma, 0.0));
+                iblFlags = cachedStageIbl.flags;
+            }
+            else
+            {
+                float4 iblS0 = asfloat(stageIbl.Load4(0u));
+                float4 iblS1 = asfloat(stageIbl.Load4(16u));
+                float4 iblS3 = asfloat(stageIbl.Load4(48u));
+                iblFlags = uint(asfloat(stageIbl.Load4(112u)).w + 0.5);
+                groundLuma = dot(max(iblS3.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+                skyLuma = max(max(iblS0.a, 0.0), max(iblS1.a, 0.0));
+            }
             if ((iblFlags & 1u) != 0u && (iblFlags & 4u) != 0u && (iblFlags & 8u) != 0u)
             {
                 aoVis = lerp(aoVis, max(aoVis, 0.40), 0.55);
                 occAmount = saturate(1.0 - aoVis);
             }
-            float groundLuma = dot(max(iblS3.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
-            float skyLuma = max(max(iblS0.a, 0.0), max(iblS1.a, 0.0));
             float hemiFloor = ((iblFlags & 1u) != 0u) ? clamp(groundLuma / max(skyLuma, 0.025), 0.22, 0.62) : 0.32;
             float hemiN = lerp(hemiFloor, 1.0, saturate(dot(N, skyUp) * 0.5 + 0.5));
             float hemiB = lerp(hemiFloor, 1.0, saturate(dot(B, skyUp) * 0.5 + 0.5));

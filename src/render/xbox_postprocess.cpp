@@ -960,6 +960,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
     camera.slot = actor ? cpu.rd32(actor + 0x774) : 0;
     camera.width = surface_clip.w;
     camera.height = surface_clip.h;
+    camera.view_det = matrix_det3(camera.view);
     camera.valid = true;
     // Sample authoritative per-stage lighting from guest RAM and push to GPU StageIbl buffer.
     stage_lighting = read_xbox_stage_lighting(cpu, &camera.view);
@@ -1876,9 +1877,30 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
 
     // Quick fingerprint of loaded course model slots so course reloads always rebuild cleanly.
     const uint32_t pvs_entry = 0x3e18d0u + course_id * 0x24u;
-    const uint32_t range_array = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry) : 0u;
-    const uint32_t pvs_grid = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry + 4u) : 0u;
-    const uint32_t pvs_lists = readable(pvs_entry, 0x24u) ? cpu.rd32(pvs_entry + 8u) : 0u;
+    const bool pvs_readable = readable(pvs_entry, 0x24u);
+    const uint32_t range_array = pvs_readable ? cpu.rd32(pvs_entry) : 0u;
+    const uint32_t pvs_grid = pvs_readable ? cpu.rd32(pvs_entry + 4u) : 0u;
+    const uint32_t pvs_lists = pvs_readable ? cpu.rd32(pvs_entry + 8u) : 0u;
+
+    // O(64) zero-allocation fast path: if the cached course, night flag, and PVS table pointers
+    // match, verify only the 64 sampled guest model slots instead of rescanning the full PVS grid.
+    if (course_shadow_cache.valid && course_shadow_cache.course_id == course_id &&
+        course_shadow_cache.course_desc == course_desc && course_shadow_cache.night_flag == night_flag &&
+        course_shadow_cache.pvs_range_array == range_array && course_shadow_cache.pvs_grid == pvs_grid &&
+        course_shadow_cache.pvs_lists == pvs_lists)
+    {
+        bool unchanged = true;
+        for (uint32_t i = 0; i < course_shadow_cache.sample_count; ++i)
+        {
+            const auto [idx, expected_ptr] = course_shadow_cache.sample_slots[i];
+            if (cpu.rd32(0x55d8f8u + idx * 8u) != expected_ptr)
+            {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) return;
+    }
 
     std::vector<uint32_t> static_model_indices;
     std::unordered_set<uint32_t> seen_models;
@@ -1977,16 +1999,29 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     mix(course_desc);
     mix(night_flag);
     mix(static_model_indices.size());
-    for (size_t i = 0; i < static_model_indices.size(); i += (std::max<size_t>)(1, static_model_indices.size() / 64u))
+    std::array<std::pair<uint32_t, uint32_t>, 64> sampled_slots{};
+    uint32_t sampled_count = 0;
+    const size_t sample_stride = (std::max<size_t>)(1, (static_model_indices.size() + 63u) / 64u);
+    for (size_t i = 0; i < static_model_indices.size(); i += sample_stride)
     {
         const uint32_t idx = static_model_indices[i];
+        const uint32_t ptr = cpu.rd32(0x55d8f8u + idx * 8u);
         mix(idx);
-        mix(cpu.rd32(0x55d8f8u + idx * 8u));
+        mix(ptr);
+        if (sampled_count < sampled_slots.size())
+            sampled_slots[sampled_count++] = {idx, ptr};
     }
     if (course_shadow_cache.valid && course_shadow_cache.course_id == course_id &&
         course_shadow_cache.course_desc == course_desc && course_shadow_cache.night_flag == night_flag &&
         course_shadow_cache.fingerprint == fp)
+    {
+        course_shadow_cache.pvs_range_array = range_array;
+        course_shadow_cache.pvs_grid = pvs_grid;
+        course_shadow_cache.pvs_lists = pvs_lists;
+        course_shadow_cache.sample_slots = sampled_slots;
+        course_shadow_cache.sample_count = sampled_count;
         return;
+    }
 
     release_course_shadow_cache();
     stable_cascade_radius = {};
@@ -2497,6 +2532,12 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     course_shadow_cache.course_desc = course_desc;
     course_shadow_cache.night_flag = night_flag;
     course_shadow_cache.fingerprint = fp;
+    course_shadow_cache.pvs_range_array = range_array;
+    course_shadow_cache.pvs_grid = pvs_grid;
+    course_shadow_cache.pvs_lists = pvs_lists;
+    course_shadow_cache.sample_slots = sampled_slots;
+    course_shadow_cache.sample_count = sampled_count;
+    course_shadow_cache.rebuild_baked_material_table();
     course_shadow_cache.valid = (course_shadow_cache.opaque_vb != nullptr || course_shadow_cache.alpha_vb != nullptr);
 }
 

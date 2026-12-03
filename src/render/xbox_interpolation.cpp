@@ -1540,6 +1540,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             cam_delta_arr = store_row_matrix(cam_delta_m);
 
         current_camera.view = interp_view_arr;
+        current_camera.view_det = matrix_det3(current_camera.view);
         current_camera.projection = interp_proj_arr;
         current_camera.proj980 = interp_proj980_arr;
         current_camera.actor = rec.curr_camera.actor;

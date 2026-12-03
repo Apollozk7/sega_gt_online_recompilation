@@ -32,22 +32,24 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
 {
     int2 pixel=int2(position.xy),size=int2(round(1/options.xy));
     float4 now=current.Load(int3(pixel,0));
+    Output output;
+    output.visibility=now;
 #ifdef XBOX_AO
     float4 centerGeom=depth.Load(int3(pixel,0));
     float d=centerGeom.w;
+    if(options.z==0 || d>=.999999) return output;
+    float zNow=projection.z/max(1-d,1e-7);
+    if(zNow>185.0) return output;
     float3 n=safeNormal(centerGeom.xyz);
+    float3 world=safeNormal(right.xyz*n.x+up.xyz*n.y+forward.xyz*n.z);
 #else
     float d=SURFACE_DEPTH(pixel);
     float3 n=safeNormal(normals.Load(int3(pixel,0)).xyz);
-#endif
     float3 world=safeNormal(right.xyz*n.x+up.xyz*n.y+forward.xyz*n.z);
-    Output output;
-    output.visibility=now;
     float zNow=projection.z/max(1-d,1e-7);
-#ifndef XBOX_AO
     output.surface=float4(zNow,world);
-#endif
     if(options.z==0 || d>=.999999) return output;
+#endif
 #ifdef XBOX_AO
     uint vw, vh;
     velocity.GetDimensions(vw, vh);

@@ -742,9 +742,10 @@ float4 main(Input input) : SV_Target0
     float centerDepth = linearDepth(uv);
 #endif
     // Scale stratified tap count with perceptual screen-fraction motion rather than raw
-    // 4x/5x supersample pixel count, keeping 5..13 stratified samples smooth and fast.
-    float perceptualRadius = length(dominant) * (1080.0 * invMotionSize.y);
-    int pairs = int(clamp(ceil(perceptualRadius * 0.42), 2, 6));
+    // 4x/5x supersample pixel count, keeping 5..11 stratified samples smooth and fast.
+    float domLen = length(dominant);
+    float perceptualRadius = domLen * (1080.0 * invMotionSize.y);
+    int pairs = int(clamp(ceil(perceptualRadius * 0.34), 2, 5));
     float weight = float(pairs) / max(centerRadius, 1);
     float3 sum = linearColor(center.rgb) * weight;
     // Spatially stable stratification avoids coherent bands without temporal noise.
@@ -753,24 +754,29 @@ float4 main(Input input) : SV_Target0
     [loop] for (int i = 0; i < pairs; ++i)
     {
         float t = (i + 0.25 + phase * 0.5) * invPairs;
-        float2 path = ((i & 3) == 0 && centerRadius > 0.75) ? local : dominant;
-        float pathLen = length(path);
+        bool useLocal = ((i & 3) == 0 && centerRadius > 0.75);
+        float2 path = useLocal ? local : dominant;
+        float pathLen = useLocal ? localLen : domLen;
         float deltaLen = pathLen * t;
         float centerCoverage = saturate(1.0 - deltaLen * invLocalLen);
         [unroll] for (int side = -1; side <= 1; side += 2)
         {
             float2 delta = path * (t * side);
-            float2 rawTapUV = uv + delta * invMotionSize;
-            int2 tapTexel = int2(floor(rawTapUV * dimensions.zw));
+            int2 tapTexel = alignedInputs
+                ? (pixel + int2(floor(delta + 0.5)))
+                : int2(floor((uv + delta * invMotionSize) * dimensions.zw));
             // No clamp-to-edge duplication/stretching at screen boundaries.
             if (any(tapTexel < 0) || any(tapTexel >= sceneSize))
                 continue;
             // Snap to exact texel center so depth, velocity, and scene.Load all validate
             // the same single texel with zero bilinear silhouette bleeding.
-            float2 tapUV = (float2(tapTexel) + 0.5) * invSceneSize;
 #ifdef XBOX_CAMERA_MOTION
-            if (mirrorRect.z > mirrorRect.x && all(tapUV >= mirrorRect.xy) && all(tapUV <= mirrorRect.zw))
-                continue;
+            if (mirrorRect.z > mirrorRect.x)
+            {
+                float2 mUV = (float2(tapTexel) + 0.5) * invSceneSize;
+                if (all(mUV >= mirrorRect.xy) && all(mUV <= mirrorRect.zw))
+                    continue;
+            }
 #endif
             float tapDepth;
             float4 tapVector;
@@ -785,6 +791,7 @@ float4 main(Input input) : SV_Target0
             else
 #endif
             {
+                float2 tapUV = (float2(tapTexel) + 0.5) * invSceneSize;
                 tapDepth = linearDepth(tapUV);
                 tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
             }

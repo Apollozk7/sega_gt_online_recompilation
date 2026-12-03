@@ -32,8 +32,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float toeMask = (1.0 - smoothstep(0.0, 0.14, luma)) * smoothstep(0.0004, 0.0035, luma);
         float shadowLift = 1.0 + lerp(0.0, 0.68, darkStage) * toeMask;
         // Subtle daylight-only midtone grounding without boosting highlights into clipping.
-        float dayContrast = lerp(1.06, 1.0, darkStage);
-        float dayCurve = min(pow((luma + 0.05) / (0.20 + 0.05), dayContrast - 1.0), 1.04);
+        float dayCurve = (darkStage >= 0.999) ? 1.0 : min(exp2((lerp(1.06, 1.0, darkStage) - 1.0) * log2((luma + 0.05) * 4.0)), 1.04);
         float gradeScale = shadowLift * dayCurve;
         linearColor *= gradeScale;
         luma *= gradeScale;

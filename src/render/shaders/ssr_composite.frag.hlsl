@@ -15,7 +15,7 @@ float3 encode(float3 x) { return encodeSRGBFastHdr(x); }
 float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
 {
     int2 p=int2(position.xy);
-    float4 color=scene.SampleLevel(s0,uv,0);
+    float4 color=scene.Load(int3(p,0));
     uint mw,mh;
     material.GetDimensions(mw,mh);
     bool upscaled=(mw!=uint(dimensions.x+0.5) || mh!=uint(dimensions.y+0.5));
@@ -24,15 +24,16 @@ float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
     if(!upscaled)
     {
         m=material.Load(int3(p,0));
+        if(m.a>=.8 || max(m.r,max(m.g,m.b))==0) return color;
         reflSample=reflections.Load(int3(p,0));
         confidence=saturate(dimensions.z>1.5?reflSample.w:hitConfidence.Load(int3(p,0)));
+        if(confidence==0) return color;
         original=baseline.Load(int3(p,0));
     }
     else
     {
         int2 mp=clamp(int2(uv*float2(mw,mh)),int2(0,0),int2(mw,mh)-1);
         m=material.Load(int3(mp,0));
-        original=baseline.Load(int3(mp,0));
         if(m.a>=.8 || max(m.r,max(m.g,m.b))==0) return color;
         float2 coord=uv*float2(mw,mh)-0.5;
         int2 base=int2(floor(coord));
@@ -55,8 +56,9 @@ float4 main(float4 position : SV_Position,float2 uv : TEXCOORD0) : SV_Target0
         if(wSum<=1e-4) return color;
         reflSample=float4(reflSum/wSum,confSum/wSum);
         confidence=reflSample.w;
+        if(confidence==0) return color;
+        original=baseline.Load(int3(mp,0));
     }
-    if(confidence==0 || m.a >= .8 || max(m.r,max(m.g,m.b))==0) return color;
     float3 linearColor=dimensions.z==1?color.rgb:decode(color.rgb);
     float3 refl=reflSample.rgb;
     if(dimensions.z>1.5) refl=min(refl,6.0);

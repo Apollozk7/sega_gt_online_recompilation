@@ -121,14 +121,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     uint rayBits = 0u;
     float3 irradiance = 0;
 
+    const float invCount = 1.0 / float(SSGI_SAMPLE_COUNT);
     [unroll] for (uint i = 0u; i < SSGI_SAMPLE_COUNT; ++i)
     {
         float a = float(i) * SSGI_GOLDEN_ANGLE;
         float2 spiral = float2(cos(a), sin(a));
-        float invCount = 1.0 / float(SSGI_SAMPLE_COUNT);
-        float skew = 3.0;
-        float innerR = pow(float(i) * invCount, skew * 0.5);
-        float outerR = pow(float(i + 1u) * invCount, skew * 0.5);
+        float u0 = float(i) * invCount;
+        float u1 = float(i + 1u) * invCount;
+        float innerR = u0 * sqrt(u0);
+        float outerR = u1 * sqrt(u1);
         float sampleWeight = sqrt(max(outerR * outerR - innerR * innerR, 1e-6));
         float2 sampleOffset = spiral * lerp(innerR, outerR, offsetDither);
 
@@ -187,10 +188,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         if (newBits != 0u && frontFacing)
         {
             float solidAngle = float(countbits(newBits)) * (1.0 / float(SSGI_RAY_COUNT));
-            float3 emitLin = decodeSRGB(max(scene.SampleLevel(colorSampler, hitUV, 0).rgb, 0));
+            float3 emitLin = decodeSRGBFastHdr(max(scene.Load(int3(samplePixel, 0)).rgb, 0));
             if (hasSpecBuf)
             {
-                float4 emitSpec = pbrSpec.SampleLevel(specSampler, hitUV, 0);
+                float4 emitSpec = pbrSpec.Load(int3(samplePixel, 0));
                 if (emitSpec.a > 0.001)
                     emitLin = max(emitLin - max(emitSpec.rgb, 0) * 0.85, 0);
             }

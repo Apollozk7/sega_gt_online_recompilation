@@ -431,7 +431,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     const auto bias_bits = [&](float value) {
         uint32_t bits = 0;
-        if (draw_raster.enable_depth_bias) std::memcpy(&bits, &value, sizeof(bits));
+        if (draw_raster.enable_depth_bias && value != 0.f) std::memcpy(&bits, &value, sizeof(bits));
         return bits;
     };
     const bool strip = !paint && (primitive == 6 || primitive == 9);
@@ -679,7 +679,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (!textured_pipeline) throw std::runtime_error(SDL_GetError());
         return textured_pipeline;
     };
-    const auto textured_pipeline = pipeline_for(packed_normal, false, false, false, texture_table, reflection_table);
+    SDL_GPUGraphicsPipeline* base_textured_pipeline = nullptr;
+    const auto get_textured_pipeline = [&]() -> SDL_GPUGraphicsPipeline* {
+        if (!base_textured_pipeline)
+            base_textured_pipeline = pipeline_for(packed_normal, false, false, false, texture_table, reflection_table);
+        return base_textured_pipeline;
+    };
     for (const auto& v : vertices)
         if (!fixed && !preview && !projected_texture && !points && (v[0][3] <= 0 || (specular && (v[4][0] || v[4][1] || v[4][2]))))
             cpu.stop(cpu.eip, "Xbox textured strip reciprocal W or secondary color");
@@ -1273,16 +1278,39 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             const double dscale = double(depth_clip[1]);
             interp_rev_z_dscale = depth_clip[1];
-            bool built_from_mv = false;
             const uint32_t dev = cpu.rd32(0x214f88);
-            if (dev && viewport_offset[2] == 0.f)
+            const bool can_check_proj = dev && viewport_offset[2] == 0.f;
+            float m10 = 0.f, m11 = 0.f, m14 = 0.f, m15 = 1.f;
+            if (can_check_proj)
             {
                 const uint32_t proj = dev + 0xca0;
-                const float m10 = cpu.rdf32(proj + 40);
-                const float m11 = cpu.rdf32(proj + 44);
-                const float m14 = cpu.rdf32(proj + 56);
-                const float m15 = cpu.rdf32(proj + 60);
-                if (m11 != 0.f && m15 == 0.f && std::isfinite(m10) && std::isfinite(m11) && std::isfinite(m14))
+                m10 = cpu.rdf32(proj + 40);
+                m11 = cpu.rdf32(proj + 44);
+                m14 = cpu.rdf32(proj + 56);
+                m15 = cpu.rdf32(proj + 60);
+            }
+            const bool rev_z_hit = rev_z_cache.valid &&
+                rev_z_cache.depth_scale == depth_clip[1] &&
+                rev_z_cache.m10 == m10 && rev_z_cache.m11 == m11 &&
+                rev_z_cache.m14 == m14 && rev_z_cache.m15 == m15 &&
+                std::memcmp(rev_z_cache.comp_rows23.data(), &composite_matrix[8], 8 * sizeof(float)) == 0 &&
+                (!can_check_proj || std::memcmp(rev_z_cache.mv_rows23.data(), &model_view[0][8], 8 * sizeof(float)) == 0);
+            if (rev_z_hit)
+            {
+                std::memcpy(&draw_composite[8], rev_z_cache.row2.data(), 4 * sizeof(float));
+                interp_rev_z_built_from_mv = rev_z_cache.built_from_mv;
+                if (rev_z_cache.built_from_mv)
+                {
+                    interp_rev_z_m10 = m10;
+                    interp_rev_z_m11 = m11;
+                    interp_rev_z_m14 = m14;
+                    interp_rev_z_w_scale = rev_z_cache.w_scale;
+                }
+            }
+            else
+            {
+                bool built_from_mv = false;
+                if (can_check_proj && m11 != 0.f && m15 == 0.f && std::isfinite(m10) && std::isfinite(m11) && std::isfinite(m14))
                 {
                     // Reconstruct reversed-Z row directly from model_view and projection in double
                     // precision so small near planes (e.g. 0.001 in garage/showroom W-buffer scenes)
@@ -1328,11 +1356,22 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         interp_rev_z_w_scale = float(w_scale);
                     }
                 }
-            }
-            if (!built_from_mv)
-            {
-                for (unsigned k = 0; k < 4; ++k)
-                    draw_composite[8 + k] = float(double(composite_matrix[12 + k]) * dscale - double(composite_matrix[8 + k]));
+                if (!built_from_mv)
+                {
+                    for (unsigned k = 0; k < 4; ++k)
+                        draw_composite[8 + k] = float(double(composite_matrix[12 + k]) * dscale - double(composite_matrix[8 + k]));
+                }
+                rev_z_cache.valid = true;
+                std::memcpy(rev_z_cache.comp_rows23.data(), &composite_matrix[8], 8 * sizeof(float));
+                std::memcpy(rev_z_cache.mv_rows23.data(), &model_view[0][8], 8 * sizeof(float));
+                rev_z_cache.depth_scale = depth_clip[1];
+                rev_z_cache.m10 = m10;
+                rev_z_cache.m11 = m11;
+                rev_z_cache.m14 = m14;
+                rev_z_cache.m15 = m15;
+                rev_z_cache.built_from_mv = built_from_mv;
+                rev_z_cache.w_scale = interp_rev_z_w_scale;
+                std::memcpy(rev_z_cache.row2.data(), &draw_composite[8], 4 * sizeof(float));
             }
         }
         if (!direct_table)
@@ -1846,7 +1885,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             const auto glyph = (ui_texture && !glyph_offsets.empty()) ? glyph_offsets.find(unit.offset) : glyph_offsets.end();
             texture = upload_guest_texture(cpu, unit, glyph != glyph_offsets.end(), ui_upscale_candidate, &used_hd_ui);
-            if (glyph != glyph_offsets.end() && SDL_getenv("SGT_VERIFY_SCENES"))
+            static const bool verify_scenes_env = SDL_getenv("SGT_VERIFY_SCENES") != nullptr;
+            if (glyph != glyph_offsets.end() && verify_scenes_env)
             {
                 static bool reported = false;
                 const auto* node = recent_textures[((unit.offset >> 6) * 2654435761u) >> 21];
@@ -2872,7 +2912,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                           bool reference = false, bool use_range = false, SDL_GPUGraphicsPipeline* override_pipeline = nullptr, bool replay_group = false, bool indirect = false) {
         const bool replay_table = replay_group && indirect && reference_texture_count;
         const auto pipeline = override_pipeline ? override_pipeline : reference ? pipeline_for(false, false, true) :
-            (texture_table || reflection_table) && pass != mesh_pass && !replay_table ? pipeline_for(packed_normal) : textured_pipeline;
+            (texture_table || reflection_table) && pass != mesh_pass && !replay_table ? pipeline_for(packed_normal) : get_textured_pipeline();
         const bool table = texture_table && pass == mesh_pass && (!override_pipeline || (!capture_baseline && (capture_pbr_spec || capture_velocity))) && !reference;
         const bool refl_table = reflection_table && pass == mesh_pass && (!override_pipeline || (!capture_baseline && (capture_pbr_spec || capture_velocity))) && !reference;
         const bool uses_draw_table = table || refl_table;
@@ -2940,6 +2980,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (profile_end_ms && same_bindings && !same_state && argument_count != group_start &&
             group_indexed == indexed && (!indexed || mesh_index_binding == index_buffer))
             ++profile_uniform_group_breaks;
+        bool flushed_group = false;
         if (shared_pass && (!same_state || group_indexed != indexed || (indexed && mesh_index_binding != index_buffer)))
         {
             if (profile_end_ms && argument_count != group_start)
@@ -2997,6 +3038,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
             }
             flush_mesh_group();
+            flushed_group = true;
         }
         uint32_t draw_instance = slot;
         if (uses_draw_table)
@@ -3008,16 +3050,24 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     slot = slot1 = 0;
                     if (!group_texture_count) group_textures[group_texture_count++] = {dummy_table_texture, dummy_table_sampler};
                 }
+                else if (flushed_group)
+                {
+                    slot = 0;
+                    group_textures[group_texture_count++] = bindings[0];
+                    if (table_mix)
+                    {
+                        if (match_pair(bindings[0], bindings[1])) slot1 = 0;
+                        else { slot1 = 1; group_textures[group_texture_count++] = bindings[1]; }
+                    }
+                }
                 else
                 {
-                    const auto alloc_slot = [&](const SDL_GPUTextureSamplerBinding& b) -> unsigned {
-                        unsigned idx = 0;
-                        while (idx < group_texture_count && !match_pair(group_textures[idx], b)) ++idx;
-                        if (idx == group_texture_count) group_textures[group_texture_count++] = b;
-                        return idx;
-                    };
-                    slot = alloc_slot(bindings[0]);
-                    if (table_mix) slot1 = alloc_slot(bindings[1]);
+                    if (slot == group_texture_count) group_textures[group_texture_count++] = bindings[0];
+                    if (table_mix)
+                    {
+                        if (match_pair(bindings[0], bindings[1])) slot1 = slot;
+                        else if (slot1 == group_texture_count) group_textures[group_texture_count++] = bindings[1];
+                    }
                 }
             }
             if (!shared_pass || !mesh_texture_slots_bound)
@@ -3184,23 +3234,39 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             draw_instance = draw_table_base + draw_table_count++;
             if (refl_table)
             {
-                DrawTableEntry extra{};
-                std::memcpy(extra.size_scale.data(), &constants.texmat[1][12], 16);
-                std::memcpy(extra.bias.data(), &constants.texmat[2][0], 16);
-                std::memcpy(&extra.composite[0], &constants.texmat[2][4], 48);
-                std::memcpy(&extra.composite[12], &constants.texmat[3][0], 16);
-                std::memcpy(extra.viewport_offset.data(), &constants.texmat[3][4], 16);
-                std::memcpy(extra.fixed_transform.data(), &constants.texmat[3][8], 16);
-                std::memcpy(&extra.model[0], &constants.texmat[3][12], 16);
-                std::memcpy(&extra.model[4], fragment[7].data(), 16);
-                std::memcpy(&extra.model[8], fragment[8].data(), 16);
-                std::memcpy(&extra.model[12], fragment[9].data(), 16);
-                extra.array_enabled = {uint32_t(constants.reflect_options[0]), uint32_t(constants.reflect_options[1]),
-                                       uint32_t(constants.reflect_options[2]), uint32_t(constants.reflect_options[3])};
                 if (draw_table_mapped)
-                    std::memcpy(&draw_table_mapped[draw_table_base + draw_table_count], &extra, sizeof(DrawTableEntry));
+                {
+                    auto& extra = draw_table_mapped[draw_table_base + draw_table_count];
+                    std::memcpy(extra.size_scale.data(), &constants.texmat[1][12], 16);
+                    std::memcpy(extra.bias.data(), &constants.texmat[2][0], 16);
+                    std::memcpy(&extra.composite[0], &constants.texmat[2][4], 48);
+                    std::memcpy(&extra.composite[12], &constants.texmat[3][0], 16);
+                    std::memcpy(extra.viewport_offset.data(), &constants.texmat[3][4], 16);
+                    std::memcpy(extra.fixed_transform.data(), &constants.texmat[3][8], 16);
+                    std::memcpy(&extra.model[0], &constants.texmat[3][12], 16);
+                    std::memcpy(&extra.model[4], fragment[7].data(), 16);
+                    std::memcpy(&extra.model[8], fragment[8].data(), 16);
+                    std::memcpy(&extra.model[12], fragment[9].data(), 16);
+                    const std::array<uint32_t, 4> refl_arr{uint32_t(constants.reflect_options[0]), uint32_t(constants.reflect_options[1]),
+                                                           uint32_t(constants.reflect_options[2]), uint32_t(constants.reflect_options[3])};
+                    std::memcpy(extra.array_enabled.data(), refl_arr.data(), 16);
+                }
                 else
-                    draw_table_cpu[draw_table_count] = extra;
+                {
+                    auto& extra = draw_table_cpu[draw_table_count];
+                    std::memcpy(extra.size_scale.data(), &constants.texmat[1][12], 16);
+                    std::memcpy(extra.bias.data(), &constants.texmat[2][0], 16);
+                    std::memcpy(&extra.composite[0], &constants.texmat[2][4], 48);
+                    std::memcpy(&extra.composite[12], &constants.texmat[3][0], 16);
+                    std::memcpy(extra.viewport_offset.data(), &constants.texmat[3][4], 16);
+                    std::memcpy(extra.fixed_transform.data(), &constants.texmat[3][8], 16);
+                    std::memcpy(&extra.model[0], &constants.texmat[3][12], 16);
+                    std::memcpy(&extra.model[4], fragment[7].data(), 16);
+                    std::memcpy(&extra.model[8], fragment[8].data(), 16);
+                    std::memcpy(&extra.model[12], fragment[9].data(), 16);
+                    extra.array_enabled = {uint32_t(constants.reflect_options[0]), uint32_t(constants.reflect_options[1]),
+                                           uint32_t(constants.reflect_options[2]), uint32_t(constants.reflect_options[3])};
+                }
                 ++draw_table_count;
             }
         }
@@ -3351,7 +3417,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         auto* const replay_override =
             capture_baseline ? pipeline_for(packed_normal, false, false, true, false, false, false, capture_velocity) :
             capture_velocity ? pipeline_for(packed_normal, false, false, false, texture_table, reflection_table, attach_pbr_spec, true, attach_ssr_surface, write_pbr_spec, write_ssr_surface) : nullptr;
-        op.pipeline = replay_override ? replay_override : textured_pipeline;
+        op.pipeline = replay_override ? replay_override : get_textured_pipeline();
         op.bounds = bounds;
         op.scissor = clip;
         const auto constant_factor = [](SDL_GPUBlendFactor factor) {
@@ -3734,17 +3800,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if ((scene_id < 3u || indexed_mesh.owner == 0) && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX)
         {
             const auto& mv = model_view[0];
-            const float det3 = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9]) -
-                               mv[1] * (mv[4] * mv[10] - mv[6] * mv[8]) +
-                               mv[2] * (mv[4] * mv[9]  - mv[5] * mv[8]);
-            float view_det = 1.f;
-            if (current_camera.valid)
-            {
-                const auto& cv = current_camera.view;
-                view_det = cv[0] * (cv[5] * cv[10] - cv[6] * cv[9]) -
-                           cv[1] * (cv[4] * cv[10] - cv[6] * cv[8]) +
-                           cv[2] * (cv[4] * cv[9]  - cv[5] * cv[8]);
-            }
+            const float det3 = matrix_det3(mv);
+            const float view_det = current_camera.valid ? current_camera.view_det : 1.f;
             const float car_z = std::abs(mv[11]);
             if (det3 * view_det > 0.f && std::isfinite(car_z) && car_z > 0.25f && car_z < 500.f)
             {
@@ -3763,20 +3820,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const uint32_t scene_id = cpu.rd32(0x51fc60);
         const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
         const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
-            indexed_material && course_shadow_cache.baked_materials.count(indexed_material) != 0;
+            course_shadow_cache.has_baked_material(indexed_material);
         const auto& mv = model_view[0];
-        const float det3 = mv[0] * (mv[5] * mv[10] - mv[6] * mv[9]) -
-                           mv[1] * (mv[4] * mv[10] - mv[6] * mv[8]) +
-                           mv[2] * (mv[4] * mv[9]  - mv[5] * mv[8]);
-        float view_det = 1.f;
-        if (current_camera.valid)
-        {
-            const auto& cv = current_camera.view;
-            view_det = cv[0] * (cv[5] * cv[10] - cv[6] * cv[9]) -
-                       cv[1] * (cv[4] * cv[10] - cv[6] * cv[8]) +
-                       cv[2] * (cv[4] * cv[9]  - cv[5] * cv[8]);
-        }
-        if (!is_sky && !baked_static_course && det3 * view_det > 0.f && count > 0)
+        const float view_det = current_camera.valid ? current_camera.view_det : 1.f;
+        if (!is_sky && !baked_static_course && count > 0 && matrix_det3(mv) * view_det > 0.f)
         {
             if (shadow_casters_target != color_target)
             {
