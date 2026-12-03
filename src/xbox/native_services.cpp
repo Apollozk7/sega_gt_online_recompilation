@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #else
+#include <cstdlib>
 #include <sys/random.h>
 #endif
 #include "xbox/files.h"
@@ -5281,7 +5282,11 @@ constexpr auto service_slots = [] {
 }();
 const auto service_handlers = [] {
     std::array<XboxPlatformService, std::size(functions) + 1> handlers{};
-    const bool translated_specular = SDL_getenv("SGT_TRANSLATED_SPECULAR") != nullptr;
+#ifdef _WIN32
+    const bool translated_specular = GetEnvironmentVariableW(L"SGT_TRANSLATED_SPECULAR", nullptr, 0) != 0;
+#else
+    const bool translated_specular = std::getenv("SGT_TRANSLATED_SPECULAR") != nullptr;
+#endif
     for (size_t i = 0; i < std::size(functions); ++i)
     {
         const auto handler = functions[i].invoke;
