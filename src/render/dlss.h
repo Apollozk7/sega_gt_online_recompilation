@@ -23,5 +23,6 @@ public:
     bool evaluate(SDL_GPUCommandBuffer*, SDL_GPUTexture* color, SDL_GPUTexture* depth,
                   SDL_GPUTexture* motion, SDL_GPUTexture* bias, SDL_GPUTexture* output,
                   const std::array<float, 2>& jitter);
+    static void shutdown_device(SDL_GPUDevice*);
 };
 } // namespace sgt::host

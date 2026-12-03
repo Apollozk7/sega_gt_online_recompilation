@@ -97,20 +97,25 @@ struct Context
     }
 };
 
+std::mutex& contexts_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::map<SDL_GPUDevice*, std::shared_ptr<Context>>& retained_contexts()
+{
+    static std::map<SDL_GPUDevice*, std::shared_ptr<Context>> contexts;
+    return contexts;
+}
+
 std::shared_ptr<Context> context(SDL_GPUDevice* device)
 {
-    static std::mutex contexts_mutex;
-    static std::map<SDL_GPUDevice*, std::weak_ptr<Context>> contexts;
-    std::lock_guard<std::mutex> lock(contexts_mutex);
-    for (auto it = contexts.begin(); it != contexts.end();)
-        if (it->second.expired())
-            it = contexts.erase(it);
-        else
-            ++it;
+    std::lock_guard<std::mutex> lock(contexts_mutex());
+    auto& contexts = retained_contexts();
     auto found = contexts.find(device);
-    if (found != contexts.end())
-        if (auto existing = found->second.lock())
-            return existing;
+    if (found != contexts.end() && found->second)
+        return found->second;
     auto created = std::make_shared<Context>(device);
     contexts[device] = created;
     return created;
@@ -345,6 +350,26 @@ bool Dlss::evaluate(SDL_GPUCommandBuffer* command, SDL_GPUTexture* color, SDL_GP
     (void)output;
     (void)jitter;
     return false;
+#endif
+}
+
+void Dlss::shutdown_device(SDL_GPUDevice* device)
+{
+#ifdef _WIN32
+    if (!device)
+        return;
+    std::shared_ptr<Context> removed;
+    {
+        std::lock_guard<std::mutex> lock(contexts_mutex());
+        auto& contexts = retained_contexts();
+        if (auto it = contexts.find(device); it != contexts.end())
+        {
+            removed = std::move(it->second);
+            contexts.erase(it);
+        }
+    }
+#else
+    (void)device;
 #endif
 }
 } // namespace sgt::host

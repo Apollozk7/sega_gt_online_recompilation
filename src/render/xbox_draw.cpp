@@ -679,7 +679,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         p.target_info.has_depth_stencil_target = depth_target != nullptr;
         p.target_info.depth_stencil_format = depth_format;
         textured_pipeline = SDL_CreateGPUGraphicsPipeline(device, &p);
-        if (!textured_pipeline) throw std::runtime_error(SDL_GetError());
+        if (!textured_pipeline)
+            throw std::runtime_error(std::string(SDL_GetError()) + " [last_gpu_pass=" + last_gpu_pass + "]");
         return textured_pipeline;
     };
     SDL_GPUGraphicsPipeline* base_textured_pipeline = nullptr;
@@ -3005,6 +3006,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         mesh_color = color.texture;
         mesh_depth = depth.texture;
         mesh_baseline = secondary_target;
+        last_gpu_pass = preview ? "preview_cube_face" : (full_3d ? "draw_3d_scene" : "draw_2d");
         mesh_velocity = velocity_target;
         mesh_ssr_surface = ssr_target;
     }

@@ -1124,4 +1124,270 @@ if "// SGT gpu blit diagnostics v1" not in gc:
     gc = gc.replace(blit_old, blit_new, 1)
     gpu_common_path.write_text("// SGT gpu blit diagnostics v1\n" + gc)
 
+# Harden D3D12 v2:
+# 1. Respect 3D slice pitch and block-aligned offsets under UnrestrictedBufferTextureCopyPitchSupported.
+# 2. Never emit resource transition barriers on D3D12_HEAP_TYPE_UPLOAD buffers.
+# 3. Check GetDeviceRemovedReason immediately after ExecuteCommandLists with per-command-buffer op counters,
+#    and include raw HRESULT + target formats on CreateGraphicsPipelineState failures.
+s = p.read_text()
+if "// SGT D3D12 hardening v2" not in s:
+    replacements = [
+        (
+            """    Uint32 destRowBytes = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
+    Uint32 destBlockHeight = (destination->h + (blockWidth - 1)) / blockWidth;
+
+    if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
+        alignedRowPitch = rowPitch;
+        needsRealignment = false;
+        needsPlacementCopy = false;
+    } else {""",
+            """    Uint32 destRowBytes = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
+    Uint32 destBlockHeight = (destination->h + (blockWidth - 1)) / blockWidth;
+
+    if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
+        alignedRowPitch = rowPitch;
+        needsRealignment = (destination->d > 1 && rowsPerSlice != destination->h);
+        needsPlacementCopy = (source->offset % blockSize != 0);
+    } else {""",
+        ),
+        (
+            "    bool transitioned; // used for initial resource barrier",
+            "    bool transitioned; // used for initial resource barrier\n    bool sgtUploadHeap;",
+        ),
+        (
+            """    buffer->handle = handle;
+    SDL_SetAtomicInt(&buffer->referenceCount, 0);""",
+            """    buffer->handle = handle;
+    buffer->sgtUploadHeap = (heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD);
+    SDL_SetAtomicInt(&buffer->referenceCount, 0);""",
+        ),
+        (
+            """static void D3D12_INTERNAL_BufferBarrier(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12_RESOURCE_STATES sourceState,
+    D3D12_RESOURCE_STATES destinationState,
+    D3D12Buffer *buffer)
+{
+    D3D12_INTERNAL_ResourceBarrier(""",
+            """static void D3D12_INTERNAL_BufferBarrier(
+    D3D12CommandBuffer *commandBuffer,
+    D3D12_RESOURCE_STATES sourceState,
+    D3D12_RESOURCE_STATES destinationState,
+    D3D12Buffer *buffer)
+{
+    if (buffer->sgtUploadHeap) {
+        return;
+    }
+    D3D12_INTERNAL_ResourceBarrier(""",
+        ),
+        (
+            "    Uint32 sgtSubmitPurpose;",
+            """    Uint32 sgtSubmitPurpose;
+    Uint32 sgtRenderPasses, sgtComputePasses, sgtCopyPasses;
+    Uint32 sgtDrawCalls, sgtUploadTexCalls, sgtCopyTexCalls, sgtDispatchCalls, sgtNativeComputeCalls;""",
+        ),
+        (
+            "    commandBuffer->sgtTrackResources = !SDL_GetHintBoolean(\"sgt.disable_resource_tracking_cache\", false);",
+            """    commandBuffer->sgtTrackResources = !SDL_GetHintBoolean("sgt.disable_resource_tracking_cache", false);
+    commandBuffer->sgtRenderPasses = 0;
+    commandBuffer->sgtComputePasses = 0;
+    commandBuffer->sgtCopyPasses = 0;
+    commandBuffer->sgtDrawCalls = 0;
+    commandBuffer->sgtUploadTexCalls = 0;
+    commandBuffer->sgtCopyTexCalls = 0;
+    commandBuffer->sgtDispatchCalls = 0;
+    commandBuffer->sgtNativeComputeCalls = 0;""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    Uint32 framebufferWidth = SDL_MAX_UINT32;""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtRenderPasses++;
+
+    Uint32 framebufferWidth = SDL_MAX_UINT32;""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = numStorageTextureBindings;""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtComputePasses++;
+
+    d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = numStorageTextureBindings;""",
+        ),
+        (
+            """static void D3D12_BeginCopyPass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    // no-op
+    (void)commandBuffer;
+}""",
+            """static void D3D12_BeginCopyPass(
+    SDL_GPUCommandBuffer *commandBuffer)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtCopyPasses++;
+}""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_DrawIndexedInstanced(""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtDrawCalls++;
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_DrawIndexedInstanced(""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_DrawInstanced(""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtDrawCalls++;
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_DrawInstanced(""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
+
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(
+        d3d12CommandBuffer->graphicsCommandList,
+        d3d12CommandBuffer->renderer->indirectDrawCommandSignature,""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtDrawCalls += drawCount;
+    D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
+
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(
+        d3d12CommandBuffer->graphicsCommandList,
+        d3d12CommandBuffer->renderer->indirectDrawCommandSignature,""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
+
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(
+        d3d12CommandBuffer->graphicsCommandList,
+        d3d12CommandBuffer->renderer->indirectIndexedDrawCommandSignature,""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtDrawCalls += drawCount;
+    D3D12Buffer *d3d12Buffer = ((D3D12BufferContainer *)buffer)->activeBuffer;
+
+    D3D12_INTERNAL_BindGraphicsResources(d3d12CommandBuffer);
+
+    ID3D12GraphicsCommandList_ExecuteIndirect(
+        d3d12CommandBuffer->graphicsCommandList,
+        d3d12CommandBuffer->renderer->indirectIndexedDrawCommandSignature,""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+
+    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    ID3D12GraphicsCommandList_Dispatch(""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtDispatchCalls++;
+
+    D3D12_INTERNAL_BindComputeResources(d3d12CommandBuffer);
+    ID3D12GraphicsCommandList_Dispatch(""",
+        ),
+        (
+            """    D3D12TextureContainer *textureContainer = (D3D12TextureContainer *)destination->texture;
+    D3D12TextureSubresource *textureSubresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(""",
+            """    d3d12CommandBuffer->sgtUploadTexCalls++;
+    D3D12TextureContainer *textureContainer = (D3D12TextureContainer *)destination->texture;
+    D3D12TextureSubresource *textureSubresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(""",
+        ),
+        (
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12_TEXTURE_COPY_LOCATION sourceLocation;
+    D3D12_TEXTURE_COPY_LOCATION destinationLocation;
+
+    D3D12TextureSubresource *sourceSubresource = D3D12_INTERNAL_FetchTextureSubresource(""",
+            """    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    d3d12CommandBuffer->sgtCopyTexCalls++;
+    D3D12_TEXTURE_COPY_LOCATION sourceLocation;
+    D3D12_TEXTURE_COPY_LOCATION destinationLocation;
+
+    D3D12TextureSubresource *sourceSubresource = D3D12_INTERNAL_FetchTextureSubresource(""",
+        ),
+        (
+            "    bool ok = callback(cmd->renderer->device, cmd->graphicsCommandList, resources, count, userdata);",
+            "    cmd->sgtNativeComputeCalls++;\n    bool ok = callback(cmd->renderer->device, cmd->graphicsCommandList, resources, count, userdata);",
+            True,
+        ),
+        (
+            """    // The graphics list owns its base interface for the entire submission.
+    commandLists[0] = (ID3D12CommandList *)d3d12CommandBuffer->graphicsCommandList;
+    ID3D12CommandQueue_ExecuteCommandLists(renderer->commandQueue, 1, commandLists);""",
+            """    // The graphics list owns its base interface for the entire submission.
+    commandLists[0] = (ID3D12CommandList *)d3d12CommandBuffer->graphicsCommandList;
+    ID3D12CommandQueue_ExecuteCommandLists(renderer->commandQueue, 1, commandLists);
+    {
+        const HRESULT removed = ID3D12Device_GetDeviceRemovedReason(renderer->device);
+        if (FAILED(removed)) {
+            char subMsg[256];
+            SDL_snprintf(
+                subMsg,
+                sizeof(subMsg),
+                "ExecuteCommandLists removed D3D12 device! [rp=%u cp=%u copy=%u draws=%u upTex=%u cpTex=%u disp=%u ngxc=%u pres=%u purpose=%u]",
+                (unsigned)d3d12CommandBuffer->sgtRenderPasses,
+                (unsigned)d3d12CommandBuffer->sgtComputePasses,
+                (unsigned)d3d12CommandBuffer->sgtCopyPasses,
+                (unsigned)d3d12CommandBuffer->sgtDrawCalls,
+                (unsigned)d3d12CommandBuffer->sgtUploadTexCalls,
+                (unsigned)d3d12CommandBuffer->sgtCopyTexCalls,
+                (unsigned)d3d12CommandBuffer->sgtDispatchCalls,
+                (unsigned)d3d12CommandBuffer->sgtNativeComputeCalls,
+                (unsigned)d3d12CommandBuffer->presentDataCount,
+                (unsigned)d3d12CommandBuffer->sgtSubmitPurpose);
+            SDL_UnlockMutex(renderer->submitLock);
+            D3D12_INTERNAL_SetError(renderer, subMsg, removed);
+            return false;
+        }
+    }""",
+        ),
+        (
+            """    if (FAILED(res)) {
+        D3D12_INTERNAL_SetError(renderer, "Could not create graphics pipeline state", res);
+        D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
+        return NULL;
+    }""",
+            """    if (FAILED(res)) {
+        char psoMsg[256];
+        SDL_snprintf(
+            psoMsg,
+            sizeof(psoMsg),
+            "Could not create graphics pipeline state! [raw=0x%08X numRT=%u rtv0=%u dsv=%u hasDS=%d]",
+            (unsigned)res,
+            (unsigned)psoDesc.NumRenderTargets,
+            (unsigned)(psoDesc.NumRenderTargets > 0 ? psoDesc.RTVFormats[0] : 0),
+            (unsigned)psoDesc.DSVFormat,
+            createinfo->target_info.has_depth_stencil_target ? 1 : 0);
+        D3D12_INTERNAL_SetError(renderer, psoMsg, res);
+        D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
+        return NULL;
+    }""",
+        ),
+    ]
+    for entry in replacements:
+        old, new = entry[0], entry[1]
+        allow_multi = len(entry) > 2 and entry[2]
+        cnt = s.count(old)
+        if (cnt < 1) if allow_multi else (cnt != 1):
+            raise RuntimeError(f"Unexpected D3D12 hardening v2 anchor (count={cnt}): {old[:70]!r}")
+        s = s.replace(old, new) if allow_multi else s.replace(old, new, 1)
+    p.write_text("// SGT D3D12 hardening v2\n" + s)
+
+
 

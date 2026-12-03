@@ -1,4 +1,5 @@
 #include "render/xbox_graphics.h"
+#include "render/dlss.h"
 #include "render/xbox_shaders.h"
 #include "qol/xbox_qol.h"
 #include "render/road_markings.h"
@@ -570,7 +571,7 @@ std::shared_ptr<XboxGraphics::SharedFence> XboxGraphics::submit_draws(bool acqui
             }
             raw_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
             if (start) profile_fences.submit_ns += SDL_GetTicksNS() - submit_start;
-            if (!raw_fence) throw std::runtime_error(SDL_GetError());
+            if (!raw_fence) throw std::runtime_error(std::string(SDL_GetError()) + " [last_gpu_pass=" + last_gpu_pass + "]");
         }
         auto shared = std::make_shared<SharedFence>(device, raw_fence);
         if (!pending_semaphores.empty())
@@ -593,7 +594,8 @@ std::shared_ptr<XboxGraphics::SharedFence> XboxGraphics::submit_draws(bool acqui
         }
         return shared;
     }
-    if (commands && !SDL_SubmitGPUCommandBuffer(commands)) throw std::runtime_error(SDL_GetError());
+    if (commands && !SDL_SubmitGPUCommandBuffer(commands))
+        throw std::runtime_error(std::string(SDL_GetError()) + " [last_gpu_pass=" + last_gpu_pass + "]");
     return nullptr;
 }
 
@@ -1764,6 +1766,7 @@ XboxGraphics::~XboxGraphics()
     for (auto* query : visibility_queries) SDL_ReleaseGPUTransferBuffer(device, query);
     for (auto* buffer : available_visibility_buffers) SDL_ReleaseGPUTransferBuffer(device, buffer);
     temporal.reset();
+    sgt::host::Dlss::shutdown_device(device);
     xbox_ssr.reset();
     if (ssr_prepare_pipeline) SDL_ReleaseGPUComputePipeline(device, ssr_prepare_pipeline);
     for (auto* texture : {ssr_prep_depth, ssr_prep_normals, ssr_prep_material, ssr_prep_baseline, ssr_zero_velocity})

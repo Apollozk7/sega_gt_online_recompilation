@@ -1200,6 +1200,7 @@ SDL_GPUTexture* XboxGraphics::preview_cube(Cpu& cpu, const TextureUnit& unit, bo
         if (cached.faces == revisions) return cube;
     }
     cached.updated_at = reflection_frame;
+    last_gpu_pass = "preview_cube_copy";
     // Keep the face renders, their copies and the subsequent cube sample in GPU order.
     auto* command = draw_commands();
     auto* pass = SDL_BeginGPUCopyPass(command);

@@ -721,7 +721,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
     {
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        info.size = 8 * 4 * sizeof(float);
+        info.size = 256;
         stage_ibl_upload = SDL_CreateGPUTransferBuffer(device, &info);
         if (!stage_ibl_upload) throw std::runtime_error(SDL_GetError());
     }
@@ -741,10 +741,11 @@ void XboxGraphics::ensure_stage_ibl_resources()
     }
     if (created_buffer || created_dummy_cube)
     {
+        last_gpu_pass = "stage_ibl_init";
         end_mesh_pass();
         void* mapped = SDL_MapGPUTransferBuffer(device, stage_ibl_upload, true);
         if (!mapped) throw std::runtime_error(SDL_GetError());
-        std::memset(mapped, 0, 8 * 4 * sizeof(float));
+        std::memset(mapped, 0, 256);
         SDL_UnmapGPUTransferBuffer(device, stage_ibl_upload);
         auto* cmd = draw_commands();
         auto* copy_pass = SDL_BeginGPUCopyPass(cmd);
@@ -765,7 +766,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
         {
             SDL_GPUTextureTransferInfo from{};
             from.transfer_buffer = stage_ibl_upload;
-            from.pixels_per_row = 1;
+            from.pixels_per_row = 64; // 64 * 4B = 256B D3D12 row pitch alignment.
             from.rows_per_layer = 1;
             for (Uint32 face = 0; face < 6; ++face)
             {
@@ -782,6 +783,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
 
 void XboxGraphics::upload_stage_lighting(bool seed_sky)
 {
+    last_gpu_pass = "stage_lighting";
     ensure_stage_ibl_resources();
     end_mesh_pass();
     const uint32_t flags = (stage_lighting.valid ? 1u : 0u) |
@@ -1681,6 +1683,7 @@ bool XboxGraphics::ensure_temporal(unsigned width, unsigned height, std::ostream
         temporal_width = width;
         temporal_height = height;
         temporal_frame = 0;
+        last_gpu_pass = "ensure_temporal";
         temporal = std::move(completed.upscaler);
         if (!temporal || !temporal->active())
         {
