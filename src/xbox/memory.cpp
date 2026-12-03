@@ -1,5 +1,9 @@
 #include "xbox/memory.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 
 namespace
@@ -8,6 +12,50 @@ constexpr uint32_t first = 0x10000000, limit = 0x30000000;
 constexpr uint32_t invalid = 0xc000000d, conflict = 0xc0000018, no_memory = 0xc0000017;
 constexpr uint32_t page = 4096, granularity = 65536;
 uint64_t align_up(uint64_t n, uint32_t bytes) { return (n + bytes - 1) & ~uint64_t(bytes - 1); }
+
+#ifndef _WIN32
+constexpr uint32_t MEM_COMMIT = 0x1000;
+constexpr uint32_t MEM_RESERVE = 0x2000;
+constexpr uint32_t MEM_DECOMMIT = 0x4000;
+constexpr uint32_t MEM_RELEASE = 0x8000;
+constexpr uint32_t PAGE_NOACCESS = 0x01;
+constexpr uint32_t PAGE_READONLY = 0x02;
+constexpr uint32_t PAGE_READWRITE = 0x04;
+constexpr uint32_t PAGE_NOCACHE = 0x200;
+constexpr uint32_t PAGE_WRITECOMBINE = 0x400;
+
+int posix_prot(uint32_t protect)
+{
+    if (protect == PAGE_READWRITE) return PROT_READ | PROT_WRITE;
+    if (protect == PAGE_READONLY) return PROT_READ;
+    return PROT_NONE;
+}
+#endif
+
+bool host_commit(void* ptr, size_t size, uint32_t protect)
+{
+    if (!size) return true;
+#ifdef _WIN32
+    return VirtualAlloc(ptr, size, MEM_COMMIT, protect) != nullptr;
+#else
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(ptr) + size + 4095) & ~uintptr_t(4095);
+    return mprotect(reinterpret_cast<void*>(lo), hi - lo, posix_prot(protect)) == 0;
+#endif
+}
+
+bool host_decommit(void* ptr, size_t size)
+{
+    if (!size) return true;
+#ifdef _WIN32
+    return VirtualFree(ptr, size, MEM_DECOMMIT) != 0;
+#else
+    // Remap anonymous zero pages with PROT_NONE so future commits are guaranteed zeroed like Windows.
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(ptr) + size + 4095) & ~uintptr_t(4095);
+    return mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+#endif
+}
 }
 
 uint32_t XboxVirtualMemory::create_kernel_stack(Cpu& cpu, uint32_t bytes)
@@ -21,7 +69,7 @@ uint32_t XboxVirtualMemory::create_kernel_stack(Cpu& cpu, uint32_t bytes)
         if (bottom + size + page <= address) break;
         bottom = uint64_t(address) + length + page;
     }
-    if (bottom + size > 0xd8000000 || !VirtualAlloc(cpu.host(uint32_t(bottom)), size, MEM_COMMIT, PAGE_READWRITE))
+    if (bottom + size > 0xd8000000 || !host_commit(cpu.host(uint32_t(bottom)), size, PAGE_READWRITE))
         return 0;
     kernel_stacks.emplace(uint32_t(bottom), uint32_t(size));
     return uint32_t(bottom + size);
@@ -32,7 +80,7 @@ void XboxVirtualMemory::delete_kernel_stack(Cpu& cpu, uint32_t top, uint32_t bot
     const auto it = kernel_stacks.find(bottom);
     if (it == kernel_stacks.end() || top - bottom != it->second)
         cpu.stop(cpu.eip, "Invalid Xbox kernel stack bounds");
-    if (!VirtualFree(cpu.host(bottom), it->second, MEM_DECOMMIT))
+    if (!host_decommit(cpu.host(bottom), it->second))
         cpu.stop(cpu.eip, "Release of Xbox kernel stack");
     kernel_stacks.erase(it);
 }
@@ -48,7 +96,7 @@ uint32_t XboxVirtualMemory::allocate_pool(Cpu& cpu, uint32_t bytes)
         if (base + size <= address) break;
         base = address + align_up(used, page);
     }
-    if (base + size > 0xd4000000 || !VirtualAlloc(cpu.host(uint32_t(base)), size, MEM_COMMIT, PAGE_READWRITE))
+    if (base + size > 0xd4000000 || !host_commit(cpu.host(uint32_t(base)), size, PAGE_READWRITE))
         return 0;
     pool_blocks.emplace(uint32_t(base), uint32_t(size));
     return uint32_t(base);
@@ -63,7 +111,7 @@ uint32_t XboxVirtualMemory::pool_size(Cpu& cpu, uint32_t address) const
 void XboxVirtualMemory::free_pool(Cpu& cpu, uint32_t address)
 {
     const auto size = pool_size(cpu, address);
-    if (!VirtualFree(cpu.host(address), size, MEM_DECOMMIT)) cpu.stop(cpu.eip, "Release of Xbox pool block");
+    if (!host_decommit(cpu.host(address), size)) cpu.stop(cpu.eip, "Release of Xbox pool block");
     pool_blocks.erase(address);
 }
 
@@ -108,7 +156,7 @@ uint32_t XboxVirtualMemory::allocate(Cpu& cpu)
         if (base < previous_end || (next != reservations.end() && end > next->first)) return conflict;
     }
     else if (end > previous_end) return conflict;
-    if ((flags & MEM_COMMIT) && !VirtualAlloc(cpu.host(base), length, MEM_COMMIT, protection))
+    if ((flags & MEM_COMMIT) && !host_commit(cpu.host(base), length, protection))
         return no_memory;
     if (reserve) reservations.emplace(base, static_cast<uint32_t>(length));
     cpu.wr32(base_ptr, base);
@@ -130,8 +178,8 @@ uint32_t XboxVirtualMemory::free_region(Cpu& cpu)
     const auto base = addr & ~(page - 1);
     const uint64_t length = size ? align_up(uint64_t(addr - base) + size, page) : it->second;
     if (uint64_t(base) + length > it->first + it->second) return conflict;
-    // The outer Windows reservation owns the entire guest address space.
-    if (!VirtualFree(cpu.host(base), length, MEM_DECOMMIT)) return invalid;
+    // The outer host reservation owns the entire guest address space.
+    if (!host_decommit(cpu.host(base), length)) return invalid;
     if (flags == MEM_RELEASE) reservations.erase(it);
     cpu.wr32(base_ptr, base);
     cpu.wr32(size_ptr, static_cast<uint32_t>(length));
@@ -178,7 +226,7 @@ uint32_t XboxVirtualMemory::allocate_contiguous(Cpu& cpu, uint32_t bytes, uint32
     const auto pos = free_physical_range(low, end, length, alignment);
     if (pos + length > end) return 0;
     const auto address = 0x80000000u | static_cast<uint32_t>(pos);
-    if (!VirtualAlloc(cpu.host(address), length, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    if (!host_commit(cpu.host(address), length, PAGE_READWRITE)) return 0;
     physical_blocks.emplace(static_cast<uint32_t>(pos), PhysicalBlock{address, static_cast<uint32_t>(length)});
     return address;
 }
@@ -231,7 +279,9 @@ void XboxVirtualMemory::lock_pages(Cpu& cpu, uint32_t address, uint32_t bytes, b
         {
             if (it == locked_pages.end()) cpu.stop(cpu.eip, "Unbalanced Xbox DMA page unlock");
             if (--it->second.references) continue;
+#ifdef _WIN32
             if (!VirtualUnlock(cpu.host(base), page)) cpu.stop(cpu.eip, "Cannot unlock Xbox DMA page");
+#endif
             if (base != 0x80000000u + it->second.physical)
             {
                 physical_blocks.erase(it->second.physical);
@@ -244,8 +294,12 @@ void XboxVirtualMemory::lock_pages(Cpu& cpu, uint32_t address, uint32_t bytes, b
         {
             const bool direct = base >= 0x80000000u && base < 0x84000000u;
             const auto physical = direct ? physical_address(cpu, base) : free_physical_range(0, 64u << 20, page, page);
-            if (physical + page > (64u << 20) || !VirtualLock(cpu.host(base), page))
+            if (physical + page > (64u << 20))
                 cpu.stop(cpu.eip, "Cannot pin Xbox DMA page");
+#ifdef _WIN32
+            if (!VirtualLock(cpu.host(base), page))
+                cpu.stop(cpu.eip, "Cannot pin Xbox DMA page");
+#endif
             if (!direct) physical_blocks.emplace(uint32_t(physical), PhysicalBlock{base, page});
             locked_pages.emplace(base, LockedPage{uint32_t(physical), 1});
         }
@@ -261,7 +315,7 @@ void XboxVirtualMemory::free_contiguous(Cpu& cpu, uint32_t address)
         return;
     }
     xbox_discard_guest_memory(address, it->second.size);
-    if (!VirtualFree(cpu.host(address), it->second.size, MEM_DECOMMIT))
+    if (!host_decommit(cpu.host(address), it->second.size))
         cpu.stop(cpu.eip, "Release of unknown Xbox contiguous memory");
     else
     {

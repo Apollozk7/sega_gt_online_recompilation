@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <sys/random.h>
+#endif
 #include "xbox/files.h"
 #include "input/xbox_input.h"
 #include "audio/xbox_audio.h"
@@ -107,8 +111,22 @@ uint32_t configure_tile(Cpu& cpu, XboxFiles&, XboxGraphics* graphics, XboxInput*
 uint32_t network_entropy(Cpu& cpu, XboxFiles&, XboxGraphics*, XboxInput*, XboxAudio&, std::ostream&)
 {
     const auto address = cpu.rd32(cpu.r[4] + 4), capacity = cpu.rd32(cpu.r[4] + 8);
+#ifdef _WIN32
     if (capacity && BCryptGenRandom(nullptr, cpu.host(address), capacity, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw std::runtime_error("Cannot obtain entropy for the Xbox network stack");
+#else
+    size_t got = 0;
+    while (got < capacity)
+    {
+        const ssize_t n = getrandom(cpu.host(address) + got, capacity - got, 0);
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("Cannot obtain entropy for the Xbox network stack");
+        }
+        got += static_cast<size_t>(n);
+    }
+#endif
     cpu.r[0] = capacity;
     const auto caller = cpu.pop32();
     cpu.r[4] += 8;
@@ -5263,7 +5281,7 @@ constexpr auto service_slots = [] {
 }();
 const auto service_handlers = [] {
     std::array<XboxPlatformService, std::size(functions) + 1> handlers{};
-    const bool translated_specular = GetEnvironmentVariableW(L"SGT_TRANSLATED_SPECULAR", nullptr, 0) != 0;
+    const bool translated_specular = SDL_getenv("SGT_TRANSLATED_SPECULAR") != nullptr;
     for (size_t i = 0; i < std::size(functions); ++i)
     {
         const auto handler = functions[i].invoke;

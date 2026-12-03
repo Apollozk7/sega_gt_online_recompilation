@@ -2,10 +2,12 @@
 #include "recompilation_launcher.h"
 #include <algorithm>
 #include <stdexcept>
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 namespace sgt::host
 {
@@ -13,7 +15,7 @@ namespace fs = std::filesystem;
 
 const fs::path& cache_directory()
 {
-    static const auto path = recompilation_launcher::package() / L"cache";
+    static const auto path = recompilation_launcher::package() / "cache";
     return path;
 }
 
@@ -25,6 +27,7 @@ const char* cache_utf8()
 
 bool is_redirected_entry(const fs::path& path)
 {
+#ifdef _WIN32
     std::wstring query = path.wstring();
     std::replace(query.begin(), query.end(), L'/', L'\\');
     while (query.size() > 1 && query.back() == L'\\')
@@ -46,6 +49,10 @@ bool is_redirected_entry(const fs::path& path)
     // Reject only name-surrogate reparse points (symlinks and junctions/mount points).
     // Non-redirecting filters such as OneDrive Cloud Files, WOF compression, or NTFS deduplication stay inside cache.
     return IsReparseTagNameSurrogate(data.dwReserved0) != 0;
+#else
+    std::error_code ec;
+    return fs::is_symlink(path, ec);
+#endif
 }
 
 void check_cache_tree(const fs::path& root)

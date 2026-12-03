@@ -2,7 +2,18 @@
 #include "xbox/memory.h"
 #include "xbox/threads.h"
 #include "app/package_paths.h"
+#ifdef _WIN32
 #include <winternl.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define _stricmp strcasecmp
+#define _strnicmp strncasecmp
+#endif
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -19,6 +30,7 @@ constexpr std::string_view utility = "\\Device\\Harddisk0\\Partition3";
 constexpr uint32_t config_begin = 8 * 512, config_end = 32 * 512;
 std::filesystem::path utility_directory() { return sgt::host::cache_directory() / "xbox-utility"; }
 
+#ifdef _WIN32
 NTSTATUS complete_io(NTSTATUS result, HANDLE completion, const IO_STATUS_BLOCK& io)
 {
     if (result != 0x103) return result;
@@ -26,6 +38,88 @@ NTSTATUS complete_io(NTSTATUS result, HANDLE completion, const IO_STATUS_BLOCK& 
         throw std::runtime_error("Waiting for Xbox file I/O failed");
     return io.Status;
 }
+#else
+constexpr uint32_t FILE_SUPERSEDE = 0;
+constexpr uint32_t FILE_OPEN = 1;
+constexpr uint32_t FILE_CREATE = 2;
+constexpr uint32_t FILE_OPEN_IF = 3;
+constexpr uint32_t FILE_OVERWRITE = 4;
+constexpr uint32_t FILE_OVERWRITE_IF = 5;
+constexpr uint32_t FILE_SUPERSEDED = 0;
+constexpr uint32_t FILE_OPENED = 1;
+constexpr uint32_t FILE_CREATED = 2;
+constexpr uint32_t FILE_OVERWRITTEN = 3;
+constexpr uint32_t GENERIC_WRITE = 0x40000000u;
+constexpr uint32_t FILE_WRITE_DATA = 0x00000002u;
+constexpr uint32_t FILE_APPEND_DATA = 0x00000004u;
+constexpr uint32_t DELETE_ACCESS = 0x00010000u;
+constexpr uint32_t FILE_DIRECTORY_FILE = 0x00000001u;
+constexpr uint32_t FILE_NON_DIRECTORY_FILE = 0x00000040u;
+constexpr uint32_t FILE_DELETE_ON_CLOSE = 0x00001000u;
+
+int ci_cmp(const char* a, const char* b) { return strcasecmp(a, b); }
+int ci_ncmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
+
+uint64_t timespec_to_filetime(const timespec& ts)
+{
+    constexpr uint64_t epoch_bias = 116444736000000000ull;
+    return epoch_bias + uint64_t(ts.tv_sec) * 10000000ull + uint64_t(ts.tv_nsec) / 100ull;
+}
+
+uint32_t errno_to_ntstatus(int err)
+{
+    switch (err)
+    {
+    case 0: return 0;
+    case ENOENT: return 0xc0000034;  // STATUS_OBJECT_NAME_NOT_FOUND
+    case ENOTDIR: return 0xc0000103; // STATUS_NOT_A_DIRECTORY
+    case EISDIR: return 0xc00000ba;  // STATUS_FILE_IS_A_DIRECTORY
+    case EEXIST: return 0xc0000035;  // STATUS_OBJECT_NAME_COLLISION
+    case EACCES:
+    case EPERM: return 0xc0000022;   // STATUS_ACCESS_DENIED
+    case EROFS: return 0xc00000a2;   // STATUS_MEDIA_WRITE_PROTECTED
+    case ENOSPC: return 0xc000007f;  // STATUS_DISK_FULL
+    case ENOTEMPTY: return 0xc0000101; // STATUS_DIRECTORY_NOT_EMPTY
+    default: return 0xc0000001;      // STATUS_UNSUCCESSFUL
+    }
+}
+
+void fill_network_open_info(const struct stat& st, uint8_t out[56])
+{
+    std::memset(out, 0, 56);
+    const uint64_t ctime = timespec_to_filetime(st.st_ctim);
+    const uint64_t atime = timespec_to_filetime(st.st_atim);
+    const uint64_t mtime = timespec_to_filetime(st.st_mtim);
+    const uint64_t size = S_ISDIR(st.st_mode) ? 0ull : uint64_t(st.st_size);
+    const uint64_t alloc = (size + 4095ull) & ~4095ull;
+    const uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+    std::memcpy(out + 0, &ctime, 8);
+    std::memcpy(out + 8, &atime, 8);
+    std::memcpy(out + 16, &mtime, 8);
+    std::memcpy(out + 24, &mtime, 8);
+    std::memcpy(out + 32, &alloc, 8);
+    std::memcpy(out + 40, &size, 8);
+    std::memcpy(out + 48, &attrs, 4);
+}
+
+std::filesystem::path find_case_insensitive_child(const std::filesystem::path& dir, const std::string& part)
+{
+    std::error_code ec;
+    const auto exact = dir / part;
+    if (std::filesystem::exists(exact, ec))
+        return exact;
+    if (std::filesystem::is_directory(dir, ec))
+    {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            const std::string name = entry.path().filename().string();
+            if (name.size() == part.size() && ci_cmp(name.c_str(), part.c_str()) == 0)
+                return entry.path();
+        }
+    }
+    return exact;
+}
+#endif
 
 bool matches_disc_name(std::string_view pattern, std::string_view name)
 {
@@ -49,7 +143,7 @@ bool has_redirected_cache_ancestor(const std::filesystem::path& volume)
     std::filesystem::path current = cache;
     for (const auto& part : volume.lexically_relative(cache))
     {
-        if (part.empty() || part == L".")
+        if (part.empty() || part == ".")
             continue;
         current /= part;
         if (sgt::host::is_redirected_entry(current))
@@ -57,8 +151,24 @@ bool has_redirected_cache_ancestor(const std::filesystem::path& volume)
     }
     return false;
 }
-
 }
+
+#ifndef _WIN32
+void XboxFiles::PosixFile::close_now()
+{
+    if (fd >= 0)
+    {
+        ::close(fd);
+        fd = -1;
+    }
+    if (delete_on_close && !path.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        delete_on_close = false;
+    }
+}
+#endif
 
 void XboxFiles::mount_utility(bool clear)
 {
@@ -91,13 +201,21 @@ std::optional<uint32_t> XboxFiles::open_disc(Cpu& cpu, const std::string& path, 
     std::string_view tail(path);
     constexpr std::string_view prefix = "\\Device\\CdRom0\\";
     const auto dir = disc_files.find(parent);
+#ifdef _WIN32
     if (!_strnicmp(path.c_str(), "D:", 2)) tail.remove_prefix(2);
     else if (!_strnicmp(path.c_str(), prefix.data(), prefix.size())) tail.remove_prefix(prefix.size());
     else if (dir == disc_files.end()) return {};
+    const uint32_t write_access = GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE;
+#else
+    if (!ci_ncmp(path.c_str(), "D:", 2)) tail.remove_prefix(2);
+    else if (!ci_ncmp(path.c_str(), prefix.data(), prefix.size())) tail.remove_prefix(prefix.size());
+    else if (dir == disc_files.end()) return {};
+    const uint32_t write_access = GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE_ACCESS;
+#endif
     // The disc is read-only. An overlapped handle may complete a cached read
     // immediately. The read service still has to honor its completion object.
     const auto access = cpu.rd32(cpu.r[4] + 8);
-    if ((access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) ||
+    if ((access & write_access) ||
         (disposition != FILE_OPEN && disposition != FILE_OPEN_IF)) return 0xc00000a2;
     auto entry = disc.find(tail, dir == disc_files.end() ? disc.root : dir->second.entry);
     if (!entry) return 0xc0000034;
@@ -108,6 +226,7 @@ std::optional<uint32_t> XboxFiles::open_disc(Cpu& cpu, const std::string& path, 
     return 0;
 }
 
+#ifdef _WIN32
 uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool config, std::wstring& native_name,
                                  UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs, std::filesystem::path* resolved_path)
 {
@@ -176,13 +295,66 @@ uint32_t XboxFiles::storage_name(const std::string& path, uint32_t parent, bool 
     if (resolved_path) *resolved_path = std::move(host_path);
     unicode.Buffer = native_name.data();
     unicode.Length = unicode.MaximumLength = static_cast<USHORT>(native_name.size() * sizeof(wchar_t));
-    // Do not set OBJ_DONT_REPARSE: NT rejects any reparse point anywhere in the
-    // full path, breaking installs under junctions/OneDrive Desktop as well as
-    // OneDrive Cloud Files or WOF-compressed files inside cache. Symlinks and
-    // junctions inside cache are already rejected via is_redirected_entry above.
     InitializeObjectAttributes(&attrs, &unicode, OBJ_CASE_INSENSITIVE, root, nullptr);
     return 0;
 }
+#else
+uint32_t XboxFiles::storage_resolve(const std::string& path, uint32_t parent, bool config,
+                                    std::filesystem::path& resolved_path)
+{
+    std::string_view name = path;
+    std::filesystem::path host_path;
+    if (parent)
+    {
+        auto file = files.find(parent);
+        if (file == files.end()) throw std::runtime_error("Unknown Xbox parent handle for " + path);
+        host_path = file->second.path;
+    }
+    else
+    {
+        constexpr std::string_view partition = "\\Device\\Harddisk0\\partition1\\";
+        std::filesystem::path volume;
+        if (name.size() >= partition.size() && !ci_ncmp(name.data(), partition.data(), partition.size()))
+        {
+            name.remove_prefix(partition.size());
+            volume = sgt::host::cache_directory() / "userdata" / "xbox" / "partition1";
+        }
+        else if (config)
+        {
+            volume = sgt::host::cache_directory() / "userdata" / "xbox";
+            name = "config-sectors.bin";
+        }
+        else if (name.size() >= utility.size() && !ci_ncmp(name.data(), utility.data(), utility.size()) &&
+                 (name.size() == utility.size() || name[utility.size()] == '\\'))
+        {
+            name.remove_prefix(utility.size());
+            if (!name.empty()) name.remove_prefix(1);
+            volume = utility_directory();
+        }
+        else throw std::runtime_error("Xbox file device has no native implementation yet: " + path);
+        if (has_redirected_cache_ancestor(volume))
+            return 0xc000050b;
+        if (created_volumes.insert(volume).second)
+            std::filesystem::create_directories(volume);
+        host_path = volume;
+    }
+    while (!name.empty())
+    {
+        const auto end = name.find('\\');
+        const auto part = name.substr(0, end);
+        if (part.empty() || part == "." || part == ".." || part.back() == ' ' || part.back() == '.' ||
+            part.find_first_of("/:*?\"<>|") != part.npos || part.find('\0') != part.npos)
+            throw std::runtime_error("Invalid Xbox storage path");
+        host_path = find_case_insensitive_child(host_path, std::string(part));
+        if (sgt::host::is_redirected_entry(host_path))
+            return 0xc000050b;
+        if (end == name.npos) break;
+        name.remove_prefix(end + 1);
+    }
+    resolved_path = std::move(host_path);
+    return 0;
+}
+#endif
 
 uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, bool open_only)
 {
@@ -190,7 +362,11 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
     uint32_t handle = 0;
     const auto options = cpu.rd32(sp + (open_only ? 24 : 36));
     const uint32_t disposition = open_only ? FILE_OPEN : cpu.rd32(sp + 32);
+#ifdef _WIN32
     const bool disk_config = !parent && !_stricmp(path.c_str(), "\\Device\\Harddisk0\\partition0");
+#else
+    const bool disk_config = !parent && !ci_cmp(path.c_str(), "\\Device\\Harddisk0\\partition0");
+#endif
     if (auto rc = open_disc(cpu, path, parent, options, disposition, handle))
     {
         if (!*rc) cpu.wr32(cpu.rd32(sp + 4), handle);
@@ -198,16 +374,17 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
         cpu.wr32(iosb + 4, *rc ? 0 : 1);
         return *rc;
     }
-    std::wstring native_name;
-    UNICODE_STRING unicode{};
-    OBJECT_ATTRIBUTES attrs{};
-    std::filesystem::path resolved_path;
     const auto record_error = [&](uint32_t code)
     {
         if (int32_t(code) < 0)
             last_storage_failure = std::format("{} {} -> 0x{:08x}", open_only ? "NtOpenFile" : "NtCreateFile", path, code);
         return code;
     };
+#ifdef _WIN32
+    std::wstring native_name;
+    UNICODE_STRING unicode{};
+    OBJECT_ATTRIBUTES attrs{};
+    std::filesystem::path resolved_path;
     if (const auto rc = storage_name(path, parent, disk_config && open_only && disposition == FILE_OPEN,
                                      native_name, unicode, attrs, &resolved_path)) return record_error(rc);
     std::filesystem::path temporary;
@@ -234,10 +411,6 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
     static auto create_file = reinterpret_cast<decltype(&NtCreateFile)>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
     if (!create_file) throw std::runtime_error("Windows NtCreateFile unavailable");
-    // XAPI queries metadata on the write-only TitleMeta.xbx handle. Windows
-    // requires FILE_READ_ATTRIBUTES for the equivalent information class.
-    // XAPI opens the soundtrack database with FAT attribute 0x08 alongside
-    // FILE_ATTRIBUTE_SYSTEM. Windows rejects the FAT volume-label bit.
     const auto attributes = open_only ? 0u : cpu.rd32(sp + 24) & ~0x08u;
     const auto rc = create_file(&result, cpu.rd32(sp + 8) | FILE_READ_ATTRIBUTES | (temporary.empty() ? 0 : DELETE), &attrs, &status,
         size_ptr ? &allocation : nullptr, attributes,
@@ -261,7 +434,7 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
                     throw std::runtime_error("Cannot extend Xbox config sectors");
             }
             disk_config_handles.insert(next_handle);
-            cpu.wr32(iosb + 4, 1); // The guest opened an existing disk device.
+            cpu.wr32(iosb + 4, 1);
         }
         files.emplace(next_handle, std::move(file));
         if (!resolved_path.empty())
@@ -269,6 +442,170 @@ uint32_t XboxFiles::create(Cpu& cpu, const std::string& path, uint32_t parent, b
         cpu.wr32(cpu.rd32(sp + 4), next_handle++);
     }
     return record_error(static_cast<uint32_t>(rc));
+#else
+    std::filesystem::path resolved_path;
+    if (const auto rc = storage_resolve(path, parent, disk_config && open_only && disposition == FILE_OPEN, resolved_path))
+        return record_error(rc);
+    std::filesystem::path temporary;
+    if (!parent && (backup_enabled || backup_view))
+    {
+        std::wstring native_name = resolved_path.wstring();
+        if (const auto rc = career_path(native_name, cpu.rd32(sp + 8), temporary)) return record_error(rc);
+        resolved_path = std::filesystem::path(native_name);
+        if (sgt::host::is_redirected_entry(resolved_path))
+        {
+            if (!temporary.empty()) { std::error_code ec; std::filesystem::remove(temporary, ec); }
+            return record_error(0xc000050b);
+        }
+    }
+
+    const uint32_t eff_disp = disk_config ? FILE_OPEN_IF : disposition;
+    const bool want_dir = (options & FILE_DIRECTORY_FILE) != 0;
+    const bool want_non_dir = (options & FILE_NON_DIRECTORY_FILE) != 0;
+    const bool delete_on_close = ((options & FILE_DELETE_ON_CLOSE) != 0) || !temporary.empty();
+    const uint32_t access = cpu.rd32(sp + 8);
+    const bool need_write = (access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | 0x10000000u)) != 0 || disk_config;
+
+    struct stat st{};
+    const bool exists = (stat(resolved_path.c_str(), &st) == 0);
+    const bool is_existing_dir = exists && S_ISDIR(st.st_mode);
+    uint32_t rc = 0;
+    uint32_t info = 0;
+    int fd = -1;
+    bool opened_dir = false;
+
+    if (want_dir)
+    {
+        if (exists && !is_existing_dir)
+        {
+            rc = 0xc0000103; // STATUS_NOT_A_DIRECTORY
+        }
+        else if (eff_disp == FILE_CREATE)
+        {
+            if (exists) rc = 0xc0000035;
+            else if (mkdir(resolved_path.c_str(), 0755) != 0) rc = errno_to_ntstatus(errno);
+            else info = FILE_CREATED;
+        }
+        else if (eff_disp == FILE_OPEN_IF)
+        {
+            if (!exists)
+            {
+                if (mkdir(resolved_path.c_str(), 0755) != 0) rc = errno_to_ntstatus(errno);
+                else info = FILE_CREATED;
+            }
+            else info = FILE_OPENED;
+        }
+        else if (eff_disp == FILE_OPEN)
+        {
+            if (!exists) rc = 0xc0000034;
+            else info = FILE_OPENED;
+        }
+        else
+        {
+            rc = 0xc000000d;
+        }
+        if (rc == 0)
+        {
+            fd = ::open(resolved_path.c_str(), O_RDONLY | O_DIRECTORY);
+            if (fd < 0) rc = errno_to_ntstatus(errno);
+            else opened_dir = true;
+        }
+    }
+    else if (is_existing_dir && !want_non_dir && eff_disp == FILE_OPEN)
+    {
+        fd = ::open(resolved_path.c_str(), O_RDONLY | O_DIRECTORY);
+        if (fd < 0) rc = errno_to_ntstatus(errno);
+        else { opened_dir = true; info = FILE_OPENED; }
+    }
+    else
+    {
+        if (is_existing_dir)
+        {
+            rc = 0xc00000ba; // STATUS_FILE_IS_A_DIRECTORY
+        }
+        else
+        {
+            int oflags = need_write ? O_RDWR : O_RDONLY;
+            switch (eff_disp)
+            {
+            case FILE_OPEN:
+                if (!exists) rc = 0xc0000034;
+                info = FILE_OPENED;
+                break;
+            case FILE_CREATE:
+                oflags |= O_CREAT | O_EXCL;
+                if (!need_write) oflags = O_RDWR | O_CREAT | O_EXCL;
+                info = FILE_CREATED;
+                break;
+            case FILE_OPEN_IF:
+                oflags |= O_CREAT;
+                if (!need_write && !exists) oflags = O_RDWR | O_CREAT;
+                info = exists ? FILE_OPENED : FILE_CREATED;
+                break;
+            case FILE_OVERWRITE:
+                if (!exists) rc = 0xc0000034;
+                oflags = O_RDWR | O_TRUNC;
+                info = FILE_OVERWRITTEN;
+                break;
+            case FILE_OVERWRITE_IF:
+                oflags = O_RDWR | O_CREAT | O_TRUNC;
+                info = exists ? FILE_OVERWRITTEN : FILE_CREATED;
+                break;
+            case FILE_SUPERSEDE:
+                oflags = O_RDWR | O_CREAT | O_TRUNC;
+                info = exists ? FILE_SUPERSEDED : FILE_CREATED;
+                break;
+            default:
+                rc = 0xc000000d;
+                break;
+            }
+            if (rc == 0)
+            {
+                fd = ::open(resolved_path.c_str(), oflags, 0644);
+                if (fd < 0 && need_write && !exists && errno == ENOENT)
+                    rc = 0xc000003a; // STATUS_OBJECT_PATH_NOT_FOUND
+                else if (fd < 0)
+                    rc = errno_to_ntstatus(errno);
+                else if (access & FILE_APPEND_DATA)
+                    lseek(fd, 0, SEEK_END);
+            }
+        }
+    }
+
+    if (int32_t(rc) < 0 && !temporary.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove(temporary, ec);
+    }
+    cpu.wr32(iosb, rc);
+    cpu.wr32(iosb + 4, int32_t(rc) < 0 ? 0 : info);
+    if (int32_t(rc) >= 0)
+    {
+        PosixFile pf;
+        pf.fd = fd;
+        pf.path = resolved_path;
+        pf.is_dir = opened_dir;
+        pf.delete_on_close = delete_on_close;
+        pf.options = options;
+        if (!(options & (0x10 | 0x20))) overlapped_files.insert(next_handle);
+        if (disk_config)
+        {
+            struct stat cst{};
+            if (fstat(fd, &cst) != 0) throw std::runtime_error("Cannot size Xbox config sectors");
+            if (uint64_t(cst.st_size) < config_end - config_begin)
+            {
+                if (ftruncate(fd, off_t(config_end - config_begin)) != 0)
+                    throw std::runtime_error("Cannot extend Xbox config sectors");
+            }
+            disk_config_handles.insert(next_handle);
+            cpu.wr32(iosb + 4, 1);
+        }
+        files.emplace(next_handle, std::move(pf));
+        file_paths.emplace(next_handle, resolved_path);
+        cpu.wr32(cpu.rd32(sp + 4), next_handle++);
+    }
+    return record_error(rc);
+#endif
 }
 
 uint32_t XboxFiles::query(Cpu& cpu)
@@ -306,13 +643,12 @@ uint32_t XboxFiles::query(Cpu& cpu)
         throw std::runtime_error(std::format("Xbox file information class {} at guest PC 0x{:08x} has no native implementation yet", type, cpu.eip));
     auto it = files.find(cpu.rd32(sp + 4));
     if (it == files.end()) return 0xc0000008;
+#ifdef _WIN32
     using QueryFile = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, FILE_INFORMATION_CLASS);
     static auto query_file = reinterpret_cast<QueryFile>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
     if (!query_file) throw std::runtime_error("Windows NtQueryInformationFile unavailable");
     IO_STATUS_BLOCK status{};
-    // FILE_NETWORK_OPEN_INFORMATION has seven 64-bit slots including padding.
-    // Xbox stack buffers are 4-byte aligned; Windows x64 checks for 8.
     uint64_t info[7]{};
     const auto submitted = query_file(it->second.get(), &status, info,
         (std::min)(cpu.rd32(sp + 16), static_cast<uint32_t>(sizeof(info))), static_cast<FILE_INFORMATION_CLASS>(type));
@@ -321,6 +657,41 @@ uint32_t XboxFiles::query(Cpu& cpu)
     cpu.wr32(iosb, rc);
     cpu.wr32(iosb + 4, static_cast<uint32_t>(status.Information));
     return rc;
+#else
+    const auto out = cpu.rd32(sp + 12), capacity = cpu.rd32(sp + 16);
+    uint32_t bytes = (type == 34) ? 56u : (type == 14) ? 8u : 4u;
+    if (capacity < bytes)
+    {
+        cpu.wr32(iosb, 0xc0000004);
+        cpu.wr32(iosb + 4, 0);
+        return 0xc0000004;
+    }
+    uint32_t rc = 0;
+    if (type == 34)
+    {
+        struct stat st{};
+        if (fstat(it->second.fd, &st) != 0) rc = errno_to_ntstatus(errno);
+        else
+        {
+            uint8_t info[56];
+            fill_network_open_info(st, info);
+            std::memcpy(cpu.host(out), info, 56);
+        }
+    }
+    else if (type == 14)
+    {
+        const off_t pos = lseek(it->second.fd, 0, SEEK_CUR);
+        if (pos < 0) rc = errno_to_ntstatus(errno);
+        else cpu.wr64(out, uint64_t(pos));
+    }
+    else if (type == 16)
+    {
+        cpu.wr32(out, it->second.options & 0x0000003eu);
+    }
+    cpu.wr32(iosb, rc);
+    cpu.wr32(iosb + 4, rc ? 0 : bytes);
+    return rc;
+#endif
 }
 
 uint32_t XboxFiles::query_storage_directory(Cpu& cpu)
@@ -335,6 +706,7 @@ uint32_t XboxFiles::query_storage_directory(Cpu& cpu)
     const auto file = files.find(handle);
     if (file == files.end()) return finish(0xc0000008);
     if (length < 64) return finish(0xc0000004);
+#ifdef _WIN32
     using QueryDir = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, PIO_STATUS_BLOCK,
         void*, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
     static const auto query_dir = reinterpret_cast<QueryDir>(
@@ -356,8 +728,6 @@ uint32_t XboxFiles::query_storage_directory(Cpu& cpu)
     const bool first = !scan.started;
     while (scan.pending.empty())
     {
-        // Windows FILE_DIRECTORY_INFORMATION shares the 64-byte prefix.
-        // Its UTF-16 filename becomes a counted single-byte FATX name.
         alignas(8) std::array<uint8_t, 1024> entry{};
         IO_STATUS_BLOCK io{};
         const auto submitted = query_dir(file->second.get(), nullptr, nullptr, nullptr, &io,
@@ -384,6 +754,65 @@ uint32_t XboxFiles::query_storage_directory(Cpu& cpu)
     if (bytes < scan.pending.size()) return finish(0x80000005, bytes);
     scan.pending.clear();
     return finish(0, bytes);
+#else
+    auto& scan = storage_scans[handle];
+    const bool first = !scan.started;
+    const bool restart = cpu.rd8(sp + 40) != 0;
+    if (first || restart)
+    {
+        scan.pending.clear();
+        if (first)
+        {
+            const auto filter = cpu.rd32(sp + 36);
+            scan.pattern = filter ? path_key(xbox_string(cpu, filter)) : "*";
+            if (scan.pattern.empty() || scan.pattern == "*.*") scan.pattern = "*";
+            scan.started = true;
+        }
+        scan.entries.clear();
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(file->second.path, ec))
+            scan.entries.push_back(e.path());
+        std::sort(scan.entries.begin(), scan.entries.end());
+        scan.index = 0;
+    }
+    while (scan.pending.empty())
+    {
+        if (scan.index >= scan.entries.size())
+            return finish(first ? 0xc000000f : 0x80000006);
+        const auto p = scan.entries[scan.index++];
+        const std::string name = p.filename().string();
+        if (name == "." || name == ".." ||
+            std::any_of(name.begin(), name.end(), [](char ch) { return static_cast<unsigned char>(ch) > 127; }))
+            continue;
+        if (!matches_disc_name(scan.pattern, path_key(name)))
+            continue;
+        struct stat st{};
+        if (stat(p.c_str(), &st) != 0)
+            continue;
+        scan.pending.assign(64, 0);
+        const uint64_t ctime = timespec_to_filetime(st.st_ctim);
+        const uint64_t atime = timespec_to_filetime(st.st_atim);
+        const uint64_t mtime = timespec_to_filetime(st.st_mtim);
+        const uint64_t fsize = S_ISDIR(st.st_mode) ? 0ull : uint64_t(st.st_size);
+        const uint64_t alloc = (fsize + 4095ull) & ~4095ull;
+        const uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+        const uint32_t nlen = uint32_t(name.size());
+        std::memcpy(scan.pending.data() + 8, &ctime, 8);
+        std::memcpy(scan.pending.data() + 16, &atime, 8);
+        std::memcpy(scan.pending.data() + 24, &mtime, 8);
+        std::memcpy(scan.pending.data() + 32, &mtime, 8);
+        std::memcpy(scan.pending.data() + 40, &fsize, 8);
+        std::memcpy(scan.pending.data() + 48, &alloc, 8);
+        std::memcpy(scan.pending.data() + 56, &attrs, 4);
+        std::memcpy(scan.pending.data() + 60, &nlen, 4);
+        scan.pending.insert(scan.pending.end(), name.begin(), name.end());
+    }
+    const auto bytes = (std::min)(length, uint32_t(scan.pending.size()));
+    std::memcpy(cpu.host(cpu.rd32(sp + 24)), scan.pending.data(), bytes);
+    if (bytes < scan.pending.size()) return finish(0x80000005, bytes);
+    scan.pending.clear();
+    return finish(0, bytes);
+#endif
 }
 
 uint32_t XboxFiles::query_directory(Cpu& cpu, std::ostream& log)
@@ -462,6 +891,11 @@ uint32_t XboxFiles::transfer(Cpu& cpu, bool write)
     }
     auto it = files.find(cpu.rd32(sp + 4));
     if (it == files.end()) return 0xc0000008;
+    const auto pos = cpu.rd32(sp + 32);
+    const auto transfer_buffer = cpu.rd32(sp + 24);
+    const auto transfer_bytes = cpu.rd32(sp + 28);
+    xbox_prepare_guest_memory(cpu, transfer_buffer, transfer_bytes, !write);
+#ifdef _WIN32
     using Transfer = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, PIO_STATUS_BLOCK,
         void*, ULONG, LARGE_INTEGER*, ULONG*);
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -469,14 +903,12 @@ uint32_t XboxFiles::transfer(Cpu& cpu, bool write)
     static auto write_file = reinterpret_cast<Transfer>(GetProcAddress(ntdll, "NtWriteFile"));
     auto transfer_file = write ? write_file : read_file;
     if (!transfer_file) throw std::runtime_error("Windows NT file transfer unavailable");
-    const auto pos = cpu.rd32(sp + 32);
     LARGE_INTEGER offset{};
     if (pos) offset.QuadPart = cpu.rd64(pos);
     if (disk_config_handles.contains(cpu.rd32(sp + 4)))
     {
-        const auto bytes = cpu.rd32(sp + 28);
         if (!pos || offset.QuadPart < config_begin || offset.QuadPart > config_end ||
-            bytes > config_end - offset.QuadPart || (offset.QuadPart | bytes) % 512)
+            transfer_bytes > config_end - offset.QuadPart || (offset.QuadPart | transfer_bytes) % 512)
             return cpu.stop(cpu.eip, "Xbox raw disk outside configuration sectors or unaligned transfer");
         offset.QuadPart -= config_begin;
     }
@@ -487,15 +919,60 @@ uint32_t XboxFiles::transfer(Cpu& cpu, bool write)
         completed.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!completed) throw std::runtime_error("Cannot create Xbox file transfer completion event");
     }
-    const auto transfer_buffer = cpu.rd32(sp + 24);
-    const auto transfer_bytes = cpu.rd32(sp + 28);
-    xbox_prepare_guest_memory(cpu, transfer_buffer, transfer_bytes, !write);
     const auto submitted = transfer_file(it->second.get(), completed.get(), nullptr, nullptr, &status,
         cpu.host(transfer_buffer), transfer_bytes, pos ? &offset : nullptr, nullptr);
     const auto rc = complete_io(submitted, completed ? completed.get() : it->second.get(), status);
     cpu.wr32(iosb, rc);
     cpu.wr32(iosb + 4, static_cast<uint32_t>(status.Information));
     return rc;
+#else
+    bool has_offset = false;
+    uint64_t offset = 0;
+    if (pos)
+    {
+        offset = cpu.rd64(pos);
+        if (offset != UINT64_MAX - 1 && offset != UINT64_MAX)
+            has_offset = true;
+    }
+    if (disk_config_handles.contains(cpu.rd32(sp + 4)))
+    {
+        if (!has_offset || offset < config_begin || offset > config_end ||
+            transfer_bytes > config_end - offset || (offset | transfer_bytes) % 512)
+            return cpu.stop(cpu.eip, "Xbox raw disk outside configuration sectors or unaligned transfer");
+        offset -= config_begin;
+    }
+    uint8_t* buf = cpu.host(transfer_buffer);
+    uint32_t total = 0;
+    uint32_t rc = 0;
+    const bool sync_handle = !overlapped_files.contains(it->first);
+    while (total < transfer_bytes)
+    {
+        ssize_t n = 0;
+        if (write)
+            n = has_offset ? pwrite(it->second.fd, buf + total, transfer_bytes - total, off_t(offset + total))
+                           : ::write(it->second.fd, buf + total, transfer_bytes - total);
+        else
+            n = has_offset ? pread(it->second.fd, buf + total, transfer_bytes - total, off_t(offset + total))
+                           : ::read(it->second.fd, buf + total, transfer_bytes - total);
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            rc = errno_to_ntstatus(errno);
+            break;
+        }
+        if (n == 0)
+        {
+            if (!write && total == 0) rc = 0xc0000011; // STATUS_END_OF_FILE
+            break;
+        }
+        total += uint32_t(n);
+    }
+    if (has_offset && sync_handle && total > 0)
+        lseek(it->second.fd, off_t(offset + total), SEEK_SET);
+    cpu.wr32(iosb, rc);
+    cpu.wr32(iosb + 4, total);
+    return rc;
+#endif
 }
 
 std::string xbox_string(Cpu& cpu, uint32_t string)
@@ -607,11 +1084,15 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         c.r[0] = 0xc0000008;
         if (file != files.end())
         {
+#ifdef _WIN32
             using Flush = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK);
             static const auto flush = reinterpret_cast<Flush>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtFlushBuffersFile"));
             if (!flush) throw std::runtime_error("Windows NtFlushBuffersFile unavailable");
             IO_STATUS_BLOCK status{};
             c.r[0] = complete_io(flush(file->second.get(), &status), file->second.get(), status);
+#else
+            c.r[0] = (fsync(file->second.fd) == 0) ? 0u : errno_to_ntstatus(errno);
+#endif
         }
         else if (disc_files.contains(handle)) c.r[0] = 0xc00000a2;
         c.wr32(iosb, c.r[0]);
@@ -624,23 +1105,21 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
     {
         const auto sp = c.r[4], handle = c.rd32(sp + 4), iosb = c.rd32(sp + 8);
         const auto type = c.rd32(sp + 20);
-        static_assert(sizeof(FILE_BASIC_INFO) == 40);
-        ULONG size = 0;
+        uint32_t size = 0;
         switch (type)
         {
-        case 4: size = sizeof(FILE_BASIC_INFO); break;
-        case 13: size = sizeof(BOOLEAN); break; // FileDispositionInformation
-        case 14: case 19: case 20: size = sizeof(LARGE_INTEGER); break;
+        case 4: size = 40; break; // FILE_BASIC_INFO
+        case 13: size = 1; break; // FileDispositionInformation
+        case 14: case 19: case 20: size = 8; break;
         default: c.stop(c.eip, "Xbox set file information class");
         }
         const auto buffer = c.rd32(sp + 12);
         uint32_t rc = 0;
         if (c.rd32(sp + 16) < size) rc = 0xc0000004;
-        else if (size == sizeof(LARGE_INTEGER) && int64_t(c.rd64(buffer)) < 0) rc = 0xc000000d;
+        else if (size == 8 && int64_t(c.rd64(buffer)) < 0) rc = 0xc000000d;
         else if (auto file = files.find(handle); file != files.end())
         {
-            // These fixed-width information records have identical Xbox and NT layouts.
-            // The translated XAPI removes one enumerated handle at a time on close.
+#ifdef _WIN32
             alignas(8) std::array<uint8_t, sizeof(FILE_BASIC_INFO)> info{};
             std::memcpy(info.data(), c.host(buffer), size);
             using SetFile = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, FILE_INFORMATION_CLASS);
@@ -650,6 +1129,26 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
             IO_STATUS_BLOCK status{};
             rc = complete_io(set_file(file->second.get(), &status, info.data(), size,
                 static_cast<FILE_INFORMATION_CLASS>(type)), file->second.get(), status);
+#else
+            if (type == 4)
+            {
+                rc = 0; // Timestamps/attributes: no-op on POSIX
+            }
+            else if (type == 13)
+            {
+                file->second.delete_on_close = (c.rd8(buffer) != 0);
+                rc = 0;
+            }
+            else if (type == 14)
+            {
+                const off_t p = lseek(file->second.fd, off_t(c.rd64(buffer)), SEEK_SET);
+                rc = (p < 0) ? errno_to_ntstatus(errno) : 0u;
+            }
+            else if (type == 19 || type == 20)
+            {
+                rc = (ftruncate(file->second.fd, off_t(c.rd64(buffer))) == 0) ? 0u : errno_to_ntstatus(errno);
+            }
+#endif
         }
         else if (auto asset = disc_files.find(handle); asset != disc_files.end())
         {
@@ -680,7 +1179,12 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         path = resolve(std::move(path));
         constexpr std::string_view cd = "\\Device\\CdRom0\\";
         const auto dir = disc_files.find(parent);
-        if (dir != disc_files.end() || !_strnicmp(path.c_str(), cd.data(), cd.size()))
+#ifdef _WIN32
+        const bool is_cd = dir != disc_files.end() || !_strnicmp(path.c_str(), cd.data(), cd.size());
+#else
+        const bool is_cd = dir != disc_files.end() || !ci_ncmp(path.c_str(), cd.data(), cd.size());
+#endif
+        if (is_cd)
         {
             const auto tail = std::string_view(path).substr(dir != disc_files.end() ? 0 : cd.size());
             const auto entry = disc.find(tail, dir != disc_files.end() ? dir->second.entry : disc.root);
@@ -696,6 +1200,7 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         }
         else
         {
+#ifdef _WIN32
             std::wstring name;
             UNICODE_STRING unicode{};
             OBJECT_ATTRIBUTES attrs{};
@@ -709,6 +1214,23 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
                 c.r[0] = query(&attrs, info);
                 if (!c.r[0]) std::memcpy(c.host(out), info, sizeof(info));
             }
+#else
+            std::filesystem::path resolved_path;
+            c.r[0] = storage_resolve(path, parent, false, resolved_path);
+            if (!c.r[0])
+            {
+                struct stat st{};
+                if (stat(resolved_path.c_str(), &st) != 0)
+                    c.r[0] = errno_to_ntstatus(errno);
+                else
+                {
+                    uint8_t info[56];
+                    fill_network_open_info(st, info);
+                    std::memcpy(c.host(out), info, 56);
+                    c.r[0] = 0;
+                }
+            }
+#endif
         }
         c.eip = c.pop32();
         c.r[4] += 8;
@@ -726,7 +1248,12 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         }
         name = resolve(std::move(name));
         c.r[0] = create(c, name, parent);
-        if (!c.r[0] && !first_cache_trace && GetEnvironmentVariableA("SGT_VERIFY_SCENES", nullptr, 0) > 0 &&
+        if (!c.r[0] && !first_cache_trace &&
+#ifdef _WIN32
+            GetEnvironmentVariableA("SGT_VERIFY_SCENES", nullptr, 0) > 0 &&
+#else
+            std::getenv("SGT_VERIFY_SCENES") != nullptr &&
+#endif
             path_key(name) == "\\device\\harddisk0\\partition3\\afs\\impreza_ver3.afs")
             first_cache_trace = c.rd32(c.rd32(c.r[4] + 4));
         log << std::format("NtCreateFile {} -> 0x{:08x}\n", name, c.r[0]);
@@ -747,18 +1274,25 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         path = resolve(std::move(path));
         uint32_t handle, rc = 0;
         const auto options = c.rd32(sp + 24);
+#ifdef _WIN32
+        const bool is_cdrom_dev = !_stricmp(path.c_str(), "\\Device\\CdRom0");
+        const bool is_save_vol = !_stricmp(path.c_str(), "\\Device\\Harddisk0\\partition1\\");
+#else
+        const bool is_cdrom_dev = !ci_cmp(path.c_str(), "\\Device\\CdRom0");
+        const bool is_save_vol = !ci_cmp(path.c_str(), "\\Device\\Harddisk0\\partition1\\");
+#endif
         if (auto result = open_disc(c, path, parent, options, FILE_OPEN, handle))
         {
             rc = *result;
             if (!rc && disc_files.at(handle).entry.directory()) log << "Opened Xbox disc directory " << path << "\n";
         }
-        else if (!c.rd32(attrs) && !_stricmp(path.c_str(), "\\Device\\CdRom0") &&
+        else if (!c.rd32(attrs) && is_cdrom_dev &&
             c.rd32(sp + 8) == 0x80100000 && c.rd32(sp + 20) == 1 && c.rd32(sp + 24) == 0x20 && !disc_open)
         {
             disc_open = true;
             handle = disc_handle;
         }
-        else if (!c.rd32(attrs) && !_stricmp(path.c_str(), "\\Device\\Harddisk0\\partition1\\") &&
+        else if (!c.rd32(attrs) && is_save_vol &&
                  c.rd32(sp + 8) == 0x100001 && c.rd32(sp + 20) == 3 && c.rd32(sp + 24) == 0x800021 && !save_volume_open)
         {
             std::filesystem::create_directories(sgt::host::cache_directory() / "userdata");
@@ -815,8 +1349,6 @@ bool XboxFiles::dispatch(Cpu& c, uint32_t next, XboxThreads& threads, std::ostre
         if (!disc_open || c.rd32(sp + 4) != disc_handle || c.rd32(sp + 8) ||
             c.rd32(sp + 12) || control != 0x4d014)
             throw std::runtime_error(std::format("Xbox device control 0x{:08x} has no native implementation yet", control));
-        // A sector-zero filesystem image has no physical drive accepting
-        // SCSI pass-through commands. Return the device error to XAPI.
         const auto iosb = c.rd32(sp + 20);
         c.r[0] = 0xc0000010; // STATUS_INVALID_DEVICE_REQUEST
         c.wr32(iosb, c.r[0]);

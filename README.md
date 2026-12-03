@@ -2,17 +2,26 @@
 
 ![Sega GT Online PC Recompilation — Mitsubishi Lancer Evolution VI Showroom](docs/media/compare-showroom-on.png)
 
-A complete, standalone native Windows recompilation of **Sega GT Online** (Original Xbox).
+A complete, standalone native **Windows & Linux** recompilation of **Sega GT Online** (Original Xbox).
 
-> **[Download Latest Release (Windows x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
+> **[Download Latest Release (Windows & Linux x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
+
+---
+
+## Platforms
+
+| Platform | Release Binary | Graphics & Features |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `sega_gt_online_windows.exe` | Native **Direct3D 12** (default) & **Vulkan**, full visual enhancements (PBR, IBL, CORTAO SSAO + SSGI, shadows, SSR, volumetric lighting, DoF, motion blur, HDR, GT7 tone mapping, 4× HD fonts & 4× AI UI textures), **DLSS / FSR / XeSS**, **2× Frame Generation**, DualSense, wheels, System Link, self-updater, and crash reporter. |
+| **Linux (x64)** | `sega_gt_online_linux` | Native **Vulkan** renderer with all visual enhancements (PBR, IBL, CORTAO SSAO + SSGI, shadows, SSR, volumetric lighting, DoF, motion blur, HDR, GT7 tone mapping, 4× HD fonts & 4× Vulkan-compute AI UI textures), native SDL3 launcher, DualSense, wheels, System Link, and self-updater. *(Direct3D 12-only upscalers and frame generation are cleanly grayed out in the Linux launcher.)* |
 
 ---
 
 ## How It Works
 
-- **Original Xbox game logic** is statically translated ahead of time into C++ and compiled into a native Windows executable — preserving exact physics, AI, rules, menus, and career progression at negligible CPU cost.
+- **Original Xbox game logic** is statically translated ahead of time into C++ and compiled into a native Windows or Linux executable — preserving exact physics, AI, rules, menus, and career progression at negligible CPU cost.
 - **Native PC subsystems** replace Xbox hardware on **SDL3**: Direct3D 12 & Vulkan rendering, modern PBR lighting & post-processing, HRTF 3D audio, DualSense & steering wheel input, local saves, and System Link multiplayer.
-- **Single standalone executable (~150 MB)**: the launcher, compiled shaders, patched SDL3, DLSS, FSR, XeSS, and frame generation are all bundled inside `sega_gt_online.exe`.
+- **Single standalone executable**: the launcher, compiled shaders, patched SDL3, and platform runtime libraries are all bundled inside `sega_gt_online_windows.exe` (~150 MB) or `sega_gt_online_linux` (~50 MB).
 
 ---
 
@@ -128,14 +137,16 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 
 ## Download, Self-Updating & Crash Reporting
 
-1. **Download once** from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** and place `sega_gt_online.exe` in any writable folder.
+1. **Download once** from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)**:
+   - **Windows:** place `sega_gt_online_windows.exe` in any writable folder and run it.
+   - **Linux:** place `sega_gt_online_linux` in any writable folder, run `chmod +x sega_gt_online_linux`, and launch `./sega_gt_online_linux`.
 2. **Select your own legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
-3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update `sega_gt_online.exe` in place, and relaunch.
-4. **Built-in crash reporter**: if the game ever crashes, it saves a `.dmp` + `.txt` crash report in `crashdumps/` and opens a 2-step dialog (**1. Open Crash Folder** / **2. Report Crash on GitHub**). Attach those files when opening an issue.
+3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update the binary in place, and relaunch.
+4. **Built-in crash reporter**: if the game ever crashes, it saves a crash report in `crashdumps/` and opens a dialog to inspect the crash folder and report it on GitHub. Attach those files when opening an issue.
 5. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
 
 ---
 
 ## Legal Notice
 
-This repository does **not** contain Sega GT Online, any ISO/disc image, or any original game files, artwork, models, or audio. It provides only the recompilation source code and a standalone Windows executable — an unofficial, non-commercial tool to run your own **legally owned European Xbox copy** on PC. Not affiliated with or endorsed by SEGA or WOW Entertainment; all original trademarks and assets belong to their respective owners.
+This repository does **not** contain Sega GT Online, any ISO/disc image, or any original game files, artwork, models, or audio. It provides only the recompilation source code and standalone Windows/Linux executables — an unofficial, non-commercial tool to run your own **legally owned European Xbox copy** on PC. Not affiliated with or endorsed by SEGA or WOW Entertainment; all original trademarks and assets belong to their respective owners.

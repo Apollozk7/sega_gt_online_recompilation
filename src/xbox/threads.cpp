@@ -1,10 +1,14 @@
 #include "xbox/threads.h"
 #include "xbox/runtime.h"
+#ifdef _WIN32
 #include <windows.h>
+#include <winternl.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <format>
 #include <ostream>
-#include <winternl.h>
 
 namespace
 {
@@ -16,6 +20,30 @@ int64_t wait_deadline(Cpu& cpu, uint32_t timeout)
     const auto interval = int64_t(cpu.rd64(timeout));
     return xbox_deadline_100ns(interval);
 }
+
+#ifndef _WIN32
+uint32_t ntstatus_to_dos_error(uint32_t status)
+{
+    switch (status)
+    {
+    case 0x00000000u: return 0;
+    case 0xc0000008u: return 6;   // ERROR_INVALID_HANDLE
+    case 0xc000000du: return 87;  // ERROR_INVALID_PARAMETER
+    case 0xc000000fu: return 2;   // ERROR_FILE_NOT_FOUND
+    case 0xc0000011u: return 38;  // ERROR_HANDLE_EOF
+    case 0xc0000017u: return 8;   // ERROR_NOT_ENOUGH_MEMORY
+    case 0xc0000022u: return 5;   // ERROR_ACCESS_DENIED
+    case 0xc0000034u: return 2;   // ERROR_FILE_NOT_FOUND
+    case 0xc0000035u: return 183; // ERROR_ALREADY_EXISTS
+    case 0xc000003au: return 3;   // ERROR_PATH_NOT_FOUND
+    case 0xc00000a2u: return 19;  // ERROR_WRITE_PROTECT
+    case 0xc00000bau: return 5;   // ERROR_ACCESS_DENIED
+    case 0xc0000103u: return 267; // ERROR_DIRECTORY
+    case 0x80000006u: return 18;  // ERROR_NO_MORE_FILES
+    default: return 31;           // ERROR_GEN_FAILURE
+    }
+}
+#endif
 }
 
 void XboxThreads::queue_io_apc(uint32_t callback, uint32_t status_block)
@@ -31,12 +59,17 @@ bool XboxThreads::dispatch_apc(Cpu& cpu)
     thread.io_apcs.pop_front();
     cpu.r[0] = 0xc0; // STATUS_USER_APC on return from the alertable wait
     thread.apc_returns.push_back(cpu);
-    const auto status = static_cast<NTSTATUS>(cpu.rd32(apc.status_block));
+    const auto status = static_cast<int32_t>(cpu.rd32(apc.status_block));
+#ifdef _WIN32
     static const auto error_code = reinterpret_cast<decltype(&RtlNtStatusToDosError)>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+    const uint32_t dos_err = status < 0 ? error_code(static_cast<NTSTATUS>(status)) : 0;
+#else
+    const uint32_t dos_err = status < 0 ? ntstatus_to_dos_error(static_cast<uint32_t>(status)) : 0;
+#endif
     cpu.push32(apc.status_block);
     cpu.push32(status < 0 ? 0 : cpu.rd32(apc.status_block + 4));
-    cpu.push32(status < 0 ? error_code(status) : 0);
+    cpu.push32(dos_err);
     cpu.push32(apc_return);
     cpu.eip = apc.callback;
     return true;
@@ -48,7 +81,13 @@ void XboxThreads::reap(Cpu& cpu, uint32_t id)
     if (it != threads.end() && it->second.ended && !it->second.open && !it->second.references)
     {
         auto& t = it->second;
-        if (!VirtualFree(cpu.host(t.base), t.top + 0x2000 - t.base, MEM_DECOMMIT))
+#ifdef _WIN32
+        const bool ok = VirtualFree(cpu.host(t.base), t.top + 0x2000 - t.base, MEM_DECOMMIT) != 0;
+#else
+        const bool ok = mmap(cpu.host(t.base), t.top + 0x2000 - t.base, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+#endif
+        if (!ok)
             throw std::runtime_error("Cannot release Xbox thread memory");
         threads.erase(it);
     }
@@ -375,7 +414,12 @@ bool XboxThreads::dispatch(Cpu& c, uint32_t import, std::ostream& log)
             top = clash->second.base - 0x3000;
         }
         const auto base = top - size, kthread = top + 0x1000;
-        if (base < 0x30000000 || !VirtualAlloc(c.host(base), size + 0x2000, MEM_COMMIT, PAGE_READWRITE))
+#ifdef _WIN32
+        const bool allocated = base >= 0x30000000 && VirtualAlloc(c.host(base), size + 0x2000, MEM_COMMIT, PAGE_READWRITE);
+#else
+        const bool allocated = base >= 0x30000000 && mprotect(c.host(base), size + 0x2000, PROT_READ | PROT_WRITE) == 0;
+#endif
+        if (!allocated)
             throw std::runtime_error("Cannot allocate guest thread stack");
         const auto id = next_id;
         next_id += 4;

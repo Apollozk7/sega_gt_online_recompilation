@@ -9,8 +9,10 @@
 #include <immintrin.h>
 #include <ostream>
 #include <stdexcept>
+#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#endif
 
 namespace
 {
@@ -658,7 +660,9 @@ void XboxGraphics::release_interpolation_resources()
     interp.mirror_targets.clear();
     if (interp.wait_timer)
     {
+#ifdef _WIN32
         CloseHandle(static_cast<HANDLE>(interp.wait_timer));
+#endif
         interp.wait_timer = nullptr;
     }
     interp.enabled = false;
@@ -699,12 +703,13 @@ void XboxGraphics::sleep_until_ns(uint64_t target_ns)
     const uint64_t remaining = target_ns - now;
     if (remaining > k_spin_margin_ns)
     {
+        const uint64_t sleep_ns = remaining - k_spin_margin_ns;
+#ifdef _WIN32
         if (!interp.wait_timer)
         {
             interp.wait_timer = CreateWaitableTimerExW(
                 nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         }
-        const uint64_t sleep_ns = remaining - k_spin_margin_ns;
         if (interp.wait_timer)
         {
             LARGE_INTEGER due{};
@@ -723,6 +728,9 @@ void XboxGraphics::sleep_until_ns(uint64_t target_ns)
         {
             SDL_DelayNS(sleep_ns);
         }
+#else
+        SDL_DelayPrecise(sleep_ns);
+#endif
     }
     while (SDL_GetTicksNS() < target_ns)
         _mm_pause();

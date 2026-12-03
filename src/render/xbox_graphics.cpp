@@ -8,10 +8,16 @@
 #include "xbox/runtime.h"
 #include "xbox/memory.h"
 #include "x86_ops.h"
+#ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
+#else
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 #include <DirectXPackedVector.h>
 #include <algorithm>
-#include <intrin.h>
 #include <memory>
 #include <exception>
 #include <fstream>
@@ -20,6 +26,44 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+
+namespace
+{
+enum class HostPageProt { ReadWrite, ReadOnly, NoAccess };
+
+bool protect_host_pages(void* ptr, size_t bytes, HostPageProt prot)
+{
+    if (!ptr || !bytes) return true;
+#ifdef _WIN32
+    DWORD flags = PAGE_READWRITE;
+    if (prot == HostPageProt::ReadOnly) flags = PAGE_READONLY;
+    else if (prot == HostPageProt::NoAccess) flags = PAGE_NOACCESS;
+    DWORD old_protect = 0;
+    return VirtualProtect(ptr, bytes, flags, &old_protect) != 0;
+#else
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t start = addr & ~(page_size - 1);
+    const uintptr_t end = (addr + bytes + page_size - 1) & ~(page_size - 1);
+    int flags = PROT_READ | PROT_WRITE;
+    if (prot == HostPageProt::ReadOnly) flags = PROT_READ;
+    else if (prot == HostPageProt::NoAccess) flags = PROT_NONE;
+    return mprotect(reinterpret_cast<void*>(start), end - start, flags) == 0;
+#endif
+}
+
+bool query_thread_cycles(uint64_t* out)
+{
+#ifdef _WIN32
+    return QueryThreadCycleTime(GetCurrentThread(), out) != 0;
+#else
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return false;
+    *out = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    return true;
+#endif
+}
+}
 
 void XboxGraphics::request_race_capture()
 {
@@ -106,7 +150,7 @@ StripIndexRange strip_index_range(const uint8_t* data, unsigned count)
 uint64_t thread_cycles()
 {
     uint64_t cycles;
-    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles))
+    if (!query_thread_cycles(&cycles))
         throw std::runtime_error("Unable to measure graphics thread cycles");
     return cycles;
 }
@@ -1705,16 +1749,14 @@ XboxGraphics::~XboxGraphics()
         {
             if (page_prot[p] == 1)
             {
-                DWORD old_protect = 0;
-                VirtualProtect(phys_host_base + (size_t(p) << 12), 4096, PAGE_READWRITE, &old_protect);
+                protect_host_pages(phys_host_base + (size_t(p) << 12), 4096, HostPageProt::ReadWrite);
                 page_prot[p] = 0;
             }
         }
     }
     for (const auto& entry : pending_swizzled_downloads)
     {
-        DWORD old_protect = 0;
-        if (entry.host_ptr && entry.bytes) VirtualProtect(entry.host_ptr, entry.bytes, PAGE_READWRITE, &old_protect);
+        if (entry.host_ptr && entry.bytes) protect_host_pages(entry.host_ptr, entry.bytes, HostPageProt::ReadWrite);
     }
     pending_swizzled_downloads.clear();
     for (const auto& entry : prompt_images) SDL_DestroyTexture(entry.second.owner);
@@ -2697,16 +2739,14 @@ void XboxGraphics::download_swizzled_surface(Cpu& cpu, std::ostream& log)
         const uint64_t b0 = address, b1 = b0 + bytes;
         if (a0 < b1 && b0 < a1)
         {
-            DWORD old_protect = 0;
-            VirtualProtect(it->host_ptr, it->bytes, PAGE_READWRITE, &old_protect);
+            protect_host_pages(it->host_ptr, it->bytes, HostPageProt::ReadWrite);
             it = pending_swizzled_downloads.erase(it);
         }
         else ++it;
     }
-    DWORD old_protect = 0;
     auto* host_ptr = cpu.host(address);
     unprotect_write_barrier(address, bytes, false);
-    if (!VirtualProtect(host_ptr, bytes, PAGE_NOACCESS, &old_protect))
+    if (!protect_host_pages(host_ptr, bytes, HostPageProt::NoAccess))
     {
         download_swizzled_texture(cpu, color_target, address, width, height, &log);
         return;
@@ -2721,8 +2761,7 @@ bool XboxGraphics::handle_write_fault(uint32_t address)
         return false;
     const uint32_t page = (address - phys_base) >> 12;
     if (page_prot[page] != 1) return false;
-    DWORD old_protect = 0;
-    VirtualProtect(phys_host_base + (size_t(page) << 12), 4096, PAGE_READWRITE, &old_protect);
+    protect_host_pages(phys_host_base + (size_t(page) << 12), 4096, HostPageProt::ReadWrite);
     ++texture_write_epoch;
     page_write_epoch[page] = texture_write_epoch;
     if (++page_fault_count[page] >= 4) page_prot[page] = 2;
@@ -2746,8 +2785,7 @@ bool XboxGraphics::arm_write_barrier(Cpu& cpu, uint32_t guest_address, uint32_t 
         if (page_prot[p] == 1) { ++p; continue; }
         const uint32_t run_start = p;
         while (p <= last_page && page_prot[p] == 0) ++p;
-        DWORD old_protect = 0;
-        if (!VirtualProtect(phys_host_base + (size_t(run_start) << 12), size_t(p - run_start) << 12, PAGE_READONLY, &old_protect))
+        if (!protect_host_pages(phys_host_base + (size_t(run_start) << 12), size_t(p - run_start) << 12, HostPageProt::ReadOnly))
             return false;
         for (uint32_t q = run_start; q < p; ++q) page_prot[q] = 1;
     }
@@ -2780,8 +2818,7 @@ void XboxGraphics::unprotect_write_barrier(uint32_t address, uint32_t bytes, boo
             while (p <= last_page && page_prot[p] == 1) ++p;
             if (!discard)
             {
-                DWORD old_protect = 0;
-                VirtualProtect(phys_host_base + (size_t(run_start) << 12), size_t(p - run_start) << 12, PAGE_READWRITE, &old_protect);
+                protect_host_pages(phys_host_base + (size_t(run_start) << 12), size_t(p - run_start) << 12, HostPageProt::ReadWrite);
             }
             for (uint32_t q = run_start; q < p; ++q) page_prot[q] = 0;
             changed = true;
@@ -2823,8 +2860,7 @@ bool XboxGraphics::handle_swizzled_fault(Cpu& cpu, uint32_t address, std::ostrea
         if (address >= entry.address && uint64_t(address) < uint64_t(entry.address) + entry.bytes)
         {
             pending_swizzled_downloads.erase(pending_swizzled_downloads.begin() + ptrdiff_t(i));
-            DWORD old_protect = 0;
-            VirtualProtect(entry.host_ptr, entry.bytes, PAGE_READWRITE, &old_protect);
+            protect_host_pages(entry.host_ptr, entry.bytes, HostPageProt::ReadWrite);
             download_swizzled_texture(cpu, entry.texture, entry.address, entry.width, entry.height, log);
             return true;
         }
@@ -2845,8 +2881,7 @@ void XboxGraphics::prepare_guest_memory(Cpu& cpu, uint32_t address, uint32_t byt
         if (a0 < b1 && b0 < a1)
         {
             pending_swizzled_downloads.erase(pending_swizzled_downloads.begin() + ptrdiff_t(i));
-            DWORD old_protect = 0;
-            VirtualProtect(entry.host_ptr, entry.bytes, PAGE_READWRITE, &old_protect);
+            protect_host_pages(entry.host_ptr, entry.bytes, HostPageProt::ReadWrite);
             if (!(write && b0 <= a0 && b1 >= a1))
                 download_swizzled_texture(cpu, entry.texture, entry.address, entry.width, entry.height, log);
         }
@@ -4336,7 +4371,7 @@ uint32_t XboxGraphics::draw_indexed_vertices(Cpu& cpu, std::ostream& log)
         !(source < ring + 16 && ring < source_end))
     {
         uint64_t start_cycles = 0;
-        if (profile_end_ms) QueryThreadCycleTime(GetCurrentThread(), &start_cycles);
+        if (profile_end_ms) query_thread_cycles(&start_cycles);
         refresh_vertex_pages();
         primitive = topology;
         PackedSpan direct;
@@ -4379,7 +4414,7 @@ uint32_t XboxGraphics::draw_indexed_vertices(Cpu& cpu, std::ostream& log)
         {
             profile_indexed_layouts[vertex_formats] += count & ~1u;
             uint64_t end_cycles;
-            if (!start_cycles || !QueryThreadCycleTime(GetCurrentThread(), &end_cycles))
+            if (!start_cycles || !query_thread_cycles(&end_cycles))
                 throw std::runtime_error("Unable to time native indexed draw");
             record_packed_cost(direct, end_cycles - start_cycles);
             profile_command_cycles += end_cycles - start_cycles;
@@ -4403,7 +4438,7 @@ uint32_t XboxGraphics::draw_indexed_vertices(Cpu& cpu, std::ostream& log)
         (source < ring + span && ring < source_end)) return fallback;
 
     uint64_t start_cycles = 0;
-    if (profile_end_ms) QueryThreadCycleTime(GetCurrentThread(), &start_cycles);
+    if (profile_end_ms) query_thread_cycles(&start_cycles);
     refresh_vertex_pages();
     primitive = topology;
     const auto visit_indices = [&](auto emit) {
@@ -4437,7 +4472,7 @@ uint32_t XboxGraphics::draw_indexed_vertices(Cpu& cpu, std::ostream& log)
     {
         profile_indexed_layouts[vertex_formats] += consumed & ~1u;
         uint64_t end_cycles;
-        if (!start_cycles || !QueryThreadCycleTime(GetCurrentThread(), &end_cycles))
+        if (!start_cycles || !query_thread_cycles(&end_cycles))
             throw std::runtime_error("Unable to time native indexed draw");
         record_packed_cost(direct, end_cycles - start_cycles);
         profile_command_cycles += end_cycles - start_cycles;
@@ -4813,7 +4848,7 @@ static void profile_submission(SDL_GPUDevice* device, Uint64* result)
 
 void XboxGraphics::begin_race_profile()
 {
-    if (!QueryThreadCycleTime(GetCurrentThread(), &profile_start_cycles))
+    if (!query_thread_cycles(&profile_start_cycles))
         throw std::runtime_error("Cannot measure Xbox game thread cycles");
     profile_command_cycles = profile_comparisons = profile_equal_bytes = profile_compare_ns = 0;
     profile_async_reports = profile_busy_reports = profile_visibility_depth = profile_visibility_shared_submissions = 0;
@@ -4876,7 +4911,7 @@ void XboxGraphics::begin_race_profile()
     profile_fence_callers.clear();
     profile_kick_callers.clear();
     profile_combined_indexed_kicks = 0;
-    profile_end_ms = GetTickCount64() + 10000;
+    profile_end_ms = SDL_GetTicks() + 10000;
 }
 
 void XboxGraphics::release_gpu_semaphore(Cpu& cpu, uint32_t value)
@@ -5302,7 +5337,11 @@ uint32_t XboxGraphics::write_texture_states(Cpu& cpu)
 {
     const auto sp = cpu.r[4], device_address = cpu.rd32(sp + 4);
     uint32_t mask = cpu.rd32(sp + 8);
+#ifdef _MSC_VER
     const unsigned stages = __popcnt(mask & 15);
+#else
+    const unsigned stages = static_cast<unsigned>(__builtin_popcount(mask & 15));
+#endif
     const uint64_t end = uint64_t(get) + stages * 20;
     if (device_address != 0x214f90 || !push_bytes || get != cpu.rd32(device_address) ||
         get < push_base || (get & 3) || fragmented_strip || end > uint64_t(push_base) + push_bytes ||
@@ -5496,7 +5535,7 @@ void XboxGraphics::process_commands(Cpu& cpu, std::ostream& log, uint32_t put)
 {
     refresh_vertex_pages();
     uint64_t start_cycles = 0;
-    if (profile_end_ms) QueryThreadCycleTime(GetCurrentThread(), &start_cycles);
+    if (profile_end_ms) query_thread_cycles(&start_cycles);
     if (put < push_base || put > push_base + push_bytes || (put & 3))
         throw std::runtime_error("Invalid Xbox GPU command cursor");
     while (get != put)
@@ -6087,10 +6126,10 @@ void XboxGraphics::process_commands(Cpu& cpu, std::ostream& log, uint32_t put)
     if (profile_end_ms && start_cycles)
     {
         uint64_t end_cycles;
-        if (!QueryThreadCycleTime(GetCurrentThread(), &end_cycles))
+        if (!query_thread_cycles(&end_cycles))
             throw std::runtime_error("Cannot measure Xbox graphics submission cycles");
         profile_command_cycles += end_cycles - start_cycles;
-        if (GetTickCount64() >= profile_end_ms)
+        if (SDL_GetTicks() >= profile_end_ms)
         {
             log << "Native GPU command processing used "
                 << 100.0 * profile_command_cycles / (end_cycles - profile_start_cycles)
@@ -6310,11 +6349,13 @@ uint32_t XboxGraphics::configure_tile(Cpu& cpu, std::ostream& log)
             cpu.rd32(tile + 12) != pitch || cpu.rd32(tile) != flags || !pitch || !size ||
             address >= 0x4000000 || size > 0x4000000 - address)
             return cpu.stop(cpu.eip, "Unsupported Xbox GPU tile range");
+#ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
         auto* start = cpu.host(address | 0x80000000u);
         if (!VirtualQuery(start, &memory, sizeof(memory)) || memory.State != MEM_COMMIT ||
             start + size > static_cast<uint8_t*>(memory.BaseAddress) + memory.RegionSize)
             return cpu.stop(cpu.eip, "Xbox GPU tile without surface backing");
+#endif
         log << "Xbox GPU bound tile " << slot << ", " << size << " bytes, pitch " << pitch << ".\n";
     }
     // ClearTile's translated caller zeroes the guest descriptor on return.
@@ -6338,10 +6379,15 @@ uint32_t XboxGraphics::lock_vertex_buffer(Cpu& cpu)
         if (page_prot[page] == 1) handle_write_fault(address);
         page_prot[page] = 2;
     }
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mapping{};
     if (!VirtualQuery(cpu.host(address), &mapping, sizeof(mapping)) ||
         mapping.State != MEM_COMMIT || mapping.Protect != PAGE_READWRITE)
         return cpu.stop(cpu.eip, "Xbox vertex buffer without writable backing");
+#else
+    if (address == 0 || (address >= 0x84000000u && address < 0xF0000000u))
+        return cpu.stop(cpu.eip, "Xbox vertex buffer without writable backing");
+#endif
     cpu.r[0] = address;
     const auto caller = cpu.pop32();
     cpu.r[4] += 8;

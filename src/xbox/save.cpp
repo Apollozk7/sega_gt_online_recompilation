@@ -1,9 +1,15 @@
 #include "xbox/save.h"
 #include "xbox/career_state.h"
+#include "xbox/crypto.h"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cstdio>
@@ -151,17 +157,8 @@ std::array<std::uint8_t, 20> hmac(const std::array<std::uint8_t, 16>& key, const
 {
     if (size > maximum_payload_size)
         throw std::runtime_error("Xbox save payload is too large");
-    BCRYPT_ALG_HANDLE provider = nullptr;
-    if (BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA1_ALGORITHM, nullptr,
-                                    BCRYPT_ALG_HANDLE_HMAC_FLAG) < 0)
-        throw std::runtime_error("Cannot initialize Xbox save signature");
     std::array<std::uint8_t, 20> digest{};
-    const auto status =
-        BCryptHash(provider, const_cast<PUCHAR>(key.data()), ULONG(key.size()),
-                   const_cast<PUCHAR>(data), ULONG(size), digest.data(), ULONG(digest.size()));
-    BCryptCloseAlgorithmProvider(provider, 0);
-    if (status < 0)
-        throw std::runtime_error("Cannot calculate Xbox save signature");
+    xbox_hmac_sha1(key.data(), key.size(), data, size, nullptr, 0, digest.data());
     return digest;
 }
 
@@ -455,6 +452,7 @@ void save_xbox_save(const std::filesystem::path& path, const std::vector<std::ui
         std::filesystem::create_directories(path.parent_path());
     auto staging = path;
     staging += ".writing";
+#ifdef _WIN32
     HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -468,6 +466,22 @@ void save_xbox_save(const std::filesystem::path& path, const std::vector<std::ui
     if (ok)
         ok = MoveFileExW(staging.c_str(), path.c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    const int fd = open(staging.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        throw std::runtime_error("Cannot create Xbox save staging file");
+    size_t written = 0;
+    bool ok = true;
+    while (written < bytes.size())
+    {
+        const ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
+        if (n <= 0) { ok = false; break; }
+        written += size_t(n);
+    }
+    if (ok) ok = (fsync(fd) == 0);
+    close(fd);
+    if (ok) ok = (std::rename(staging.c_str(), path.c_str()) == 0);
+#endif
     if (!ok)
     {
         std::error_code ec;
@@ -511,6 +525,7 @@ void convert_xbox_photo_file(const std::filesystem::path& signed_photo, const Xb
         }
     } staging{target};
 
+#ifdef _WIN32
     staging.path += ".writing-" + std::to_string(GetCurrentProcessId());
     HANDLE handle = CreateFileW(staging.path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -528,6 +543,21 @@ void convert_xbox_photo_file(const std::filesystem::path& signed_photo, const Xb
     CloseHandle(handle);
     if (!flushed || !MoveFileExW(staging.path.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot finish photo conversion; existing files were retained");
+#else
+    staging.path += ".writing-" + std::to_string(getpid());
+    const int fd = open(staging.path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0)
+        throw std::runtime_error("Cannot reserve photo staging file");
+    staging.owned = true;
+    close(fd);
+    if (!SDL_SaveBMP(surface.get(), staging.path.c_str()))
+        throw std::runtime_error("Cannot encode Xbox photo as BMP");
+    const int ffd = open(staging.path.c_str(), O_RDONLY);
+    const bool flushed = (ffd >= 0 && fsync(ffd) == 0);
+    if (ffd >= 0) close(ffd);
+    if (!flushed || std::rename(staging.path.c_str(), target.c_str()) != 0)
+        throw std::runtime_error("Cannot finish photo conversion; existing files were retained");
+#endif
     staging.owned = false;
 }
 
@@ -591,7 +621,11 @@ XboxPhotoAlbum convert_xbox_photo_album(const std::filesystem::path& source,
         }
     } staging{target};
 
+#ifdef _WIN32
     staging.path += ".writing-" + std::to_string(GetCurrentProcessId());
+#else
+    staging.path += ".writing-" + std::to_string(getpid());
+#endif
     if (!std::filesystem::create_directory(staging.path))
         throw std::runtime_error("Cannot reserve album staging directory");
     staging.owned = true;
@@ -610,6 +644,7 @@ XboxPhotoAlbum convert_xbox_photo_album(const std::filesystem::path& source,
         if (!output)
             throw std::runtime_error("Cannot finish Xbox album metadata");
     }
+#ifdef _WIN32
     HANDLE handle = CreateFileW((staging.path / "album.dat").c_str(), GENERIC_WRITE, 0, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
@@ -618,6 +653,13 @@ XboxPhotoAlbum convert_xbox_photo_album(const std::filesystem::path& source,
     CloseHandle(handle);
     if (!flushed || !MoveFileExW(staging.path.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot finish album conversion; existing files were retained");
+#else
+    const int ffd = open((staging.path / "album.dat").c_str(), O_RDONLY);
+    const bool flushed = (ffd >= 0 && fsync(ffd) == 0);
+    if (ffd >= 0) close(ffd);
+    if (!flushed || std::rename(staging.path.c_str(), target.c_str()) != 0)
+        throw std::runtime_error("Cannot finish album conversion; existing files were retained");
+#endif
     staging.owned = false;
     return album;
 }

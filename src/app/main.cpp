@@ -20,6 +20,11 @@
 #include <future>
 #include <iostream>
 #include <mutex>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace host = sgt::host;
 namespace rl = recompilation_launcher;
@@ -84,11 +89,13 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
 {
     host::ensure_runtime_bundle();
     const auto& cache = host::cache_directory();
+#ifdef _WIN32
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS) ||
         !AddDllDirectory(cache.c_str()) ||
         !LoadLibraryExW((cache / "SDL3.dll").c_str(), nullptr,
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))
         throw std::runtime_error("Cannot load the cached SDL3 runtime");
+#endif
     std::filesystem::current_path(cache);
     SDL_SetMainReady();
     SdlLogBridge sdl_log_bridge(log);
@@ -305,10 +312,24 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
 }
 }
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv)
+#else
+int main(int argc, char** argv)
+#endif
 {
     host::install_crash_report();
     host::finish_pending_update_cleanup(argc, argv);
+    std::vector<std::wstring> arg_list;
+    arg_list.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i)
+    {
+#ifdef _WIN32
+        arg_list.emplace_back(argv[i] ? argv[i] : L"");
+#else
+        arg_list.push_back(rl::wide(argv[i] ? argv[i] : ""));
+#endif
+    }
     std::ofstream log;
     bool running_game = false;
     try
@@ -316,8 +337,8 @@ int wmain(int argc, wchar_t** argv)
         host::migrate_package();
         const bool launch_ui =
             argc == 1 ||
-            (argc == 2 && std::wstring_view(argv[1]) == L"--launcher") ||
-            (argc >= 3 && std::wstring_view(argv[1]) == L"--cleanup-old");
+            (argc == 2 && arg_list[1] == L"--launcher") ||
+            (argc >= 3 && arg_list[1] == L"--cleanup-old");
         if (launch_ui)
         {
             host::start_background_update_check();
@@ -325,7 +346,7 @@ int wmain(int argc, wchar_t** argv)
             host::stop_background_update_check();
             return rc;
         }
-        const std::wstring_view command(argv[1]);
+        const std::wstring_view command(arg_list[1]);
         if (command == L"--verify-launcher" && argc == 2)
         {
             host::set_crash_dialog_enabled(false);
@@ -341,10 +362,35 @@ int wmain(int argc, wchar_t** argv)
         }
         if (command != L"--play" && command != L"--clear-assets-confirmed" && !verify_materials && !verify_final && !verify_input && !calibrate)
             throw std::runtime_error("Expected --play or the shared launcher");
+#ifdef _WIN32
         const auto mutex = L"Local\\SgtGameSession_" + std::to_wstring(std::hash<std::string>{}(host::cache_utf8()));
         std::unique_ptr<void, decltype(&CloseHandle)> lock(CreateMutexW(nullptr, FALSE, mutex.c_str()), CloseHandle);
         if (!lock || GetLastError() == ERROR_ALREADY_EXISTS)
             throw std::runtime_error("A game session or cache cleanup is already running");
+#else
+        struct SessionLock
+        {
+            int fd = -1;
+            explicit SessionLock(const std::filesystem::path& path)
+            {
+                fd = open(path.c_str(), O_RDWR | O_CREAT, 0600);
+                if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0)
+                {
+                    if (fd >= 0) close(fd);
+                    fd = -1;
+                }
+            }
+            ~SessionLock()
+            {
+                if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+            }
+        };
+        const auto lock_path = std::filesystem::temp_directory_path() /
+            ("sgt-session-" + std::to_string(std::hash<std::string>{}(host::cache_utf8())) + ".lock");
+        SessionLock lock(lock_path);
+        if (lock.fd < 0)
+            throw std::runtime_error("A game session or cache cleanup is already running");
+#endif
         if (command == L"--clear-assets-confirmed")
         {
             if (argc != 2) throw std::runtime_error("Unexpected arguments to clear game cache");
@@ -354,14 +400,14 @@ int wmain(int argc, wchar_t** argv)
         std::string focus_control;
         for (int i = 2; i < argc; ++i)
         {
-            if (calibrate && std::wstring_view(argv[i]) == L"--control" && i + 1 < argc)
+            if (calibrate && arg_list[i] == L"--control" && i + 1 < argc)
             {
-                focus_control = rl::utf8(argv[++i]);
+                focus_control = rl::utf8(arg_list[++i]);
                 continue;
             }
-            if (std::wstring_view(argv[i]) != L"--set" || ++i == argc)
+            if (arg_list[i] != L"--set" || ++i == argc)
                 throw std::runtime_error("Expected --set section.key=value");
-            overrides.push_back(rl::utf8(argv[i]));
+            overrides.push_back(rl::utf8(arg_list[i]));
         }
         auto settings = host::launch_settings(overrides);
         std::filesystem::create_directories(host::cache_directory());
@@ -388,8 +434,13 @@ int wmain(int argc, wchar_t** argv)
         if (log) log << error.what() << '\n' << std::flush;
         if (host::is_crash_dialog_enabled())
         {
+#ifdef _WIN32
             MessageBoxW(nullptr, rl::wide(error.what()).c_str(), L"Sega GT Online \u2014 Unsupported Disc Image",
                         MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+#else
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Sega GT Online - Unsupported Disc Image",
+                                     error.what(), nullptr);
+#endif
         }
         return 1;
     }

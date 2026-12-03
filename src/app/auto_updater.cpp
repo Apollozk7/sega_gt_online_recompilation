@@ -2,6 +2,7 @@
 #include "app/auto_updater.h"
 #include "app_version.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -1286,3 +1287,287 @@ void stop_background_update_check()
 }
 
 } // namespace sgt::host
+#else
+
+#include "xbox/disc.h"
+#include "xbox/runtime.h"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace sgt::host
+{
+namespace
+{
+namespace fs = std::filesystem;
+
+std::atomic<bool> g_stop_updater{false};
+std::thread g_updater_thread;
+
+struct Version
+{
+    int major = 0, minor = 0, patch = 0;
+    bool valid = false;
+};
+
+Version parse_version(std::string s)
+{
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
+    Version v{};
+    const int n = std::sscanf(s.c_str(), "%d.%d.%d", &v.major, &v.minor, &v.patch);
+    v.valid = (n >= 2);
+    return v;
+}
+
+bool is_newer(const Version& candidate, const Version& current)
+{
+    if (!candidate.valid || !current.valid) return false;
+    if (candidate.major != current.major) return candidate.major > current.major;
+    if (candidate.minor != current.minor) return candidate.minor > current.minor;
+    return candidate.patch > current.patch;
+}
+
+fs::path current_executable_path()
+{
+    char buf[4096]{};
+    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len <= 0) return {};
+    buf[len] = '\0';
+    return fs::path(buf);
+}
+
+std::string shell_single_quote(const std::string& s)
+{
+    std::string out = "'";
+    for (char c : s)
+    {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out += "'";
+    return out;
+}
+
+bool curl_get_string(const std::string& url, std::string& out)
+{
+    const std::string cmd = "curl -fsSL --connect-timeout 8 --max-time 20 -A " +
+        shell_single_quote("SegaGTOnlineRecompilation/" SGT_VERSION_STRING) + " " +
+        shell_single_quote(url) + " 2>/dev/null";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return false;
+    char buf[4096];
+    out.clear();
+    while (size_t n = std::fread(buf, 1, sizeof(buf), pipe))
+        out.append(buf, n);
+    return pclose(pipe) == 0;
+}
+
+bool curl_download_file(const std::string& url, const fs::path& dest)
+{
+    const std::string cmd = "curl -fsSL --connect-timeout 10 --max-time 300 -A " +
+        shell_single_quote("SegaGTOnlineRecompilation/" SGT_VERSION_STRING) + " -o " +
+        shell_single_quote(dest.string()) + " " + shell_single_quote(url) + " 2>/dev/null";
+    return std::system(cmd.c_str()) == 0;
+}
+
+std::string extract_json_string(const std::string& json, const std::string& key, size_t start = 0)
+{
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle, start);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = json.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    ++pos;
+    std::string val;
+    while (pos < json.size() && json[pos] != '"')
+    {
+        if (json[pos] == '\\' && pos + 1 < json.size())
+        {
+            ++pos;
+            if (json[pos] == 'n') val.push_back('\n');
+            else if (json[pos] == 'r') {}
+            else val.push_back(json[pos]);
+        }
+        else
+        {
+            val.push_back(json[pos]);
+        }
+        ++pos;
+    }
+    return val;
+}
+
+void update_check_worker()
+{
+    if (g_stop_updater.load(std::memory_order_relaxed)) return;
+    const std::string api_url = "https://api.github.com/repos/" SGT_GITHUB_REPO "/releases/latest";
+    std::string json;
+    if (!curl_get_string(api_url, json) || g_stop_updater.load(std::memory_order_relaxed))
+        return;
+
+    const std::string tag = extract_json_string(json, "tag_name");
+    const Version latest = parse_version(tag);
+    const Version current = parse_version(SGT_VERSION_STRING);
+    if (!is_newer(latest, current))
+        return;
+
+    // Locate Linux standalone binary and SHA256SUMS.txt in the assets list
+    std::string bin_url, bin_name, sha_url;
+    size_t pos = json.find("\"assets\"");
+    while (pos != std::string::npos)
+    {
+        size_t name_pos = json.find("\"name\"", pos);
+        if (name_pos == std::string::npos) break;
+        const std::string name = extract_json_string(json, "name", name_pos);
+        const std::string url = extract_json_string(json, "browser_download_url", name_pos);
+        if (!url.empty())
+        {
+            if (name == "sega_gt_online_linux" || name == "sega_gt_online-linux-x64")
+            {
+                bin_name = name;
+                bin_url = url;
+            }
+            else if (name == "SHA256SUMS.txt")
+            {
+                sha_url = url;
+            }
+        }
+        pos = name_pos + 6;
+    }
+    if (bin_url.empty() || g_stop_updater.load(std::memory_order_relaxed))
+        return;
+
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Update Now"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Later"},
+    };
+    const std::string msg = "A new version of Sega GT Online (" + tag + ") is available.\n"
+                            "Current version: v" SGT_VERSION_STRING "\n\n"
+                            "Download and install the update now?";
+    SDL_MessageBoxData mb{};
+    mb.flags = SDL_MESSAGEBOX_INFORMATION;
+    mb.title = "Sega GT Online - Update Available";
+    mb.message = msg.c_str();
+    mb.numbuttons = 2;
+    mb.buttons = buttons;
+    int choice = 0;
+    if (!SDL_ShowMessageBox(&mb, &choice) || choice != 1)
+        return;
+
+    const fs::path self = current_executable_path();
+    if (self.empty()) return;
+    const fs::path tmp = self.string() + ".sgt_update.tmp";
+    if (!curl_download_file(bin_url, tmp))
+    {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        return;
+    }
+
+    if (!sha_url.empty())
+    {
+        std::string sums;
+        if (curl_get_string(sha_url, sums))
+        {
+            std::string expected_hash;
+            std::istringstream ss(sums);
+            std::string hash, fname;
+            while (ss >> hash >> fname)
+            {
+                if (!fname.empty() && fname[0] == '*') fname.erase(0, 1);
+                if (fname == bin_name)
+                {
+                    expected_hash = hash;
+                    for (char& c : expected_hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    break;
+                }
+            }
+            if (!expected_hash.empty())
+            {
+                std::ifstream f(tmp, std::ios::binary);
+                std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                if (sha256(data) != expected_hash)
+                {
+                    std::error_code ec;
+                    fs::remove(tmp, ec);
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Sega GT Online - Update Failed",
+                                             "Downloaded update failed SHA-256 verification.", nullptr);
+                    return;
+                }
+            }
+        }
+    }
+
+    chmod(tmp.c_str(), 0755);
+    if (rename(tmp.c_str(), self.c_str()) == 0)
+    {
+        char* const argv[] = {const_cast<char*>(self.c_str()), nullptr};
+        execv(self.c_str(), argv);
+    }
+    else
+    {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+    }
+}
+} // namespace
+
+void finish_pending_update_cleanup(int argc, char** argv)
+{
+    for (int i = 1; i + 1 < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--cleanup-old") == 0)
+        {
+            std::error_code ec;
+            fs::remove(argv[i + 1], ec);
+        }
+    }
+    const fs::path self = current_executable_path();
+    if (!self.empty())
+    {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(self.parent_path(), ec))
+        {
+            const std::string name = entry.path().filename().string();
+            if (name.size() >= 15 &&
+                (name.compare(name.size() - 15, 15, ".sgt_update.tmp") == 0 ||
+                 name.compare(name.size() - 15, 15, ".sgt_update.old") == 0))
+            {
+                fs::remove(entry.path(), ec);
+            }
+        }
+    }
+}
+
+void start_background_update_check()
+{
+    const char* env = std::getenv("SGT_NO_UPDATE_CHECK");
+    if (env && env[0] && env[0] != '0') return;
+    if (g_updater_thread.joinable()) return;
+    g_stop_updater.store(false, std::memory_order_relaxed);
+    g_updater_thread = std::thread(update_check_worker);
+}
+
+void stop_background_update_check()
+{
+    g_stop_updater.store(true, std::memory_order_relaxed);
+    if (g_updater_thread.joinable())
+        g_updater_thread.detach();
+}
+
+} // namespace sgt::host
+#endif

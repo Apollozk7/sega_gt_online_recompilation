@@ -85,7 +85,11 @@ struct GraphicsSettings
     GameplaySettings gameplay;
     WheelSettings wheel;
     OcclusionSettings occlusion;
+#ifdef _WIN32
     std::string backend = "direct3d12";
+#else
+    std::string backend = "vulkan";
+#endif
     std::string window_mode = "windowed";
     std::filesystem::path settings_file;
     unsigned resolution_multiplier = 4;
@@ -124,6 +128,10 @@ struct GraphicsSettings
 
     const char* driver() const
     {
+#ifndef _WIN32
+        if (backend == "direct3d12")
+            return "vulkan";
+#endif
         return backend == "auto" ? nullptr : backend.c_str();
     }
 

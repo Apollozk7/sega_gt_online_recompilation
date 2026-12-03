@@ -13,6 +13,7 @@
 #include <SDL3/SDL.h>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <condition_variable>
 #include <deque>
 #include <future>

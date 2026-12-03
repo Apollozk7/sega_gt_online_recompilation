@@ -10,6 +10,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <time.h>
 #endif
 namespace sgt::host
 {
@@ -42,7 +44,10 @@ public:
         u.HighPart = user.dwHighDateTime;
         return (k.QuadPart + u.QuadPart) * 100;
 #else
-        return 0;
+        struct timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+            return 0;
+        return static_cast<Uint64>(ts.tv_sec) * 1000000000ULL + static_cast<Uint64>(ts.tv_nsec);
 #endif
     }
 

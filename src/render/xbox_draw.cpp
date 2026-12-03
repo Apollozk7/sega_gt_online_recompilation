@@ -10,6 +10,7 @@
 #include "qol/xbox_qol.h"
 #include "xbox/memory.h"
 #include "xbox/runtime.h"
+#include "x86_ops.h"
 #include "app/package_paths.h"
 
 #include <DirectXMath.h>

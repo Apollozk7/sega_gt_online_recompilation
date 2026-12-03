@@ -30,7 +30,7 @@ if marker not in source:
     anchor = "// Resource Disposal"
     bridge = r"""// SGT Vulkan native compute bridge v1. A dedicated command buffer is required.
 typedef bool (SDLCALL *SGTNativeComputeCallback)(void *, void *, void **, Uint32, void *);
-__declspec(dllexport) bool SDLCALL SDL_SGT_GetVulkanDevice_v1(SDL_GPUDevice *device, void **native)
+SDL_DECLSPEC bool SDLCALL SDL_SGT_GetVulkanDevice_v1(SDL_GPUDevice *device, void **native)
 {
     if (!device || !native || SDL_strcmp(SDL_GetGPUDeviceDriver(device), "vulkan") != 0) return false;
     VulkanRenderer *renderer = (VulkanRenderer *)device->driverData;
@@ -39,7 +39,7 @@ __declspec(dllexport) bool SDLCALL SDL_SGT_GetVulkanDevice_v1(SDL_GPUDevice *dev
     native[2] = (void *)renderer->vkGetDeviceProcAddr;
     return true;
 }
-__declspec(dllexport) bool SDLCALL SDL_SGT_RunVulkanCompute_v1(SDL_GPUCommandBuffer *command,
+SDL_DECLSPEC bool SDLCALL SDL_SGT_RunVulkanCompute_v1(SDL_GPUCommandBuffer *command,
     SDL_GPUTexture **textures, Uint32 count, SGTNativeComputeCallback callback, void *userdata)
 {
     if (!command || !textures || !callback || !count || count > 8) return SDL_SetError("Invalid native compute call");

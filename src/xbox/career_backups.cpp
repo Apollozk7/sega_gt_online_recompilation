@@ -1,8 +1,17 @@
 #include "xbox/files.h"
 #include "app/package_paths.h"
 #include <algorithm>
+#include <cstring>
+#include <cwctype>
 #include <format>
 #include <fstream>
+#ifndef _WIN32
+#include <cerrno>
+#include <ctime>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 namespace host = sgt::host;
@@ -97,6 +106,7 @@ void XboxFiles::protect_career(const fs::path& slot)
     host::check_cache_tree(root);
     fs::create_directories(root);
     // Serialize publishers if two instances share the same portable cache.
+#ifdef _WIN32
     // Windows releases the lock and removes the lock file on process exit.
     const auto lock = CreateFileW((root / L"snapshot.lock").c_str(), GENERIC_WRITE | DELETE,
         0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -106,10 +116,21 @@ void XboxFiles::protect_career(const fs::path& slot)
         throw std::runtime_error("Cannot lock the career backup directory");
     }
     File locked(lock, CloseHandle);
+#else
+    const int lock_fd = open((root / "snapshot.lock").c_str(), O_RDWR | O_CREAT, 0644);
+    if (lock_fd < 0)
+        throw std::runtime_error("Cannot lock the career backup directory");
+    struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } } locked{lock_fd};
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
+    {
+        if (errno == EWOULDBLOCK) return;
+        throw std::runtime_error("Cannot lock the career backup directory");
+    }
+#endif
     const auto previous = generations(root);
     // Publish the complete generation with one same-volume rename. A failed
     // or interrupted copy never enters the list offered in Load Game.
-    const auto pending = root / L"pending";
+    const auto pending = root / "pending";
     fs::remove_all(pending);
     fs::create_directory(pending);
     struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{pending};
@@ -127,29 +148,47 @@ void XboxFiles::protect_career(const fs::path& slot)
         if (!copy_record(name)) return;
     for (unsigned i = 0; i < 20; ++i)
         if (!copy_record(std::format(L"pht{:03}.dat", i))) return;
+#ifdef _WIN32
     FILETIME time;
     GetSystemTimeAsFileTime(&time);
     const uint64_t stamp = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-    const auto id = previous.empty() ? stamp : (std::max)(stamp, std::stoull(previous.front().filename().wstring(), nullptr, 16) + 1);
-    fs::rename(pending, root / std::format(L"{:016x}", id));
+#else
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const uint64_t stamp = 116444736000000000ull + uint64_t(ts.tv_sec) * 10000000ull + uint64_t(ts.tv_nsec) / 100ull;
+#endif
+    const auto id = previous.empty() ? stamp : (std::max)(stamp, uint64_t(std::stoull(previous.front().filename().wstring(), nullptr, 16) + 1));
+    fs::rename(pending, root / std::format("{:016x}", id));
     for (size_t i = 2; i < previous.size(); ++i) fs::remove_all(previous[i]);
 }
 
 uint32_t XboxFiles::career_path(std::wstring& native, uint32_t access, fs::path& temporary)
 {
+#ifdef _WIN32
     if (!native.starts_with(L"\\??\\")) return 0;
     const fs::path path(native.substr(4));
+#else
+    const fs::path path(native);
+#endif
     auto name = path.filename().wstring();
-    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return wchar_t(towlower(c)); });
+    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
     if (!payload_size(name)) return 0;
     const auto slot = path.parent_path();
     const auto title = host::cache_directory() / "userdata" / "xbox" / "partition1" / "UDATA" / "53450021";
-    if (_wcsicmp(slot.parent_path().c_str(), title.c_str())) return 0;
-    if (access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA))
+    auto ieq = [](const std::wstring& a, const std::wstring& b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+        return true;
+    };
+    if (!ieq(slot.parent_path().wstring(), title.wstring())) return 0;
+    constexpr uint32_t k_write_mask = 0x40000000u | 0x00000002u | 0x00000004u; // GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA
+    if (access & k_write_mask)
     {
         if (backup_enabled) protect_career(slot);
     }
-    else if (backup_view && !_wcsicmp(slot.filename().c_str(), browsed_slot.c_str()))
+    else if (backup_view && ieq(slot.filename().wstring(), browsed_slot.wstring()))
     {
         const auto& revisions = backup_choices;
         if (backup_view > revisions.size()) return 0xc0000034;
@@ -178,15 +217,31 @@ uint32_t XboxFiles::career_path(std::wstring& native, uint32_t access, fs::path&
             {
                 career[0x3b860] = uint8_t(generation);
                 career[0x3b861] = uint8_t(generation >> 8);
+#ifdef _WIN32
                 wchar_t temp_path[MAX_PATH];
                 if (!GetTempFileNameW(source.parent_path().c_str(), L"sgt", 0, temp_path)) return 0xc0000185;
                 temporary = temp_path;
                 try { host::save_xbox_save(temporary, career, backup_keys, bound); }
                 catch (...) { DeleteFileW(temp_path); throw; }
+#else
+                std::string tmpl = (source.parent_path() / "sgtXXXXXX").string();
+                std::vector<char> buf(tmpl.begin(), tmpl.end());
+                buf.push_back('\0');
+                const int fd = mkstemp(buf.data());
+                if (fd < 0) return 0xc0000185;
+                close(fd);
+                temporary = std::string(buf.data());
+                try { host::save_xbox_save(temporary, career, backup_keys, bound); }
+                catch (...) { std::error_code ec; fs::remove(temporary, ec); throw; }
+#endif
                 source = temporary;
             }
         }
+#ifdef _WIN32
         native = L"\\??\\" + source.wstring();
+#else
+        native = source.wstring();
+#endif
     }
     return 0;
 }

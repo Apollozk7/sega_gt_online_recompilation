@@ -71,7 +71,7 @@ edit("src/render/SDL_render.c", [
     ("static void UpdateLogicalPresentation(SDL_Renderer *renderer);",
      """#ifdef SDL_VIDEO_RENDER_GPU
 extern bool SDL_SGT_GPUSetOutputColorspace(SDL_Renderer *, SDL_Colorspace);
-__declspec(dllexport) bool SDLCALL SDL_SGT_SetOutputColorspace_v1(SDL_Renderer *renderer, SDL_Colorspace colorspace)
+SDL_DECLSPEC bool SDLCALL SDL_SGT_SetOutputColorspace_v1(SDL_Renderer *renderer, SDL_Colorspace colorspace)
 {
     if (!renderer || !renderer->window || SDL_strcmp(renderer->name, "gpu") != 0 || renderer->target)
         return SDL_SetError("Live display change requires the GPU window target");

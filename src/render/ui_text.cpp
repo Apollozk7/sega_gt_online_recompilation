@@ -15,6 +15,12 @@
 #include <windows.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+#else
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <cstdio>
+#include <filesystem>
+#include <string>
 #endif
 
 namespace sgt::host
@@ -78,6 +84,57 @@ struct Cache
                                                         DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
                                                         &params)))
             throw std::runtime_error("Cannot initialize native UI typography");
+    }
+#else
+    FT_Library ft_lib = nullptr;
+    FT_Face ft_face = nullptr;
+
+    Cache()
+    {
+        if (FT_Init_FreeType(&ft_lib) != 0)
+            throw std::runtime_error("Cannot initialize FreeType UI typography");
+        static const char* candidates[] = {
+            "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        };
+        for (const char* path : candidates)
+        {
+            if (std::filesystem::exists(path) && FT_New_Face(ft_lib, path, 0, &ft_face) == 0)
+                return;
+        }
+        if (FILE* pipe = popen("fc-match -f '%{file}' 'sans-serif:weight=semibold' 2>/dev/null", "r"))
+        {
+            char buf[512]{};
+            if (fgets(buf, sizeof(buf), pipe))
+            {
+                std::string path(buf);
+                while (!path.empty() && (path.back() == '\n' || path.back() == '\r'))
+                    path.pop_back();
+                if (!path.empty() && FT_New_Face(ft_lib, path.c_str(), 0, &ft_face) == 0)
+                {
+                    pclose(pipe);
+                    return;
+                }
+            }
+            pclose(pipe);
+        }
+        FT_Done_FreeType(ft_lib);
+        ft_lib = nullptr;
+        throw std::runtime_error("Cannot find a system sans-serif font for native UI typography");
+    }
+
+    ~Cache()
+    {
+        if (ft_face) FT_Done_Face(ft_face);
+        if (ft_lib) FT_Done_FreeType(ft_lib);
     }
 #endif
 };
@@ -219,6 +276,103 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> layout(Cache& c, const std::u16string&
     result->SetWordWrapping(wrap > 0 ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     return result;
 }
+#else
+std::vector<uint32_t> decode_utf16(const std::u16string& text)
+{
+    std::vector<uint32_t> out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        uint32_t cp = text[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < text.size())
+        {
+            uint32_t lo = text[i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu)
+            {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                ++i;
+            }
+        }
+        out.push_back(cp);
+    }
+    return out;
+}
+
+float ft_line_width(FT_Face face, const std::vector<uint32_t>& line)
+{
+    float pen_x = 0.0f;
+    FT_UInt prev = 0;
+    const bool has_kern = FT_HAS_KERNING(face) != 0;
+    for (uint32_t cp : line)
+    {
+        const FT_UInt glyph = FT_Get_Char_Index(face, cp);
+        if (has_kern && prev && glyph)
+        {
+            FT_Vector delta{};
+            if (FT_Get_Kerning(face, prev, glyph, FT_KERNING_DEFAULT, &delta) == 0)
+                pen_x += float(delta.x) / 64.0f;
+        }
+        if (FT_Load_Glyph(face, glyph, FT_LOAD_DEFAULT) == 0)
+            pen_x += float(face->glyph->advance.x) / 64.0f;
+        prev = glyph;
+    }
+    return pen_x;
+}
+
+std::vector<std::vector<uint32_t>> ft_layout_lines(FT_Face face, const std::u16string& text, float wrap_px)
+{
+    const auto cps = decode_utf16(text);
+    std::vector<std::vector<uint32_t>> lines;
+    std::vector<uint32_t> current;
+    auto push_line = [&]()
+    {
+        lines.push_back(std::move(current));
+        current.clear();
+    };
+    if (wrap_px <= 0.0f)
+    {
+        for (uint32_t cp : cps)
+        {
+            if (cp == '\r') continue;
+            if (cp == '\n') push_line();
+            else current.push_back(cp);
+        }
+        push_line();
+        return lines;
+    }
+    size_t i = 0;
+    while (i < cps.size())
+    {
+        if (cps[i] == '\r') { ++i; continue; }
+        if (cps[i] == '\n') { push_line(); ++i; continue; }
+        if (cps[i] == ' ' || cps[i] == '\t')
+        {
+            if (!current.empty())
+            {
+                auto trial = current;
+                trial.push_back(' ');
+                if (ft_line_width(face, trial) <= wrap_px)
+                    current.push_back(' ');
+                else
+                    push_line();
+            }
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < cps.size() && cps[j] != ' ' && cps[j] != '\t' && cps[j] != '\n' && cps[j] != '\r')
+            ++j;
+        std::vector<uint32_t> word(cps.begin() + ptrdiff_t(i), cps.begin() + ptrdiff_t(j));
+        auto trial = current;
+        trial.insert(trial.end(), word.begin(), word.end());
+        if (!current.empty() && ft_line_width(face, trial) > wrap_px)
+            push_line();
+        current.insert(current.end(), word.begin(), word.end());
+        i = j;
+    }
+    push_line();
+    return lines;
+}
 #endif
 Raster& text_raster(SDL_Renderer* r, const std::u16string& text, float size, float wrap = 0)
 {
@@ -275,7 +429,63 @@ Raster& text_raster(SDL_Renderer* r, const std::u16string& text, float size, flo
         .emplace(key, Raster{upload(r, pixels, w, h), w / float(scale), h / float(scale), ++c.age})
         .first->second;
 #else
-    throw std::runtime_error("Native UI typography requires DirectWrite");
+    const float px_size = units / 16.f;
+    const FT_F26Dot6 char_size = std::max<FT_F26Dot6>(64, static_cast<FT_F26Dot6>(std::round(px_size * 64.0f)));
+    FT_Set_Char_Size(c.ft_face, 0, char_size, 72, 72);
+    const auto lines = ft_layout_lines(c.ft_face, text, wrap_units / 16.f);
+    const float ascender = float(c.ft_face->size->metrics.ascender) / 64.0f;
+    const float line_height = std::max(px_size * 1.2f, float(c.ft_face->size->metrics.height) / 64.0f);
+    float max_w = 0.0f;
+    for (const auto& line : lines)
+        max_w = std::max(max_w, ft_line_width(c.ft_face, line));
+    const int w = std::max(1, int(std::ceil(max_w)) + 4);
+    const int h = std::max(1, int(std::ceil(line_height * float(std::max<size_t>(1, lines.size())))) + 4);
+    std::vector<unsigned char> pixels(std::size_t(w) * h * 4, 0);
+    const bool has_kern = FT_HAS_KERNING(c.ft_face) != 0;
+    for (size_t li = 0; li < lines.size(); ++li)
+    {
+        float pen_x = 2.0f;
+        const float baseline_y = 2.0f + ascender + float(li) * line_height;
+        FT_UInt prev = 0;
+        for (uint32_t cp : lines[li])
+        {
+            const FT_UInt glyph = FT_Get_Char_Index(c.ft_face, cp);
+            if (has_kern && prev && glyph)
+            {
+                FT_Vector delta{};
+                if (FT_Get_Kerning(c.ft_face, prev, glyph, FT_KERNING_DEFAULT, &delta) == 0)
+                    pen_x += float(delta.x) / 64.0f;
+            }
+            if (FT_Load_Glyph(c.ft_face, glyph, FT_LOAD_RENDER) == 0)
+            {
+                const FT_GlyphSlot slot = c.ft_face->glyph;
+                const FT_Bitmap& bm = slot->bitmap;
+                const int gx = int(std::round(pen_x)) + slot->bitmap_left;
+                const int gy = int(std::round(baseline_y)) - slot->bitmap_top;
+                for (unsigned row = 0; row < bm.rows; ++row)
+                {
+                    const int dy = gy + int(row);
+                    if (dy < 0 || dy >= h) continue;
+                    const unsigned char* src_row = bm.buffer + int(row) * bm.pitch;
+                    for (unsigned col = 0; col < bm.width; ++col)
+                    {
+                        const int dx = gx + int(col);
+                        if (dx < 0 || dx >= w) continue;
+                        const unsigned char cov = src_row[col];
+                        if (!cov) continue;
+                        auto* out = pixels.data() + (std::size_t(dy) * w + dx) * 4;
+                        out[0] = out[1] = out[2] = 255;
+                        out[3] = std::max(out[3], cov);
+                    }
+                }
+                pen_x += float(slot->advance.x) / 64.0f;
+            }
+            prev = glyph;
+        }
+    }
+    return c.text
+        .emplace(key, Raster{upload(r, pixels, w, h), w / float(scale), h / float(scale), ++c.age})
+        .first->second;
 #endif
 }
 
@@ -371,7 +581,16 @@ float modern_text_width(SDL_Renderer* r, const std::u16string& value, float size
         throw std::runtime_error("UI text measure failed");
     return c.widths.emplace(key, metrics.widthIncludingTrailingWhitespace).first->second;
 #else
-    throw std::runtime_error("Native UI typography requires DirectWrite");
+    auto& c = cache(r);
+    const auto key = std::make_pair(value, int(std::round(size * 64)));
+    if (auto found = c.widths.find(key); found != c.widths.end())
+        return found->second;
+    if (c.widths.size() >= 1024)
+        c.widths.clear();
+    const FT_F26Dot6 char_size = std::max<FT_F26Dot6>(64, static_cast<FT_F26Dot6>(std::round(size * 64.0f)));
+    FT_Set_Char_Size(c.ft_face, 0, char_size, 72, 72);
+    const float w = ft_line_width(c.ft_face, decode_utf16(value));
+    return c.widths.emplace(key, w).first->second;
 #endif
 }
 

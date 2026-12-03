@@ -11,7 +11,9 @@
 #include <numeric>
 #include <ostream>
 #include <sstream>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 namespace host = sgt::host;
 namespace fs = std::filesystem;
@@ -150,7 +152,11 @@ void XboxQol::Preferences::save() const
         out << "recent " << model << "\n";
     out.close();
     if (!out) return;
+#ifdef _WIN32
     MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    fs::rename(temp, file, ec);
+#endif
 }
 
 bool XboxQol::Preferences::is_favourite(uint16_t model) const

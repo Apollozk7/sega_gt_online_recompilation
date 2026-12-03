@@ -1,10 +1,16 @@
 #include "app/package_paths.h"
 #include "app/runtime_bundle.h"
 #include <SDL3/SDL.h>
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <compressapi.h>
+#else
+#include <zlib.h>
+extern "C" const unsigned char sgt_runtime_bundle_begin[];
+extern "C" const unsigned char sgt_runtime_bundle_end[];
+#endif
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -16,6 +22,7 @@ namespace sgt::host
 {
 void ensure_runtime_bundle()
 {
+#ifdef _WIN32
     const auto module = GetModuleHandleW(nullptr);
     const auto resource = FindResourceW(module, MAKEINTRESOURCEW(102), MAKEINTRESOURCEW(10));
     if (!resource)
@@ -26,6 +33,12 @@ void ensure_runtime_bundle()
     const auto size = SizeofResource(module, resource);
     if (!bytes || size < 44 || std::memcmp(bytes, "SGTRUN01", 8))
         throw std::runtime_error("Invalid embedded runtime bundle");
+#else
+    const unsigned char* bytes = sgt_runtime_bundle_begin;
+    const std::size_t size = static_cast<std::size_t>(sgt_runtime_bundle_end - sgt_runtime_bundle_begin);
+    if (!bytes || size < 44 || std::memcmp(bytes, "SGTRUN02", 8))
+        throw std::runtime_error("Invalid embedded runtime bundle");
+#endif
     std::string identity;
 
     for (unsigned i = 8; i < 40; ++i)
@@ -58,6 +71,7 @@ void ensure_runtime_bundle()
     if (count > 10000)
         throw std::runtime_error("Invalid runtime file count");
 
+#ifdef _WIN32
     struct Decoder
     {
         DECOMPRESSOR_HANDLE value = nullptr;
@@ -68,6 +82,7 @@ void ensure_runtime_bundle()
                 CloseDecompressor(value);
         }
     } decoder;
+#endif
 
     unsigned restored = 0;
     bool announced = false;
@@ -99,15 +114,25 @@ void ensure_runtime_bundle()
                 std::puts("Preparing bundled support files in cache...");
                 std::fflush(stdout);
             }
+            std::vector<unsigned char> output(raw_size);
+#ifdef _WIN32
             if (!decoder.value &&
                 !CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &decoder.value))
                 throw std::runtime_error("Cannot initialize Windows runtime decompression");
-            std::vector<unsigned char> output(raw_size);
             SIZE_T written = 0;
             if (raw_size && (!Decompress(decoder.value, bytes + offset, compressed_size,
                                          output.data(), output.size(), &written) ||
                              written != raw_size))
                 throw std::runtime_error("Cannot unpack embedded support file: " + name);
+#else
+            if (raw_size)
+            {
+                uLongf dest_len = static_cast<uLongf>(raw_size);
+                if (uncompress(output.data(), &dest_len, bytes + offset, static_cast<uLong>(compressed_size)) != Z_OK ||
+                    dest_len != raw_size)
+                    throw std::runtime_error("Cannot unpack embedded support file: " + name);
+            }
+#endif
             // A new bundle often changes only scripts or shaders. Preserve
             // identical DLLs rather than reopening potentially loaded files.
             if (!error && actual == raw_size)

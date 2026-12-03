@@ -9,7 +9,13 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include <chrono>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <stdexcept>
 
 namespace sgt::host
@@ -17,6 +23,75 @@ namespace sgt::host
 namespace
 {
 using namespace recompilation_launcher;
+
+unsigned long current_process_id()
+{
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+unsigned long long current_tick_ms()
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+#ifndef _WIN32
+std::vector<std::wstring> split_command_line(const std::wstring& cmd)
+{
+    std::vector<std::wstring> out;
+    size_t i = 0;
+    const size_t n = cmd.size();
+    while (i < n)
+    {
+        while (i < n && (cmd[i] == L' ' || cmd[i] == L'\t')) ++i;
+        if (i >= n) break;
+        std::wstring arg;
+        bool in_quotes = false;
+        while (i < n)
+        {
+            if (cmd[i] == L'\\')
+            {
+                size_t bs = 0;
+                while (i < n && cmd[i] == L'\\') { ++bs; ++i; }
+                if (i < n && cmd[i] == L'"')
+                {
+                    arg.append(bs / 2, L'\\');
+                    if (bs % 2 == 1) { arg.push_back(L'"'); ++i; }
+                    else { in_quotes = !in_quotes; ++i; }
+                }
+                else
+                {
+                    arg.append(bs, L'\\');
+                }
+            }
+            else if (cmd[i] == L'"')
+            {
+                in_quotes = !in_quotes;
+                ++i;
+            }
+            else if (!in_quotes && (cmd[i] == L' ' || cmd[i] == L'\t'))
+            {
+                break;
+            }
+            else
+            {
+                arg.push_back(cmd[i++]);
+            }
+        }
+        out.push_back(std::move(arg));
+    }
+    return out;
+}
+#endif
 
 enum Section
 {
@@ -141,19 +216,49 @@ void present(Field& f, int index)
         break;
     }
     if (f.key == "backend")
+    {
+#ifdef _WIN32
         f.choices = {"direct3d12", "vulkan", "auto"};
+#else
+        f.choices = {"vulkan", "auto"};
+        f.summary = L"Vulkan (native Linux renderer)";
+        if (f.initial == "direct3d12") f.initial = "vulkan";
+        if (f.value == "direct3d12") f.value = "vulkan";
+#endif
+    }
     if (f.key == "window_mode")
         f.choices = {"windowed", "borderless", "fullscreen"};
     if (f.key == "aspect_ratio")
         f.choices = {"0", "1", "2"};
     if (f.key == "upscaler")
+    {
         f.choices = {"off", "dlss", "fsr", "xess"};
+#ifndef _WIN32
+        f.unavailable = true;
+        f.summary = L"Unavailable on Linux (requires Direct3D 12)";
+        f.initial = "off";
+        f.value = "off";
+#endif
+    }
     if (f.key == "upscaler_mode")
     {
         f.choices = {"quality", "balanced", "performance", "ultra_performance", "native"};
         f.depends_on = "upscaler";
         f.depends_off = "off";
+#ifndef _WIN32
+        f.unavailable = true;
+        f.summary = L"Unavailable on Linux (requires Direct3D 12)";
+#endif
     }
+#ifndef _WIN32
+    if (f.key == "frame_generation")
+    {
+        f.unavailable = true;
+        f.summary = L"Unavailable on Linux (requires Direct3D 12)";
+        f.initial = "false";
+        f.value = "false";
+    }
+#endif
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
     if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
@@ -265,8 +370,9 @@ void save(const std::vector<Field>& fields,
     std::istringstream input(text);
     parse_pc_settings(input, destination);
     std::filesystem::create_directories(destination.parent_path());
-    const auto staging = destination.wstring() + L"." + std::to_wstring(GetCurrentProcessId()) +
-                         L"." + std::to_wstring(GetTickCount64()) + L".tmp";
+#ifdef _WIN32
+    const auto staging = destination.wstring() + L"." + std::to_wstring(current_process_id()) +
+                         L"." + std::to_wstring(current_tick_ms()) + L".tmp";
     HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -281,6 +387,28 @@ void save(const std::vector<Field>& fields,
         DeleteFileW(staging.c_str());
         throw std::runtime_error("Cannot publish launcher choices; previous choices preserved");
     }
+#else
+    const std::string staging = destination.string() + "." + std::to_string(current_process_id()) +
+                                "." + std::to_string(current_tick_ms()) + ".tmp";
+    const int fd = open(staging.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0)
+        throw std::runtime_error("Cannot save launcher choices; check folder permissions");
+    size_t total = 0;
+    bool ok = true;
+    while (total < text.size())
+    {
+        const ssize_t n = write(fd, text.data() + total, text.size() - total);
+        if (n <= 0) { ok = false; break; }
+        total += static_cast<size_t>(n);
+    }
+    if (ok) ok = (fsync(fd) == 0);
+    close(fd);
+    if (!ok || rename(staging.c_str(), destination.c_str()) != 0)
+    {
+        unlink(staging.c_str());
+        throw std::runtime_error("Cannot publish launcher choices; previous choices preserved");
+    }
+#endif
     // A successful import/save completes migration away from the old player-facing INI.
     std::error_code error;
     if (destination == preferences())
@@ -557,8 +685,8 @@ int verify_launcher()
 {
     recompilation_launcher::validate(configuration(), schema());
     const auto test_directory = std::filesystem::temp_directory_path() /
-                                (L"sgt-launcher-check-" + std::to_wstring(GetCurrentProcessId()) +
-                                 L"-" + std::to_wstring(GetTickCount64()));
+                                ("sgt-launcher-check-" + std::to_string(current_process_id()) +
+                                 "-" + std::to_string(current_tick_ms()));
     if (!std::filesystem::create_directory(test_directory))
         throw std::runtime_error("Cannot create launcher verification directory");
 
@@ -613,16 +741,25 @@ int verify_launcher()
             throw std::runtime_error("Launcher command check needs a second value for " + field.key);
     }
     const auto command = configuration().launch_command(profile);
+    std::vector<std::wstring> parsed_args;
+#ifdef _WIN32
     int argc = 0;
     const std::unique_ptr<wchar_t*, decltype(&LocalFree)> args(CommandLineToArgvW(command.c_str(), &argc), LocalFree);
-    if (!args || argc != 2 + 2 * int(profile.size()) || std::wstring_view(args.get()[1]) != L"--play")
+    if (args)
+    {
+        for (int i = 0; i < argc; ++i) parsed_args.emplace_back(args.get()[i]);
+    }
+#else
+    parsed_args = split_command_line(command);
+#endif
+    if (parsed_args.size() != 2 + 2 * profile.size() || parsed_args[1] != L"--play")
         throw std::runtime_error("Launcher failed to build the complete Play command");
     std::vector<std::string> overrides;
     for (size_t i = 0; i < profile.size(); ++i)
     {
         const auto& field = profile[i];
-        overrides.push_back(utf8(args.get()[3 + 2 * i]));
-        if (std::wstring_view(args.get()[2 + 2 * i]) != L"--set" ||
+        overrides.push_back(utf8(parsed_args[3 + 2 * i]));
+        if (parsed_args[2 + 2 * i] != L"--set" ||
             overrides.back() != field.section + "." + field.key + "=" + field.value)
             throw std::runtime_error("Play command changed launcher field " + field.key);
     }

@@ -2,11 +2,17 @@
 #include "cpu.h"
 #include "xbox/disc.h"
 #include "xbox/save.h"
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <winternl.h>
+#else
+#include <filesystem>
+#include <optional>
+#include <vector>
+#endif
 #include <map>
 #include <set>
 #include <iosfwd>
@@ -19,11 +25,52 @@ class XboxThreads;
 
 class XboxFiles
 {
+#ifdef _WIN32
     using File = std::unique_ptr<void, decltype(&CloseHandle)>;
     std::map<uint32_t, File> files;
     uint32_t storage_name(const std::string& path, uint32_t parent, bool config, std::wstring& name,
                           UNICODE_STRING& unicode, OBJECT_ATTRIBUTES& attrs,
                           std::filesystem::path* resolved_path = nullptr);
+#else
+    struct PosixFile
+    {
+        int fd = -1;
+        std::filesystem::path path;
+        bool is_dir = false;
+        bool delete_on_close = false;
+        uint32_t options = 0;
+        PosixFile() = default;
+        PosixFile(const PosixFile&) = delete;
+        PosixFile& operator=(const PosixFile&) = delete;
+        PosixFile(PosixFile&& other) noexcept
+            : fd(other.fd), path(std::move(other.path)), is_dir(other.is_dir),
+              delete_on_close(other.delete_on_close), options(other.options)
+        {
+            other.fd = -1;
+            other.delete_on_close = false;
+        }
+        PosixFile& operator=(PosixFile&& other) noexcept
+        {
+            if (this != &other)
+            {
+                close_now();
+                fd = other.fd;
+                path = std::move(other.path);
+                is_dir = other.is_dir;
+                delete_on_close = other.delete_on_close;
+                options = other.options;
+                other.fd = -1;
+                other.delete_on_close = false;
+            }
+            return *this;
+        }
+        void close_now();
+        ~PosixFile() { close_now(); }
+    };
+    std::map<uint32_t, PosixFile> files;
+    uint32_t storage_resolve(const std::string& path, uint32_t parent, bool config,
+                             std::filesystem::path& resolved_path);
+#endif
     std::set<uint32_t> disk_config_handles;
     std::set<uint32_t> overlapped_files;
     XboxDisc& disc;
@@ -47,6 +94,11 @@ class XboxFiles
     {
         bool started = false;
         std::vector<uint8_t> pending;
+#ifndef _WIN32
+        std::string pattern;
+        std::vector<std::filesystem::path> entries;
+        size_t index = 0;
+#endif
     };
     std::map<uint32_t, StorageScan> storage_scans;
     uint32_t query_storage_directory(Cpu& cpu);

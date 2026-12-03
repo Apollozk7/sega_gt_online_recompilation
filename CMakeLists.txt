@@ -20,10 +20,18 @@ endif()
 
 # Local SDL3 is built in Release; Development links that DLL.
 set(CMAKE_MAP_IMPORTED_CONFIG_DEVELOPMENT Release)
-option(SGT_PUBLISH "Publish the package and root solution after building" ON)
-
-if(EXISTS "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16/cmake")
-    list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16")
+if(WIN32)
+    option(SGT_PUBLISH "Publish the package and root solution after building" ON)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16/cmake")
+        list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16")
+    endif()
+else()
+    option(SGT_PUBLISH "Publish the package and root solution after building" OFF)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16-linux/lib/cmake/SDL3")
+        list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16-linux")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16-linux/lib64/cmake/SDL3")
+        list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/.local/SDL3-3.4.16-linux")
+    endif()
 endif()
 find_package(SDL3 3.4 CONFIG REQUIRED)
 
@@ -93,7 +101,7 @@ set_source_files_properties(
     src/xbox/career_backups.cpp
     src/xbox/threads.cpp
     src/xbox/ethernet.cpp
-    PROPERTIES COMPILE_OPTIONS /std:c++20
+    PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/std:c++20>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-std=c++20>"
 )
 
 set(RECOMPILATIONS_LAUNCHER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../launcher" CACHE PATH
@@ -105,12 +113,20 @@ if(NOT TARGET recompilations::launcher)
     add_subdirectory("${RECOMPILATIONS_LAUNCHER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 endif()
 
-target_link_libraries(sega_gt_online PRIVATE recompilations::launcher translated SDL3::SDL3 crypt32)
+if(WIN32)
+    target_link_libraries(sega_gt_online PRIVATE recompilations::launcher translated SDL3::SDL3 crypt32)
+else()
+    target_include_directories(sega_gt_online PRIVATE src/render/linux_compat)
+    target_link_libraries(sega_gt_online PRIVATE recompilations::launcher translated SDL3::SDL3)
+endif()
 
 if(MSVC)
     # Screens nest (career -> event -> race -> replay) with 100-400 KB frames; 1 MB default overflows.
     target_link_options(sega_gt_online PRIVATE /STACK:16777216 /DELAYLOAD:SDL3.dll /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
     target_compile_options(sega_gt_online PRIVATE /W4 /utf-8 /MP4 /FS)
+else()
+    target_link_options(sega_gt_online PRIVATE -Wl,-z,stack-size=16777216 -rdynamic -static-libstdc++ -static-libgcc)
+    target_compile_options(sega_gt_online PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 endif()
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -146,7 +162,9 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT sega_gt_online)
 
 # --- Shader compilation (DXIL for Direct3D 12 + SPIR-V for Vulkan) ---
 
-find_program(DXC_EXECUTABLE dxc REQUIRED)
+if(WIN32)
+    find_program(DXC_EXECUTABLE dxc REQUIRED)
+endif()
 find_program(GLSLANG_EXECUTABLE NAMES glslangValidator glslang REQUIRED)
 
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders")
@@ -166,16 +184,28 @@ function(compile_shader OUTPUT_NAME STAGE SOURCE_FILE)
         set(SPV_POST_CMD COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/set_spv_image_formats.py" "${OUT_BASE}.spv" ${ARG_SPV_FORMATS})
         set(EXTRA_DEPENDS "${CMAKE_SOURCE_DIR}/tools/set_spv_image_formats.py")
     endif()
-    add_custom_command(
-        OUTPUT "${OUT_BASE}.dxil" "${OUT_BASE}.spv"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
-        COMMAND "${DXC_EXECUTABLE}" -T ${ARG_PROFILE} ${ARG_DXC_EXTRA} -E main -O3 ${DEFINES_ARGS} -Fo "${OUT_BASE}.dxil" "${SOURCE_FILE}"
-        COMMAND "${GLSLANG_EXECUTABLE}" -D -V ${ARG_GLSL_EXTRA} ${DEFINES_ARGS} -S ${STAGE} -e main --hlsl-iomap --auto-sampled-textures -o "${OUT_BASE}.spv" "${SOURCE_FILE}"
-        ${SPV_POST_CMD}
-        DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS} ${EXTRA_DEPENDS}
-        VERBATIM
-    )
-    set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.dxil" "${OUT_BASE}.spv" PARENT_SCOPE)
+    if(WIN32)
+        add_custom_command(
+            OUTPUT "${OUT_BASE}.dxil" "${OUT_BASE}.spv"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
+            COMMAND "${DXC_EXECUTABLE}" -T ${ARG_PROFILE} ${ARG_DXC_EXTRA} -E main -O3 ${DEFINES_ARGS} -Fo "${OUT_BASE}.dxil" "${SOURCE_FILE}"
+            COMMAND "${GLSLANG_EXECUTABLE}" -D -V ${ARG_GLSL_EXTRA} ${DEFINES_ARGS} -S ${STAGE} -e main --hlsl-iomap --auto-sampled-textures -o "${OUT_BASE}.spv" "${SOURCE_FILE}"
+            ${SPV_POST_CMD}
+            DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS} ${EXTRA_DEPENDS}
+            VERBATIM
+        )
+        set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.dxil" "${OUT_BASE}.spv" PARENT_SCOPE)
+    else()
+        add_custom_command(
+            OUTPUT "${OUT_BASE}.spv"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
+            COMMAND "${GLSLANG_EXECUTABLE}" -D -V ${ARG_GLSL_EXTRA} ${DEFINES_ARGS} -S ${STAGE} -e main --hlsl-iomap --auto-sampled-textures -o "${OUT_BASE}.spv" "${SOURCE_FILE}"
+            ${SPV_POST_CMD}
+            DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS} ${EXTRA_DEPENDS}
+            VERBATIM
+        )
+        set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.spv" PARENT_SCOPE)
+    endif()
 endfunction()
 
 set(XBOX_VS_DEPS
@@ -394,6 +424,37 @@ if(WIN32)
         "$<$<CONFIG:Debug>:${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib>"
         "$<$<NOT:$<CONFIG:Debug>>:${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib>"
         dxgi d3d12
+    )
+else()
+    enable_language(ASM)
+    find_package(ZLIB REQUIRED)
+    find_package(Freetype REQUIRED)
+    find_package(Threads REQUIRED)
+
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime.bundle" "${CMAKE_CURRENT_BINARY_DIR}/runtime_bundle_embed.S"
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/bundle_runtime.py" "${CMAKE_CURRENT_BINARY_DIR}" "${SHADER_MANIFEST}"
+        DEPENDS
+            ${COMPILED_SHADERS}
+            "${SHADER_MANIFEST}"
+            "${CMAKE_SOURCE_DIR}/tools/bundle_runtime.py"
+            "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/blue_noise.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/ui_sr/4x_compact_pretrain_fp16.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/ui_sr/LICENSE"
+            "${CMAKE_SOURCE_DIR}/third_party/ui_sr/NOTICE.txt"
+            "${CMAKE_SOURCE_DIR}/third_party/bend/LICENSE.txt"
+            "${CMAKE_SOURCE_DIR}/third_party/bend/NOTICE.txt"
+            "${CMAKE_SOURCE_DIR}/third_party/spartan/LICENSE.md"
+            "${CMAKE_SOURCE_DIR}/third_party/cortao/LICENSE"
+        VERBATIM
+    )
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/runtime_bundle_embed.S" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime.bundle")
+    target_sources(sega_gt_online PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/runtime_bundle_embed.S"
+    )
+    target_link_libraries(sega_gt_online PRIVATE
+        ZLIB::ZLIB Freetype::Freetype Threads::Threads dl m
     )
 endif()
 

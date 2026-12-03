@@ -25,16 +25,81 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  prepare:
+    runs-on: ubuntu-latest
     # Skip bot-authored version bump commits or explicit [skip release] commits.
     if: "!contains(github.event.head_commit.message, '[skip release]') && !startsWith(github.event.head_commit.message, 'chore(release):')"
-
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository with full history and tags
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Compute next automatic version and bulleted changelog
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUMP="${{ github.event.inputs.bump || 'minor' }}"
+          LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+          if [ -z "$LAST_TAG" ]; then
+            NEXT_VER="1.0"
+          else
+            STRIPPED="${LAST_TAG#v}"
+            STRIPPED="${STRIPPED#V}"
+            IFS='.' read -r MAJ MIN _ <<< "$STRIPPED"
+            if [ "$BUMP" = "major" ]; then
+              NEXT_VER="$((MAJ + 1)).0"
+            else
+              NEXT_VER="${MAJ}.$((MIN + 1))"
+            fi
+          fi
+          NEXT_TAG="v${NEXT_VER}"
+
+          if [ -n "$LAST_TAG" ]; then
+            RAW_COMMITS="$(git log "${LAST_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)")"
+          else
+            RAW_COMMITS="$(git log --no-merges --pretty=format:"- %s (%h)")"
+          fi
+          COMMITS="$(printf '%s\n' "$RAW_COMMITS" | grep -v '\[skip release\]' | grep -v '^- chore(release):' || true)"
+          if [ -z "$COMMITS" ]; then
+            COMMITS="- Maintenance update ($(git rev-parse --short HEAD))"
+          fi
+
+          cat > release_notes.md <<EOF
+          ## Sega GT Online Recompilation ${NEXT_TAG}
+
+          ### What's Changed
+          ${COMMITS}
+
+          ---
+
+          ### How to Install / Update
+          - **Windows (x64):** Download \`sega_gt_online_windows.exe\` and run it. If already installed, launching the app automatically updates to **${NEXT_TAG}** in place.
+          - **Linux (x64):** Download \`sega_gt_online_linux\`, mark it executable (\`chmod +x sega_gt_online_linux\`), and run \`./sega_gt_online_linux\`.
+          - **First time?** Select your own European Sega GT Online Xbox ISO in the launcher.
+          EOF
+
+          echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Computed release: ${NEXT_TAG}"
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.md
+          retention-days: 1
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Detect Visual Studio CMake generator
         id: vs
@@ -50,58 +115,6 @@ jobs:
           }
           "generator=$gen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "Detected CMake generator: $gen"
-
-      - name: Compute next automatic version and bulleted changelog
-        id: version
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $bump = "${{ github.event.inputs.bump || 'minor' }}"
-
-          $lastTag = (git tag -l 'v[0-9]*.[0-9]*' --sort=-v:refname | Select-Object -First 1)
-          if (-not $lastTag) {
-            $nextVer = '1.0'
-          } else {
-            $parts = $lastTag.TrimStart('v', 'V').Split('.')
-            $maj = [int]$parts[0]
-            $min = [int]$parts[1]
-            if ($bump -eq 'major') {
-              $nextVer = "$($maj + 1).0"
-            } else {
-              $nextVer = "$maj.$($min + 1)"
-            }
-          }
-          $nextTag = "v$nextVer"
-          $assetName = "sega_gt_online.exe"
-
-          if ($lastTag) {
-            $commits = @(git log "${lastTag}..HEAD" --no-merges --pretty=format:"- %s (%h)")
-          } else {
-            $commits = @(git log --no-merges --pretty=format:"- %s (%h)")
-          }
-          $commits = @($commits | Where-Object { $_ -notmatch '\[skip release\]' -and $_ -notmatch '^- chore\(release\):' })
-          if ($commits.Count -eq 0) {
-            $commits = @("- Maintenance update ($(git rev-parse --short HEAD))")
-          }
-
-          $lines = @(
-            "## Sega GT Online Recompilation $nextTag",
-            "",
-            "### What's Changed"
-          ) + $commits + @(
-            "",
-            "---",
-            "",
-            "### How to Install / Update",
-            "- **Already installed?** Just launch the app - it automatically detects **$nextTag**, updates ``$assetName`` in place, and relaunches it.",
-            "- **First time?** Download ``$assetName``, run it, and select your own European Sega GT Online Xbox ISO."
-          )
-          Set-Content -Path release_notes.md -Value ($lines -join "`n") -Encoding UTF8
-
-          "version=$nextVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "asset=$assetName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Output "Computed release: $nextTag ($assetName)"
 
       - name: Setup Python and capstone
         uses: actions/setup-python@v5
@@ -162,7 +175,6 @@ jobs:
           if (-not $env:BUILD_INPUTS_URL) {
             throw "Missing repository secret BUILD_INPUTS_URL. Pack inputs with tools/pack_ci_inputs.ps1, upload to Dropbox, and add its link as secret BUILD_INPUTS_URL."
           }
-          # Auto-convert Dropbox ?dl=0 share links to direct-download ?dl=1.
           $url = $env:BUILD_INPUTS_URL.Trim() -replace '([?&])dl=0(&|$)', '${1}dl=1${2}'
           if ($url -like '*dropbox.com*' -and $url -notmatch '[?&]dl=1(&|$)') {
             $sep = if ($url.Contains('?')) { '&' } else { '?' }
@@ -214,7 +226,7 @@ jobs:
           cmake -S . -B .local\build-ci -G "${{ steps.vs.outputs.generator }}" -A x64 `
             -DSGT_PUBLISH=OFF `
             "-DPython3_EXECUTABLE=$pythonExe" `
-            "-DSGT_VERSION=${{ steps.version.outputs.version }}" `
+            "-DSGT_VERSION=${{ needs.prepare.outputs.version }}" `
             "-DRECOMPILATIONS_LAUNCHER_DIR=$launcherDir" `
             "-DRECOMPILATIONS_X86_DIR=$x86Dir"
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
@@ -223,65 +235,224 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
 
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          $asset = "dist/${{ steps.version.outputs.asset }}"
+          $asset = "dist/sega_gt_online_windows.exe"
           Copy-Item -LiteralPath .local\build-ci\Release\sega_gt_online.exe -Destination $asset -Force
           $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
-          Set-Content -Path dist/SHA256SUMS.txt -Value "$sha  ${{ steps.version.outputs.asset }}" -Encoding ASCII
+          Set-Content -Path dist/SHA256SUMS.windows.txt -Value "$sha  sega_gt_online_windows.exe" -Encoding ASCII
           Write-Output "Built $asset (SHA-256: $sha)"
 
-      - name: Commit bumped VERSION and push tag
-        shell: pwsh
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: |
+            dist/sega_gt_online_windows.exe
+            dist/SHA256SUMS.windows.txt
+          retention-days: 1
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ver = "${{ steps.version.outputs.version }}"
-          $tag = "${{ steps.version.outputs.tag }}"
-          Set-Content -Path VERSION -Value $ver -NoNewline -Encoding ASCII
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 ninja-build pkg-config curl unzip \
+            python3 python3-pip \
+            libfreetype-dev zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols \
+            libegl-dev libgl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
+          python3 -m pip install --upgrade pip
+          python3 -m pip install capstone
+          cmake --version
+          g++-13 --version
+
+      - name: Cache glslangValidator 16.6.0 (Linux)
+        id: cache-glslang-linux
+        uses: actions/cache@v4
+        with:
+          path: .local/glslang-16.6.0-linux
+          key: glslang-16.6.0-linux-x86_64
+
+      - name: Download glslangValidator 16.6.0 (on cache miss)
+        if: steps.cache-glslang-linux.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .local/glslang-16.6.0-linux
+          curl -fsSL -L \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz" \
+            -o .local/glslang-16.6.0-linux.tar.gz
+          tar -xzf .local/glslang-16.6.0-linux.tar.gz -C .local/glslang-16.6.0-linux
+          rm -f .local/glslang-16.6.0-linux.tar.gz
+
+      - name: Add glslangValidator 16.6.0 to PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$(realpath .local/glslang-16.6.0-linux/bin)" >> "$GITHUB_PATH"
+
+      - name: Fetch private build inputs from Dropbox secret (BUILD_INPUTS_URL)
+        shell: bash
+        env:
+          BUILD_INPUTS_URL: ${{ secrets.BUILD_INPUTS_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BUILD_INPUTS_URL}" ]; then
+            echo "Missing repository secret BUILD_INPUTS_URL." >&2
+            exit 1
+          fi
+          URL="$(python3 -c '
+          import os, re
+          u = os.environ["BUILD_INPUTS_URL"].strip()
+          u = re.sub(r"([?&])dl=0(&|$)", r"\1dl=1\2", u)
+          if "dropbox.com" in u and not re.search(r"[?&]dl=1(&|$)", u):
+              u += ("&" if "?" in u else "?") + "dl=1"
+          print(u)
+          ')"
+          mkdir -p .local/ci-inputs original
+          curl -fsSL -L "$URL" -o .local/ci-inputs/inputs.zip
+          unzip -qo .local/ci-inputs/inputs.zip -d .local/ci-inputs/unpacked
+          cp -f .local/ci-inputs/unpacked/original/default.xbe original/default.xbe
+          HASH="$(sha256sum original/default.xbe | awk '{print $1}')"
+          if [ "$HASH" != "612a55b9a7ed8e5c06490562f423dfafc19956ec4978be0a67d3c9dd18f0f237" ]; then
+            echo "default.xbe SHA-256 mismatch (got $HASH)" >&2
+            exit 1
+          fi
+          echo "Verified European default.xbe and unpacked launcher/ + tools/x86/."
+
+      - name: Cache patched Linux SDL3 static library
+        id: cache-sdl-linux
+        uses: actions/cache@v4
+        with:
+          path: .local/SDL3-3.4.16-linux
+          key: sdl3-3.4.16-linux-ubuntu2204-gcc13-${{ hashFiles('tools/build-sdl-linux.sh', 'tools/patch_sdl_*.py') }}
+
+      - name: Build patched Linux SDL3 (on cache miss)
+        if: steps.cache-sdl-linux.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' tools/build-sdl-linux.sh
+          CC=gcc-13 CXX=g++-13 bash tools/build-sdl-linux.sh
+
+      - name: Configure and build Release Linux standalone binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          LAUNCHER_DIR="$(realpath .local/ci-inputs/unpacked/launcher)"
+          X86_DIR="$(realpath .local/ci-inputs/unpacked/tools/x86)"
+          CC=gcc-13 CXX=g++-13 cmake -S . -B .local/build-ci-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSGT_PUBLISH=OFF \
+            -DSGT_VERSION="${{ needs.prepare.outputs.version }}" \
+            -DRECOMPILATIONS_LAUNCHER_DIR="$LAUNCHER_DIR" \
+            -DRECOMPILATIONS_X86_DIR="$X86_DIR"
+          cmake --build .local/build-ci-linux --parallel
+
+          mkdir -p dist
+          cp -f .local/build-ci-linux/sega_gt_online dist/sega_gt_online_linux
+          chmod 0755 dist/sega_gt_online_linux
+          ./dist/sega_gt_online_linux --verify-launcher
+          (cd dist && sha256sum sega_gt_online_linux > SHA256SUMS.linux.txt)
+          cat dist/SHA256SUMS.linux.txt
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: |
+            dist/sega_gt_online_linux
+            dist/SHA256SUMS.linux.txt
+          retention-days: 1
+
+  release:
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combine release files and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp artifacts/dist-windows/sega_gt_online_windows.exe dist/
+          cp artifacts/dist-linux/sega_gt_online_linux dist/
+          chmod 0755 dist/sega_gt_online_linux
+          cat artifacts/dist-windows/SHA256SUMS.windows.txt artifacts/dist-linux/SHA256SUMS.linux.txt > dist/SHA256SUMS.txt
+          cp artifacts/release-notes/release_notes.md release_notes.md
+          cat dist/SHA256SUMS.txt
+
+      - name: Commit bumped VERSION and push tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          printf '%s' "$VER" > VERSION
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          $committed = $false
-          git diff --quiet VERSION
-          if ($LASTEXITCODE -ne 0) {
+          COMMITTED=0
+          if ! git diff --quiet VERSION; then
             git add VERSION
-            if ($LASTEXITCODE -ne 0) { throw 'git add VERSION failed' }
-            git commit -m "chore(release): $tag [skip release]"
-            if ($LASTEXITCODE -ne 0) { throw 'git commit VERSION failed' }
-            $committed = $true
-          }
+            git commit -m "chore(release): ${TAG} [skip release]"
+            COMMITTED=1
+          fi
 
-          $pushed = $false
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            if ($committed) {
+          PUSHED=0
+          for attempt in 1 2 3; do
+            if [ "$COMMITTED" -eq 1 ]; then
               git pull --rebase origin main
-              if ($LASTEXITCODE -ne 0) { throw 'git pull --rebase origin main failed' }
-            }
-            git tag -fa $tag -m "Sega GT Online Recompilation $tag"
-            if ($LASTEXITCODE -ne 0) { throw "git tag $tag failed" }
+            fi
+            git tag -fa "$TAG" -m "Sega GT Online Recompilation ${TAG}"
+            if [ "$COMMITTED" -eq 1 ]; then
+              if git push --atomic origin HEAD:main "refs/tags/${TAG}"; then
+                PUSHED=1
+                break
+              fi
+            else
+              if git push origin "refs/tags/${TAG}"; then
+                PUSHED=1
+                break
+              fi
+            fi
+            sleep $((5 * attempt))
+          done
+          if [ "$PUSHED" -ne 1 ]; then
+            echo "git push failed after 3 attempts for ${TAG}" >&2
+            exit 1
+          fi
 
-            if ($committed) {
-              git push --atomic origin HEAD:main "refs/tags/$tag"
-            } else {
-              git push origin "refs/tags/$tag"
-            }
-            if ($LASTEXITCODE -eq 0) {
-              $pushed = $true
-              break
-            }
-            if ($attempt -lt 3) {
-              Write-Warning "git push failed on attempt $attempt; retrying in $(5 * $attempt)s..."
-              Start-Sleep -Seconds (5 * $attempt)
-            }
-          }
-          if (-not $pushed) { throw "git push failed after 3 attempts for $tag" }
-
-      - name: Publish GitHub Release with standalone EXE and SHA256SUMS
+      - name: Publish GitHub Release with Windows + Linux binaries and SHA256SUMS
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: "Sega GT Online Recompilation ${{ steps.version.outputs.tag }}"
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "Sega GT Online Recompilation ${{ needs.prepare.outputs.tag }}"
           body_path: release_notes.md
           draft: false
           prerelease: false
           files: |
-            dist/${{ steps.version.outputs.asset }}
+            dist/sega_gt_online_windows.exe
+            dist/sega_gt_online_linux
             dist/SHA256SUMS.txt

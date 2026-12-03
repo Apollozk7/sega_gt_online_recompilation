@@ -1,8 +1,19 @@
 #define NOMINMAX
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include "xbox/ethernet.h"
 #include <bcrypt.h>
+#include <dbghelp.h>
+#else
+#include <csetjmp>
+#include <csignal>
+#include <ctime>
+#include <immintrin.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
+#include "xbox/ethernet.h"
 #include "xbox/runtime.h"
 #include "xbox/disc.h"
 #include "cpu.h"
@@ -23,7 +34,6 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <dbghelp.h>
 #include <deque>
 #include <format>
 #include <fstream>
@@ -36,6 +46,7 @@
 
 namespace
 {
+#ifdef _WIN32
 struct CpuSampler
 {
     HANDLE thread = nullptr;
@@ -144,6 +155,94 @@ struct CpuSampler
         if (thread) CloseHandle(thread);
     }
 };
+#else
+struct CpuSampler
+{
+    void start(const Cpu*, const char*) {}
+};
+
+// Exact 32-bit x86 Windows CONTEXT and EXCEPTION_RECORD32 layouts for guest RtlUnwind.
+struct WOW64_FLOATING_SAVE_AREA
+{
+    uint32_t ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    uint8_t RegisterArea[80];
+    uint32_t Cr0NpxState;
+};
+struct WOW64_CONTEXT
+{
+    uint32_t ContextFlags;
+    uint32_t Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    WOW64_FLOATING_SAVE_AREA FloatSave;
+    uint32_t SegGs, SegFs, SegEs, SegDs;
+    uint32_t Edi, Esi, Ebx, Edx, Ecx, Eax;
+    uint32_t Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    uint8_t ExtendedRegisters[512];
+};
+static_assert(sizeof(WOW64_CONTEXT) == 716);
+constexpr uint32_t WOW64_CONTEXT_CONTROL = 0x00010001u;
+constexpr uint32_t WOW64_CONTEXT_INTEGER = 0x00010002u;
+
+struct EXCEPTION_RECORD32
+{
+    uint32_t ExceptionCode;
+    uint32_t ExceptionFlags;
+    uint32_t ExceptionRecord;
+    uint32_t ExceptionAddress;
+    uint32_t NumberParameters;
+    uint32_t ExceptionInformation[15];
+};
+static_assert(sizeof(EXCEPTION_RECORD32) == 80);
+constexpr uint32_t EXCEPTION_UNWINDING = 0x2u;
+constexpr uint32_t REG_BINARY = 3u;
+constexpr uint32_t REG_DWORD = 4u;
+
+uint64_t posix_filetime_now()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return 116444736000000000ull + uint64_t(ts.tv_sec) * 10000000ull + uint64_t(ts.tv_nsec) / 100ull;
+}
+
+uint32_t posix_ntstatus_to_dos_error(uint32_t status)
+{
+    switch (status)
+    {
+    case 0x00000000u: return 0;
+    case 0xc0000008u: return 6;
+    case 0xc000000du: return 87;
+    case 0xc000000fu: return 2;
+    case 0xc0000011u: return 38;
+    case 0xc0000017u: return 8;
+    case 0xc0000022u: return 5;
+    case 0xc0000034u: return 2;
+    case 0xc0000035u: return 183;
+    case 0xc000003au: return 3;
+    case 0xc00000a2u: return 19;
+    case 0xc00000bau: return 5;
+    case 0xc0000103u: return 267;
+    case 0x80000006u: return 18;
+    default: return 31;
+    }
+}
+
+void posix_time_to_time_fields(uint64_t filetime, int16_t fields[8])
+{
+    constexpr uint64_t epoch_bias = 116444736000000000ull;
+    const uint64_t unix_100ns = filetime > epoch_bias ? (filetime - epoch_bias) : 0;
+    const time_t sec = static_cast<time_t>(unix_100ns / 10000000ull);
+    const int16_t ms = static_cast<int16_t>((unix_100ns % 10000000ull) / 10000ull);
+    struct tm t{};
+    gmtime_r(&sec, &t);
+    fields[0] = static_cast<int16_t>(t.tm_year + 1900);
+    fields[1] = static_cast<int16_t>(t.tm_mon + 1);
+    fields[2] = static_cast<int16_t>(t.tm_mday);
+    fields[3] = static_cast<int16_t>(t.tm_hour);
+    fields[4] = static_cast<int16_t>(t.tm_min);
+    fields[5] = static_cast<int16_t>(t.tm_sec);
+    fields[6] = ms;
+    fields[7] = static_cast<int16_t>(t.tm_wday);
+}
+#endif
 
 struct GuestFault
 {
@@ -207,6 +306,7 @@ void unwind_frame(Cpu& c, ThreadUnwinds& active)
     c.eip = c.rd32(head + 4);
 }
 
+#ifdef _WIN32
 int guest_memory_fault(EXCEPTION_POINTERS* exception, Cpu& cpu, GuestFault& fault,
                        XboxGraphics* graphics = nullptr, std::ostream* log = nullptr)
 {
@@ -249,6 +349,76 @@ LONG WINAPI write_barrier_veh(EXCEPTION_POINTERS* exception)
         return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+struct PosixGuestTrapState
+{
+    uint8_t* mem = nullptr;
+    XboxGraphics* graphics = nullptr;
+    struct sigaction prev_segv{};
+    bool installed = false;
+};
+PosixGuestTrapState g_posix_trap{};
+
+struct ThreadFaultScope
+{
+    bool active = false;
+    Cpu* cpu = nullptr;
+    XboxGraphics* graphics = nullptr;
+    std::ostream* log = nullptr;
+    GuestFault fault{};
+    sigjmp_buf env{};
+};
+thread_local ThreadFaultScope g_thread_fault{};
+
+void posix_segv_handler(int sig, siginfo_t* info, void* uctx)
+{
+    const auto* uc = static_cast<const ucontext_t*>(uctx);
+    const bool is_write = uc && ((uc->uc_mcontext.gregs[REG_ERR] & 2) != 0);
+    const uintptr_t fault_addr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+
+    // 1. Check active guest write-barrier or swizzled-texture faults on any thread.
+    uint8_t* mem = g_thread_fault.active && g_thread_fault.cpu ? g_thread_fault.cpu->mem : g_posix_trap.mem;
+    if (mem && fault_addr >= reinterpret_cast<uintptr_t>(mem))
+    {
+        const uintptr_t offset = fault_addr - reinterpret_cast<uintptr_t>(mem);
+        if (offset <= UINT32_MAX)
+        {
+            const uint32_t guest = static_cast<uint32_t>(offset);
+            XboxGraphics* gfx = g_thread_fault.active && g_thread_fault.graphics ? g_thread_fault.graphics : g_posix_trap.graphics;
+            if (gfx)
+            {
+                if (is_write && gfx->handle_write_fault(guest))
+                    return;
+                if (g_thread_fault.active && g_thread_fault.cpu &&
+                    gfx->handle_swizzled_fault(*g_thread_fault.cpu, guest, g_thread_fault.log))
+                    return;
+            }
+            if (g_thread_fault.active)
+            {
+                g_thread_fault.fault = {guest, is_write};
+                g_thread_fault.active = false;
+                siglongjmp(g_thread_fault.env, 1);
+            }
+        }
+    }
+
+    // 2. Chain to previous SIGSEGV handler (crash reporter or default).
+    if (g_posix_trap.installed && g_posix_trap.prev_segv.sa_sigaction &&
+        (g_posix_trap.prev_segv.sa_flags & SA_SIGINFO))
+    {
+        g_posix_trap.prev_segv.sa_sigaction(sig, info, uctx);
+        return;
+    }
+    if (g_posix_trap.installed && g_posix_trap.prev_segv.sa_handler != SIG_DFL &&
+        g_posix_trap.prev_segv.sa_handler != SIG_IGN)
+    {
+        g_posix_trap.prev_segv.sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
 
 [[noreturn]] void report_guest_fault(const std::vector<PageFunction>& pages, Cpu& cpu, const GuestFault& fault)
 {
@@ -256,6 +426,7 @@ LONG WINAPI write_barrier_veh(EXCEPTION_POINTERS* exception)
         cpu.stop(cpu.eip, "Xbox MCPX audio command FIFO submission (register 0xfe820010)");
     auto diagnostic = std::format("Unmapped Xbox memory {} at 0x{:08x} in guest block 0x{:08x}",
                                   fault.write ? "write" : "read", fault.address, cpu.eip);
+#ifdef _WIN32
     const auto sp = cpu.r[4];
     MEMORY_BASIC_INFORMATION region{};
     if (VirtualQuery(cpu.host(sp), &region, sizeof(region)) && region.State == MEM_COMMIT &&
@@ -272,6 +443,9 @@ LONG WINAPI write_barrier_veh(EXCEPTION_POINTERS* exception)
             ++found;
         }
     }
+#else
+    (void)pages;
+#endif
     throw std::runtime_error(diagnostic);
 }
 
@@ -405,9 +579,23 @@ uint32_t run_fast_batch_body(Cpu& c, const FastBatchArgs& a)
 
 uint32_t run_fast_batch(const std::vector<PageFunction>& pages, Cpu& c, const FastBatchArgs& a)
 {
+#ifdef _WIN32
     GuestFault fault;
     __try { return run_fast_batch_body(c, a); }
     __except (guest_memory_fault(GetExceptionInformation(), c, fault, a.graphics, a.log)) { report_guest_fault(pages, c, fault); }
+#else
+    g_thread_fault.cpu = &c;
+    g_thread_fault.graphics = a.graphics;
+    g_thread_fault.log = a.log;
+    if (sigsetjmp(g_thread_fault.env, 1) == 0)
+    {
+        g_thread_fault.active = true;
+        const uint32_t res = run_fast_batch_body(c, a);
+        g_thread_fault.active = false;
+        return res;
+    }
+    report_guest_fault(pages, c, g_thread_fault.fault);
+#endif
 }
 
 }
@@ -416,9 +604,23 @@ uint32_t run_page(const std::vector<PageFunction>& pages, Cpu& cpu)
 {
     const auto page = (cpu.eip - code_base) >> 12;
     if (page >= pages.size() || !pages[page]) cpu.untranslated(cpu.eip);
+#ifdef _WIN32
     GuestFault fault;
     __try { return pages[page](cpu, cpu.eip); }
     __except (guest_memory_fault(GetExceptionInformation(), cpu, fault)) { report_guest_fault(pages, cpu, fault); }
+#else
+    g_thread_fault.cpu = &cpu;
+    g_thread_fault.graphics = g_posix_trap.graphics;
+    g_thread_fault.log = nullptr;
+    if (sigsetjmp(g_thread_fault.env, 1) == 0)
+    {
+        g_thread_fault.active = true;
+        const uint32_t res = pages[page](cpu, cpu.eip);
+        g_thread_fault.active = false;
+        return res;
+    }
+    report_guest_fault(pages, cpu, g_thread_fault.fault);
+#endif
 }
 
 void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::atomic_bool& quit,
@@ -436,22 +638,46 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         return value;
     };
     Cpu c;
+#ifdef _WIN32
     c.mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 1ull << 32, MEM_RESERVE, PAGE_NOACCESS));
     if (!c.mem)
         throw std::runtime_error("Cannot reserve the x86 guest address space");
     auto release = [](uint8_t* mem) { VirtualFree(mem, 0, MEM_RELEASE); };
+#else
+    void* mapped = mmap(nullptr, 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mapped == MAP_FAILED)
+        throw std::runtime_error("Cannot reserve the x86 guest address space");
+    c.mem = static_cast<uint8_t*>(mapped);
+    auto release = [](uint8_t* mem) { munmap(mem, 1ull << 32); };
+#endif
     std::unique_ptr<uint8_t, decltype(release)> memory(c.mem, release);
     struct MemoryHookCtx { XboxGraphics* graphics; std::ostream* log; };
     MemoryHookCtx memory_hook_ctx{graphics, &log};
     struct MemoryHookGuard
     {
+#ifdef _WIN32
         PVOID veh = nullptr;
+#endif
         MemoryHookGuard(MemoryHookCtx* ctx, uint8_t* mem)
         {
+#ifdef _WIN32
             if (ctx->graphics)
             {
                 g_veh_state = {mem, ctx->graphics};
                 veh = AddVectoredExceptionHandler(1, write_barrier_veh);
+            }
+#else
+            g_posix_trap.mem = mem;
+            g_posix_trap.graphics = ctx->graphics;
+            struct sigaction sa{};
+            sa.sa_sigaction = posix_segv_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_SIGINFO;
+            if (sigaction(SIGSEGV, &sa, &g_posix_trap.prev_segv) == 0)
+                g_posix_trap.installed = true;
+#endif
+            if (ctx->graphics)
+            {
                 xbox_set_guest_memory_hooks(
                     ctx,
                     [](void* p, Cpu& cpu, uint32_t addr, uint32_t bytes, bool write)
@@ -469,15 +695,47 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         ~MemoryHookGuard()
         {
             xbox_set_guest_memory_hooks(nullptr, nullptr, nullptr);
+#ifdef _WIN32
             if (veh) RemoveVectoredExceptionHandler(veh);
             g_veh_state = {};
+#else
+            if (g_posix_trap.installed)
+            {
+                sigaction(SIGSEGV, &g_posix_trap.prev_segv, nullptr);
+                g_posix_trap.installed = false;
+            }
+            g_posix_trap.mem = nullptr;
+            g_posix_trap.graphics = nullptr;
+#endif
         }
     } memory_hook_guard(&memory_hook_ctx, c.mem);
+    auto commit_rw = [](void* ptr, size_t len) -> bool
+    {
+        if (!len) return true;
+#ifdef _WIN32
+        return VirtualAlloc(ptr, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+        const uintptr_t hi = (reinterpret_cast<uintptr_t>(ptr) + len + 4095) & ~uintptr_t(4095);
+        return mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE) == 0;
+#endif
+    };
+    auto decommit_pages = [](void* ptr, size_t len) -> bool
+    {
+        if (!len) return true;
+#ifdef _WIN32
+        return VirtualFree(ptr, len, MEM_DECOMMIT) != 0;
+#else
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+        const uintptr_t hi = (reinterpret_cast<uintptr_t>(ptr) + len + 4095) & ~uintptr_t(4095);
+        return mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+#endif
+    };
     const auto base = word(0x104);
     const auto stack_size = word(0x130);
     constexpr uint32_t stack_top = 0x40000000;
-    if (!VirtualAlloc(c.host(base), word(0x108), MEM_COMMIT, PAGE_READWRITE) ||
-        !VirtualAlloc(c.host(stack_top - stack_size), stack_size, MEM_COMMIT, PAGE_READWRITE))
+    if (!commit_rw(c.host(base), word(0x108)) ||
+        !commit_rw(c.host(stack_top - stack_size), stack_size))
         throw std::runtime_error("Cannot allocate the XBE image and startup stack");
     std::memcpy(c.host(base), xbe.data(), word(0x108));
     const auto section_table = word(0x120), section_count = word(0x11c);
@@ -490,7 +748,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         const auto refs = c.rd32(header + 24);
         if (load && refs == 0)
         {
-            if (!VirtualAlloc(c.host(start), length, MEM_COMMIT, PAGE_READWRITE)) return 0xc0000017;
+            if (!commit_rw(c.host(start), length)) return 0xc0000017;
             std::memset(c.host(start), 0, length);
             std::memcpy(c.host(start), xbe.data() + word(section + 12), std::min(length, word(section + 16)));
             c.wr16(head, c.rd16(head) + 1);
@@ -504,7 +762,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             const auto low = c.rd16(head) ? (start + 4095) & ~4095u : start & ~4095u;
             const auto end = start + length;
             const auto high = c.rd16(tail) ? end & ~4095u : (end + 4095) & ~4095u;
-            if (high > low && !VirtualFree(c.host(low), high - low, MEM_DECOMMIT))
+            if (high > low && !decommit_pages(c.host(low), high - low))
                 throw std::runtime_error("Cannot unmap an Xbox section");
         }
         c.wr32(header + 24, load ? refs + 1 : refs - 1);
@@ -519,7 +777,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     // Retail compatibility profile. The CRT reads these two kernel exports
     // through pointers in the verified image's import table.
     constexpr uint32_t kernel_data = 0x70000000;
-    if (!VirtualAlloc(c.host(kernel_data), 4096, MEM_COMMIT, PAGE_READWRITE))
+    if (!commit_rw(c.host(kernel_data), 4096))
         throw std::runtime_error("Cannot allocate Xbox kernel exports");
     if (c.rd32(0x29a7b8) != 0x80000142 || c.rd32(0x29a7e8) != 0x80000144)
         throw std::runtime_error("Unexpected Xbox CRT data imports");
@@ -578,9 +836,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     }
     // Each XBE certificate field independently derives a 16-byte kernel export.
     const auto derive_title_key = [&](uint32_t field, uint32_t storage) {
-        if (BCryptHash(BCRYPT_HMAC_SHA1_ALG_HANDLE, certificate_key, sizeof(certificate_key),
-                       c.host(certificate + field), 16, digest, sizeof(digest)) < 0)
-            throw std::runtime_error("Cannot derive an Xbox title key");
+        xbox_hmac_sha1(certificate_key, sizeof(certificate_key), c.host(certificate + field), 16, nullptr, 0, digest);
         std::memcpy(c.host(storage), digest, 16);
     };
     derive_title_key(0xb0, kernel_data + 128);
@@ -640,8 +896,10 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     uint64_t last_flip_vblank = 0;
     uint64_t flip_wait_target = 0;
     constexpr uint32_t flip_vblank_object = 0xffffffa0;
+#ifdef _WIN32
     std::unique_ptr<void, decltype(&CloseHandle)> idle_timer(
         CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS), CloseHandle);
+#endif
     unsigned field_parity = 0;
     bool saw_vblank_wait = false;
     bool entered_game = false, entered_frame = false, completed_frame = false, recorded_atlas = false;
@@ -1374,7 +1632,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             if (garage_sale_requested)
                 log << "Garage buyer requested " << garage_sale_requested << ", credited " << garage_sale_credit << ".\n";
             if (!prize_amount || official_requested / 100 * 100 != prize_amount ||
-                balance != (std::min)(999999999ull, uint64_t(finish_balance) + official_credit + garage_sale_credit) ||
+                balance != (std::min)(uint64_t(999999999ull), uint64_t(finish_balance) + official_credit + garage_sale_credit) ||
                 official_result < 1 || official_result > 6 || record != expected_record ||
                 c.rd16(0x4e4712 + 0x2a0 * c.rd16(0x4e448a)) != purchase_model)
                 throw std::runtime_error("Official garage balance, event record or owned car disagrees with the result");
@@ -1387,7 +1645,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             c.rd32(0x4e3f8c) == 0x11 && c.rd32(c.r[4] + 4) == 0x5f)
         {
             const auto balance = c.rd32(0x4e4328);
-            if (!prize_amount || balance != (std::min)(999999999ull, uint64_t(prize_balance) + prize_amount) ||
+            if (!prize_amount || balance != (std::min)(uint64_t(999999999ull), uint64_t(prize_balance) + prize_amount) ||
                 c.rd8(0x4e4373 + 18) != 1)
                 throw std::runtime_error("Champion final prize or first-place record missing");
             prize_paid = ending_started = true;
@@ -1396,7 +1654,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         if (prize_paid && ending_phase == 8 && !ending_returned && c.eip == 0xc40f0 &&
             c.rd32(c.r[1] + 0x20) == 17 && !c.rd8(c.r[1] + 0x12))
         {
-            if (c.rd32(0x4e4328) != (std::min)(999999999ull, uint64_t(finish_balance) + prize_amount) ||
+            if (c.rd32(0x4e4328) != (std::min)(uint64_t(999999999ull), uint64_t(finish_balance) + prize_amount) ||
                 !std::all_of(c.host(0x4e4373), c.host(0x4e4373) + 19, [](uint8_t place) { return place == 1; }) ||
                 c.rd16(0x4e4712) != purchase_model || c.rd8(0x4e4710) != purchase_paint)
                 throw std::runtime_error("Champion ending lost the credited balance, standings or purchased car");
@@ -3412,9 +3670,14 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             c.wr32(timer + 4, 1);
             if (const auto dpc = c.rd32(timer + 32))
             {
+#ifdef _WIN32
                 FILETIME now;
                 GetSystemTimeAsFileTime(&now);
                 queue_dpc(dpc, now.dwLowDateTime, now.dwHighDateTime);
+#else
+                const uint64_t now = posix_filetime_now();
+                queue_dpc(dpc, uint32_t(now), uint32_t(now >> 32));
+#endif
             }
         }
         if (!pending_dpcs.empty() && !interrupted && c.fs_base && c.rd8(c.fs_base + 0x24) < 2)
@@ -3480,6 +3743,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                     {
                         graphics->sleep_until_ns(next_interp_ns);
                     }
+#ifdef _WIN32
                     else if (idle_timer)
                     {
                         const int64_t spin_margin = (device == 0x214f90 && wake == next_vblank) ? 1500 : 0;
@@ -3498,6 +3762,21 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                     {
                         SDL_Delay(1);
                     }
+#else
+                    else
+                    {
+                        const int64_t spin_margin = (device == 0x214f90 && wake == next_vblank) ? 1500 : 0;
+                        if (remaining > spin_margin)
+                        {
+                            const int64_t sleep_ns = (std::min)(int64_t(25000000), int64_t((remaining - spin_margin) * 100ll));
+                            timespec ts{sleep_ns / 1000000000ll, sleep_ns % 1000000000ll};
+                            nanosleep(&ts, nullptr);
+                        }
+                        if (spin_margin > 0)
+                            while (xbox_uptime_100ns() < wake && !quit.load(std::memory_order_relaxed))
+                                _mm_pause();
+                    }
+#endif
                 }
             }
             continue;
@@ -3557,9 +3836,13 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         }
         if (next == 0x80000080) // KeQuerySystemTime
         {
+#ifdef _WIN32
             FILETIME now;
             GetSystemTimePreciseAsFileTime(&now);
             c.wr64(c.rd32(c.r[4] + 4), (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime);
+#else
+            c.wr64(c.rd32(c.r[4] + 4), posix_filetime_now());
+#endif
             c.eip = c.pop32();
             c.r[4] += 4;
             continue;
@@ -3724,7 +4007,11 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         if (next == 0x80000097) // KeStallExecutionProcessor, microseconds
         {
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(c.rd32(c.r[4] + 4));
+#ifdef _WIN32
             while (std::chrono::steady_clock::now() < until) YieldProcessor();
+#else
+            while (std::chrono::steady_clock::now() < until) _mm_pause();
+#endif
             c.eip = c.pop32();
             c.r[4] += 4;
             continue;
@@ -3829,14 +4116,17 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 break;
             }
             case 0x101: // Factory Ethernet address of this virtual console
-                if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, c.host(kernel_data + 112), 16,
-                               eth_digest, sizeof(eth_digest)) < 0)
-                    throw std::runtime_error("Cannot derive virtual Xbox Ethernet address");
+            {
+                const std::vector<uint8_t> hdd_key_bytes(c.host(kernel_data + 112), c.host(kernel_data + 128));
+                const std::string hex = sha256(hdd_key_bytes);
+                for (unsigned i = 0; i < 6; ++i)
+                    eth_digest[i] = static_cast<uint8_t>(std::stoul(hex.substr(i * 2, 2), nullptr, 16));
                 eth_digest[0] = (eth_digest[0] & 0xfc) | 2; // locally administered unicast
                 setting = eth_digest;
                 size = 6;
                 type = REG_BINARY;
                 break;
+            }
             case 0x07: value = xbox_console_language; break; // XC_LANGUAGE
             case 0x08: value = video_flags; break;
             case 0x09: break;               // stereo
@@ -3874,13 +4164,17 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         }
         if (next == 0x80000131) // RtlTimeToTimeFields
         {
+            std::array<int16_t, 8> fields{};
+#ifdef _WIN32
             using Convert = void (NTAPI*)(const LARGE_INTEGER*, int16_t*);
             static auto convert = reinterpret_cast<Convert>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlTimeToTimeFields"));
             if (!convert) throw std::runtime_error("Windows RtlTimeToTimeFields unavailable");
             LARGE_INTEGER time{};
             time.QuadPart = c.rd64(c.rd32(c.r[4] + 4));
-            std::array<int16_t, 8> fields{};
             convert(&time, fields.data());
+#else
+            posix_time_to_time_fields(c.rd64(c.rd32(c.r[4] + 4)), fields.data());
+#endif
             std::memcpy(c.host(c.rd32(c.r[4] + 8)), fields.data(), sizeof(fields));
             c.eip = c.pop32();
             c.r[4] += 8;
@@ -3888,11 +4182,15 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         }
         if (next == 0x8000012d) // RtlNtStatusToDosError
         {
+#ifdef _WIN32
             using Convert = ULONG (WINAPI*)(LONG);
             static auto convert = reinterpret_cast<Convert>(
                 GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
             if (!convert) throw std::runtime_error("Windows NT status conversion unavailable");
             c.r[0] = convert(static_cast<LONG>(c.rd32(c.r[4] + 4)));
+#else
+            c.r[0] = posix_ntstatus_to_dos_error(c.rd32(c.r[4] + 4));
+#endif
             c.eip = c.pop32();
             c.r[4] += 4;
             continue;

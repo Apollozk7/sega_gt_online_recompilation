@@ -1,5 +1,6 @@
 #include "app/crash_report.h"
 #include "app_version.h"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -1501,3 +1502,258 @@ void install_crash_report()
     crash_context("Crash reporting installed / startup");
 }
 } // namespace sgt::host
+#else
+
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <exception>
+#include <execinfo.h>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <unistd.h>
+
+namespace sgt::host
+{
+namespace
+{
+namespace fs = std::filesystem;
+
+std::mutex g_context_mutex;
+std::mutex g_report_mutex;
+char g_milestones[32][256]{};
+unsigned g_milestone_count = 0;
+std::atomic<bool> g_crash_dialog_enabled{true};
+std::atomic<bool> g_reporting{false};
+std::chrono::steady_clock::time_point g_start_time = std::chrono::steady_clock::now();
+fs::path g_dumps_dir;
+fs::path g_fallback_dumps_dir;
+
+bool should_show_crash_dialog()
+{
+    if (!g_crash_dialog_enabled.load(std::memory_order_relaxed))
+        return false;
+    const char* env = std::getenv("SGT_NO_CRASH_DIALOG");
+    if (env && env[0] && env[0] != '0')
+        return false;
+    return true;
+}
+
+fs::path open_report_file(std::ofstream& out)
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm utc{};
+    gmtime_r(&tt, &utc);
+    char stem[128]{};
+    std::snprintf(stem, sizeof(stem), "crash_%04d%02d%02d_%02d%02d%02d_%d.txt",
+                  utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                  utc.tm_hour, utc.tm_min, utc.tm_sec, int(getpid()));
+    for (const fs::path* dir : {&g_dumps_dir, &g_fallback_dumps_dir})
+    {
+        if (dir->empty()) continue;
+        std::error_code ec;
+        fs::create_directories(*dir, ec);
+        const fs::path p = *dir / stem;
+        out.open(p, std::ios::out | std::ios::trunc);
+        if (out) return p;
+    }
+    return {};
+}
+
+void write_posix_report(const char* reason, const char* detail, bool show_dialog)
+{
+    bool expected = false;
+    if (!g_reporting.compare_exchange_strong(expected, true))
+        return;
+    std::lock_guard<std::mutex> lock(g_report_mutex);
+
+    std::ofstream out;
+    const fs::path path = open_report_file(out);
+    const auto uptime_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - g_start_time).count();
+
+    auto emit = [&](const std::string& line)
+    {
+        if (out) out << line;
+        std::fwrite(line.data(), 1, line.size(), stderr);
+    };
+
+    char header[512]{};
+    std::snprintf(header, sizeof(header),
+                  "Sega GT Online native crash report (Linux)\n"
+                  "Version: v%s  Build: %s %s\n"
+                  "Process: %d  Uptime: %lld ms\n"
+                  "Reason: %s\n",
+                  SGT_VERSION_STRING, __DATE__, __TIME__, int(getpid()),
+                  static_cast<long long>(uptime_ms), reason ? reason : "unknown");
+    emit(header);
+    if (detail && detail[0])
+    {
+        emit(detail);
+        if (detail[std::strlen(detail) - 1] != '\n') emit("\n");
+    }
+
+    emit("\nRecent milestones:\n");
+    {
+        std::lock_guard<std::mutex> cl(g_context_mutex);
+        const unsigned count = std::min(g_milestone_count, 32u);
+        for (unsigned i = g_milestone_count - count; i < g_milestone_count; ++i)
+        {
+            emit(std::string("  ") + g_milestones[i % 32] + "\n");
+        }
+    }
+
+    void* frames[64]{};
+    const int n = backtrace(frames, 64);
+    if (n > 0)
+    {
+        emit("\nCall stack:\n");
+        if (char** syms = backtrace_symbols(frames, n))
+        {
+            for (int i = 0; i < n; ++i)
+                emit(std::string("  ") + syms[i] + "\n");
+            std::free(syms);
+        }
+    }
+    emit("Report complete.\n");
+    if (out) out.flush();
+    std::fflush(stderr);
+    if (!path.empty())
+        std::fprintf(stderr, "Crash report saved: %s\n", path.c_str());
+
+    if (show_dialog && should_show_crash_dialog())
+    {
+        std::string msg = std::string("Sega GT Online crashed.\n\nReason: ") +
+                          (reason ? reason : "unknown");
+        if (!path.empty())
+            msg += "\n\nCrash report saved to:\n" + path.string();
+        msg += "\n\nPlease attach this file when reporting an issue on GitHub.";
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Sega GT Online - Crash Report", msg.c_str(), nullptr);
+    }
+    g_reporting.store(false);
+}
+
+void posix_crash_signal(int sig, siginfo_t* info, void*)
+{
+    const char* name = "signal";
+    switch (sig)
+    {
+    case SIGSEGV: name = "SIGSEGV (segmentation fault)"; break;
+    case SIGABRT: name = "SIGABRT (abort)"; break;
+    case SIGFPE: name = "SIGFPE (arithmetic exception)"; break;
+    case SIGILL: name = "SIGILL (illegal instruction)"; break;
+    case SIGBUS: name = "SIGBUS (bus error)"; break;
+    default: break;
+    }
+    char detail[256]{};
+    if (info)
+        std::snprintf(detail, sizeof(detail), "Fault address: %p  si_code: %d\n", info->si_addr, info->si_code);
+    write_posix_report(name, detail, true);
+    _exit(128 + sig);
+}
+} // namespace
+
+void crash_context(const char* message)
+{
+    std::lock_guard<std::mutex> lock(g_context_mutex);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - g_start_time).count();
+    std::snprintf(g_milestones[g_milestone_count++ % 32], 256, "+%lld ms %.200s",
+                  static_cast<long long>(ms), message ? message : "");
+}
+
+void enable_d3d12_dred() {}
+void set_crash_d3d12_device(void*) {}
+uint64_t d3d12_dedicated_vram_mb() { return 0; }
+void capture_d3d12_diagnostics() {}
+
+void capture_fatal_exception_context(const char* detail)
+{
+    if (detail && detail[0])
+    {
+        char msg[224]{};
+        std::snprintf(msg, sizeof(msg), "Fatal exception caught: %.185s", detail);
+        crash_context(msg);
+    }
+}
+
+std::string last_throw_stack()
+{
+    return {};
+}
+
+void set_crash_dialog_enabled(bool enabled)
+{
+    g_crash_dialog_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool is_crash_dialog_enabled()
+{
+    return should_show_crash_dialog();
+}
+
+void write_crash_report(const std::string& text)
+{
+    write_posix_report("application error", text.c_str(), true);
+}
+
+void install_crash_report()
+{
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    g_start_time = std::chrono::steady_clock::now();
+
+    char exe_buf[4096]{};
+    const ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (len > 0)
+    {
+        exe_buf[len] = '\0';
+        g_dumps_dir = fs::path(exe_buf).parent_path() / "crashdumps";
+    }
+    g_fallback_dumps_dir = fs::temp_directory_path() / "sega_gt_online_crashdumps";
+
+    struct sigaction sa{};
+    sa.sa_sigaction = posix_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+
+    std::set_terminate([]
+    {
+        std::string msg = "CRASH: std::terminate without an active C++ exception\n";
+        try
+        {
+            if (auto ex = std::current_exception())
+                std::rethrow_exception(ex);
+        }
+        catch (const std::exception& error)
+        {
+            msg = std::string("CRASH: std::terminate: ") + error.what() + "\n";
+        }
+        catch (...)
+        {
+            msg = "CRASH: std::terminate: non-standard C++ exception\n";
+        }
+        write_posix_report("std::terminate", msg.c_str(), true);
+        _exit(3);
+    });
+    crash_context("Crash reporting installed / startup");
+}
+
+} // namespace sgt::host
+#endif
