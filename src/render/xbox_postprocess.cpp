@@ -453,16 +453,16 @@ XboxGraphics::DofState XboxGraphics::resolve_scene_dof(SDL_GPUTexture* source, b
 {
     if (pending_dof.active)
     {
-        // Widen the original Xbox replay DoF focal band so the focused car and nearby
+        // Widen the original Xbox replay DoF focal band by 3x so the focused car and nearby
         // track remain tack-sharp while distant scenery still resolves into smooth bokeh.
         const float near_m = (std::max)(pending_dof.near_focus, 0.1f);
         const float far_m = (std::max)(pending_dof.far_focus, near_m + 0.5f);
         const float inv_mid = 0.5f * (1.f / near_m + 1.f / far_m);
         const float inv_half = (std::max)(0.5f * (1.f / near_m - 1.f / far_m), 1e-5f);
-        const float wide_half = inv_half * 2.0f;
+        const float wide_half = inv_half * 3.0f;
         const float wide_near = 1.f / (inv_mid + wide_half);
-        const float wide_far = (inv_mid > wide_half * 1.08f) ? (1.f / (inv_mid - wide_half)) : (far_m * 2.5f);
-        return {true, wide_near, wide_far, pending_dof.near_scale * 0.65f, pending_dof.radius_scale * 0.82f};
+        const float wide_far = (inv_mid > wide_half * 1.08f) ? (1.f / (inv_mid - wide_half)) : (far_m * 3.0f);
+        return {true, wide_near, wide_far, pending_dof.near_scale * 0.60f, pending_dof.radius_scale * 0.80f};
     }
 
     float car_z = (player_car_dof_target == source && player_car_dof_z > 0.25f) ? player_car_dof_z : 0.f;
@@ -485,23 +485,23 @@ XboxGraphics::DofState XboxGraphics::resolve_scene_dof(SDL_GPUTexture* source, b
         }
         // Studio / garage depth of field: keep the entire car, floor, and immediate
         // surroundings tack-sharp (near_scale = 0) and softly defocus the studio backdrop.
-        const float far_m = (std::max)(car_z * 2.75f, car_z + 8.f);
-        const float near_m = far_m * 0.38f;
-        return {true, near_m, far_m, 0.0f, 0.68f};
+        const float far_m = (std::max)(car_z * 3.3f, car_z + 10.f);
+        const float near_m = far_m * 0.36f;
+        return {true, near_m, far_m, 0.0f, 0.65f};
     }
 
     if (car_z >= 2.2f)
     {
         // Chase / exterior / orbit driving camera: keep your car, surrounding road, and
-        // rival cars ahead completely sharp (0..45m+) while distant scenery gently softens.
-        const float far_m = (std::max)(car_z * 7.5f, 45.f);
-        const float near_m = far_m * 0.42f;
-        return {true, near_m, far_m, 0.0f, 0.62f};
+        // rival cars ahead completely sharp (0..55m+) while distant scenery gently softens.
+        const float far_m = (std::max)(car_z * 9.0f, 55.f);
+        const float near_m = far_m * 0.40f;
+        return {true, near_m, far_m, 0.0f, 0.60f};
     }
 
     // Hood / bumper camera: keep the hood, braking zone, and cars ahead tack-sharp
-    // out to 75m (near_scale = 0) and softly defocus only distant background scenery.
-    return {true, 32.f, 75.f, 0.0f, 0.58f};
+    // out to 90m (near_scale = 0) and softly defocus only distant background scenery.
+    return {true, 36.f, 90.f, 0.0f, 0.56f};
 }
 
 SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,
