@@ -58,6 +58,11 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 
 ![Handpicking 6 cars for Quick Battle Single Race in the 6-car grid picker](docs/media/handpick-opponents.png)
 
+#### Online Upgrade Parts & Rebalanced Career Progression
+*Enabled by default in Gameplay: integrates all 7 discontinued Xbox Live upgrade parts into SEGA GT 2002 Official Races in strict strength order alongside the 12 classic Career unlocks (with retroactive unlocks for existing saves), replaces placeholder `Custom1`/`Custom2` and Engrish tier names with clear motorsport labels (`GT Spec`, `Works Spec`, `Circuit Spec`, `Stage 1–4`, `Close-Ratio`/`Long-Ratio`), and rewrites Parts Shop descriptions.*
+
+![Parts Shop showing newly renamed and unlocked upgrades alongside classic tiers](docs/media/online-upgrade-parts.png)
+
 #### 11 Unreleased Cut Cars & Full Greek Localization
 | **11 Unreleased Cars Restored**<br>Optional *Unreleased & Unfinished* shop maker unlocking 11 cut original models left on the disc | **Full Greek Localization & 4× HD Fonts**<br>Complete Greek translation added alongside the 6 original European languages, rendered with crisp 4× re-rasterized fonts |
 | :---: | :---: |
@@ -110,6 +115,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | :--- | :--- |
 | **Every game mode** | Full SEGA GT 2002 career (38 Official Events, 5 licenses, 29 makers, 148 showroom cars, My Garage, ending), Quick Battle (1–4P split-screen & Watch), Chronicle (66 stages), Gathering (30 challenges), Time Attack with ghosts, and Replay Studio |
 | **9 Xbox Live prize cars** | Originally locked behind discontinued Xbox Live competitions (Mustang GT Coupe Concept, Corvette C1, '69 Camaro Z28, Silvia Spec.R S15, Lancer Evo VIII GSR, Alfa Romeo 156 GTA, Mercedes-Benz SSK, Jaguar XKR, and Firebird Trans Am Ram Air) — now purchasable inside their original retail manufacturers by default (live toggle in the launcher) |
+| **Online upgrade parts** | Enabled by default (live toggle): rebalances all 7 discontinued Xbox Live parts (`Works Spec` Suspension, Brakes, Tires, Turbine & Tuned ROM, `Hard` Stabilizer, and `Racing` Flywheel) alongside the 12 classic Career unlocks across First & Second Season Official Races with retroactive unlocks for existing saves, clearer motorsport tier names (`GT Spec`, `Works Spec`, `Circuit Spec`, `Stage 1–4`, `Close-Ratio`/`Long-Ratio`), and rewritten part descriptions |
 | **11 unreleased cars** | Optional toggle unlocking 11 cut cars in the shop (`U` / `X` / `Square` from the manufacturer list → *Unreleased & unfinished*) |
 | **Handpick opponents** | Optional Gameplay toggle (off by default) turning Quick Battle Single Race into a 6-car grid picker — pick every AI opponent's model, paint color, Light Tuned setup, or Career Garage build with full tuning & cosmetics while driving Car 1 with AT/MT |
 | **Cameras** | Chassis-mounted hood camera added to the camera cycle plus smooth 360° right-stick exterior orbit |

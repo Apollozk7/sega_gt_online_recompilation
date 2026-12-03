@@ -3230,7 +3230,9 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
              c.eip == 0x8b6c6 || c.eip == 0x8cd60 || c.eip == 0x8d120 || c.eip == 0x8d4c5 ||
              c.eip == 0x8d6eb || c.eip == 0x8e6fa || c.eip == 0x97ca0 ||
              c.eip == 0x97fc0 || c.eip == 0x9852b || c.eip == 0x98552 ||
-             c.eip == 0xc0fc0 || c.eip == 0xc40f0 || c.eip == 0x1252b0))
+             c.eip == 0xc0fc0 || c.eip == 0xc40f0 || c.eip == 0x1151b0 ||
+             c.eip == 0x116ba0 || c.eip == 0x117e66 || c.eip == 0x1252b0 ||
+             c.eip == 0x128e40))
             input->qol->observe(c, input->is_unused_selected(), input->unused_showroom, log);
         if (input && (c.eip == 0x15655 || c.eip == 0x17657 || c.eip == 0x2fe10))
             input->camera(c, virtual_memory, log);
@@ -3247,7 +3249,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x880b8u, 0x895ddu, 0x8b5d1u, 0x8b631u, 0x8b6c6u, 0x8cd60u, 0x8d120u, 0x8d4c5u, 0x8d6ebu, 0x8e6fau, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
         0xa46c0u, 0xa9c60u, 0xb10f0u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
-        0x1252b0u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
+        0x1151b0u, 0x116ba0u, 0x117e66u, 0x1252b0u, 0x128e40u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||
         check_mirror || check_career_storage || check_career_reload || check_legacy_import || check_local_owned ||
@@ -3611,12 +3613,14 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             c.r[0] = map_section(header, next == 0x80000147);
             if (!c.r[0] && next == 0x80000147)
             {
-                if (greek_language)
+                const uint32_t start = c.rd32(header + 4), length = c.rd32(header + 8);
+                const uint32_t table = c.rd32(0x0045b6a8u);
+                if (table >= start && table < start + length)
                 {
-                    const uint32_t start = c.rd32(header + 4), length = c.rd32(header + 8);
-                    const uint32_t table = c.rd32(0x0045b6a8u);
-                    if (table >= start && table < start + length)
+                    if (greek_language)
                         sgt::greek::install_messages(c, virtual_memory, log);
+                    if (input && input->qol)
+                        input->qol->sync_online_upgrade_parts_messages(c, virtual_memory, console_language, log);
                 }
                 if (trace_title)
                     log << "Loaded Xbox section " << reinterpret_cast<const char*>(c.host(c.rd32(header + 20))) << ".\n" << std::flush;

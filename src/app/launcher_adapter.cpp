@@ -87,6 +87,7 @@ const Presentation presentation[]{
     {"game", "ai_difficulty", gameplay_section, L"AI difficulty", "Auto per event, or 1 (easy) to 5 (hard)"},
     {"game", "enable_unused_cars", gameplay_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "enable_online_prize_cars", gameplay_section, L"Online prize cars", "Unlock 9 Xbox Live prize cars in their retail shops"},
+    {"game", "enable_online_upgrade_parts", gameplay_section, L"Online upgrade parts", "Rebalance 7 Xbox Live parts into Career Races with clearer names and descriptions"},
     {"game", "quick_race_retry", gameplay_section, L"Quick retry", "Retry offline races from results"},
     {"game", "custom_single_race_opponents", gameplay_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "driving_camera_orbit", gameplay_section, L"Camera orbit", "Look around with the right stick"},

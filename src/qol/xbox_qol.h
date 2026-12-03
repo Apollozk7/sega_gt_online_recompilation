@@ -11,6 +11,7 @@
 #include <vector>
 
 struct SDL_Renderer;
+class XboxVirtualMemory;
 
 struct XboxQolComparison
 {
@@ -56,6 +57,9 @@ public:
 
     // Guest observer entry points (emulation thread).
     void observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log);
+
+    // Patch or restore Parts Shop / Garage tier names and descriptions in the Xbox UTF-16 message table (0x0045b6a8).
+    void sync_online_upgrade_parts_messages(Cpu& c, XboxVirtualMemory& memory, unsigned console_language, std::ostream& log);
 
     // Called from D3DDevice_SetTransform(WORLD) in xbox_platform.cpp to rotate the
     // showroom turntable assembly (car, platform, railing/fence, signs, reflection, shadow)
@@ -131,6 +135,7 @@ private:
         bool garage_sort = false;
         bool remember_menus = false;
         bool custom_single_race_opponents = false;
+        bool enable_online_upgrade_parts = true;
     };
 
     struct CustomRaceSlot
@@ -229,6 +234,21 @@ private:
     uint32_t custom_single_race_slot1_car_sel = 0;
     std::array<CustomRaceSlot, 6> custom_single_race_slots{};
 
+    // Online upgrade parts campaign rebalance & clearer names/descriptions state (emulation thread).
+    struct PatchedMessageSlot
+    {
+        uint32_t id = 0;
+        uint32_t orig_ptr = 0;
+        uint32_t patched_ptr = 0;
+    };
+    uint32_t online_parts_msg_table = 0;
+    uint32_t online_parts_msg_pool = 0;
+    unsigned online_parts_msg_lang = 0;
+    bool online_parts_msg_applied = false;
+    std::vector<PatchedMessageSlot> online_parts_msg_slots;
+    bool online_parts_mask_overridden = false;
+    uint32_t online_parts_saved_mask = 0;
+
     void ensure_maker_table(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
     void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
@@ -236,6 +256,8 @@ private:
     void update_showroom_camera(Cpu& c);
     void update_showroom_comparison(Cpu& c, uint32_t shop_obj);
     void observe_custom_single_race(Cpu& c, std::ostream& log);
+    void observe_online_upgrade_parts(Cpu& c, std::ostream& log);
+    void apply_online_upgrade_parts_message_pointers(Cpu& c, bool enable);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
     void refresh_overlay_locked(uint64_t now_ms);
 };
