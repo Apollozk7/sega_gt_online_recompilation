@@ -145,11 +145,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             cpu.stop(cpu.eip, "Native material differs from current Xbox combiner state");
     }
     const auto& stage = combiners[0];
-    if (fixed && points && !material.diffuse) cpu.stop(cpu.eip, "Xbox textured fixed-function points");
+    if (fixed && points && !material.single && !material.repeat_diffuse && !material.texture_then_diffuse)
+        cpu.stop(cpu.eip, "Xbox textured fixed-function points");
     const unsigned first_reflection = material.slots.first_reflection;
     const bool radial_fog = fixed && fog_enabled && final_abcd == 0x130e0300 && fog_mode == 0x2601 && fog_coordinate == 1;
+    const bool valid_final_abcd = radial_fog ||
+        (material.point_sprite ? (final_abcd == 0xcu || final_abcd == 0xeu) : final_abcd == (material.four_tap ? 0xcu : 0xeu));
     if ((!material.single && !material.repeat_diffuse && !material.texture_then_diffuse && !material.preview_color && !material.negative_filter && !material.print_filter && !material.edge_filter && !material.glare_extract && !material.glare_sum && !material.reflections && !material.texture_mix && !material.four_tap && !material.projector) ||
-        (!radial_fog && final_abcd != ((material.four_tap || material.point_sprite) ? 0xcu : 0xeu)) || final_efg != 0x1c80)
+        !valid_final_abcd || final_efg != 0x1c80)
     {
         log << "Xbox combiner " << std::hex << combiner_control << ", shader stages " << shader_stages
             << ", final " << final_abcd << '/' << final_efg << ", fog " << fog_enabled << '/' << fog_mode
@@ -728,7 +731,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         constants.lighting_options = {};
         constants.stream.enabled = {};
     }
-    const bool transform_uv = fixed && !material.diffuse && !material.reflections && !planar_base && !material.projector_only && unit.matrix_enabled;
+    const bool transform_uv = fixed && !points && !material.diffuse && !material.reflections && !planar_base && !material.projector_only && unit.matrix_enabled;
     const StaticExpandedDrawEntry* static_expanded_entry = nullptr;
     if (deferred_indexed || deferred_array)
     {
