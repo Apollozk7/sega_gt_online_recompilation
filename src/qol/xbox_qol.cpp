@@ -1305,7 +1305,8 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
 
     // 10. Quick Battle Single Race custom opponents handpicker (Issue #18).
     if (c.eip == 0x376c0 || c.eip == 0x880b8 || c.eip == 0x895dd || c.eip == 0x8b5d1 ||
-        c.eip == 0x8b631 || c.eip == 0x8b6c6 || c.eip == 0x8cd60 || c.eip == 0x8d120 || c.eip == 0x9b0b0)
+        c.eip == 0x8b631 || c.eip == 0x8b6c6 || c.eip == 0x8cd60 || c.eip == 0x8d120 ||
+        c.eip == 0x8d4c5 || c.eip == 0x8d6eb || c.eip == 0x8e6fa)
     {
         observe_custom_single_race(c, log);
         return;
@@ -1320,6 +1321,20 @@ void XboxQol::observe_custom_single_race(Cpu& c, std::ostream& log)
         enabled = settings.custom_single_race_opponents;
     }
 
+    // Unload the companion 6-car picker UI pack (0xfc) whenever Quick Battle unloads Single Race's 0xfb pack.
+    if (c.eip == 0x8d4c5 || c.eip == 0x8e6fa)
+    {
+        if (custom_single_race_fc_loaded)
+        {
+            custom_single_race_fc_loaded = false;
+            c.r[1] = 0x5241c0u;
+            c.push32(0xfcu);
+            c.push32(c.eip);
+            c.eip = 0x9b0d0u;
+        }
+        return;
+    }
+
     // Only active inside Quick Battle (top-level mode 6).
     if (c.rd32(0x5235bcu) != 6u)
     {
@@ -1328,11 +1343,18 @@ void XboxQol::observe_custom_single_race(Cpu& c, std::ostream& log)
         return;
     }
 
-    // Swap Single Race 1-car UI pack (0xfb) to the 6-car picker pack (0xfc) on entry.
-    if (c.eip == 0x9b0b0)
+    // Right after Single Race loads its own UI pack (0xfb, needed for the Difficulty selector text),
+    // also load the 6-car picker pack (0xfc) so both screens have all of their sprites.
+    if (c.eip == 0x8d6eb)
     {
-        if (enabled && c.rd32(c.r[4]) == 0x8d6ebu && c.rd32(c.r[4] + 4u) == 0xfbu)
-            c.wr32(c.r[4] + 4u, 0xfcu);
+        if (enabled && !custom_single_race_fc_loaded)
+        {
+            custom_single_race_fc_loaded = true;
+            c.r[1] = 0x5241c0u;
+            c.push32(0xfcu);
+            c.push32(0x8d6ebu);
+            c.eip = 0x9b0b0u;
+        }
         return;
     }
 
@@ -1366,7 +1388,6 @@ void XboxQol::observe_custom_single_race(Cpu& c, std::ostream& log)
                     custom_single_race_active = true;
                     custom_single_race_slot1_car_sel = 0;
                     custom_single_race_slots = {};
-                    c.wr32(ctrl + 0x2cu, 5u);
                     c.wr32(ctrl + 0x30u, 6u);
                     c.wr32(ctrl + 0x34u, 0u);
                     c.wr32(0x523274u, 6u);

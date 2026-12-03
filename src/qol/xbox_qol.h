@@ -225,6 +225,7 @@ private:
 
     // Quick Battle Single Race custom opponents state (emulation thread).
     bool custom_single_race_active = false;
+    bool custom_single_race_fc_loaded = false;
     uint32_t custom_single_race_slot1_car_sel = 0;
     std::array<CustomRaceSlot, 6> custom_single_race_slots{};
 
