@@ -764,6 +764,7 @@ class XboxGraphics
     uint64_t filtered_scene_revision = 0;
     uint64_t filtered_scene_frame = 0;
     unsigned filtered_scene_width = 0, filtered_scene_height = 0;
+    bool filtered_scene_dof = false;
     static bool is_course_scene(uint32_t scene) { return scene >= 3u && scene <= 5u; }
     std::map<std::array<uint32_t, 3>, SDL_GPUTexture*> feedback_copies;
     struct SceneFilter
@@ -1090,6 +1091,16 @@ class XboxGraphics
     void render_headlight_shadow_maps(SDL_GPUTexture* source);
     float ao_radius = 1, ao_intensity = 1;
     SceneFilter scene_depth, camera_velocity, race_velocity, motion_tiles, motion_neighbors, camera_blur;
+    SceneFilter dof_prefilter, dof_dilate_h, dof_dilate_v, dof_bokeh, dof_postfilter, dof_composite;
+    SDL_GPUTexture* dof_near_pre = nullptr, *dof_near_bokeh = nullptr, *dof_near_smooth = nullptr;
+    struct DofState
+    {
+        bool active = false;
+        float near_focus = 0.f;
+        float far_focus = 0.f;
+    };
+    DofState pending_dof{};
+    bool modern_dof_applied = false;
     SDL_GPUComputePipeline* motion_tile_compute = nullptr;
     std::array<SDL_GPUTexture*, 3> filter_color_pool{};
     unsigned filter_color_pool_w = 0, filter_color_pool_h = 0;
@@ -1109,10 +1120,15 @@ class XboxGraphics
     bool exposure_cut_pending = false;
     bool use_exposure;
     void meter_scene(SDL_GPUTexture* source, unsigned width, unsigned height, bool extended_srgb);
-    bool use_fxaa, use_tonemap, use_cas, use_bloom, use_motion_blur;
+    bool use_fxaa, use_tonemap, use_cas, use_bloom, use_motion_blur, use_dof;
     int last_verified_filters = -1, last_anisotropic_sample = -1;
     bool verified_race_anisotropy = false;
     SDL_GPUTexture* filter_scene(SDL_GPUTexture* source, unsigned width, unsigned height, std::ostream& log);
+    SDL_GPUTexture* apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,
+                                         const std::array<float, 4>& depth_proj,
+                                         const std::array<float, 4>& jitter_uv,
+                                         unsigned width, unsigned height,
+                                         SDL_GPUTexture* out_target);
     SDL_GPUTexture* apply_fidelityfx_ssr(SDL_GPUTexture* input, SDL_GPUTexture* source, SDL_GPUTexture* depth,
                                          const std::array<float, 4>& depth_proj,
                                          unsigned ssr_w, unsigned ssr_h, unsigned out_w, unsigned out_h,
@@ -1686,7 +1702,7 @@ public:
           render_scale(sgt::host::renderer_resolution_multiplier(host)),
           anisotropic_filtering(sgt::host::renderer_anisotropic_filtering(host)), use_mirror(sgt::host::renderer_graphics_upgrades(host)),
           use_exposure(sgt::host::renderer_auto_exposure(host)), use_fxaa(sgt::host::renderer_fxaa(host)), use_tonemap(sgt::host::renderer_gt7_tonemapping(host)),
-          use_cas(sgt::host::renderer_cas(host)), use_bloom(sgt::host::renderer_bloom(host)), use_motion_blur(sgt::host::renderer_motion_blur(host)),
+          use_cas(sgt::host::renderer_cas(host)), use_bloom(sgt::host::renderer_bloom(host)), use_motion_blur(sgt::host::renderer_motion_blur(host)), use_dof(sgt::host::renderer_depth_of_field(host)),
           mirror_scale(unsigned(SDL_GetNumberProperty(SDL_GetRendererProperties(host), "sgt.mirror_resolution_multiplier", 1)))
     {
         update_hdr_display();

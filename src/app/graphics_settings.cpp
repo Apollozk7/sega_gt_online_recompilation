@@ -147,6 +147,7 @@ constexpr GraphicsFlag graphics_flags[]{
 
     {"fidelityfx_cas", &GraphicsSettings::fidelityfx_cas},
     {"motion_blur", &GraphicsSettings::motion_blur},
+    {"depth_of_field", &GraphicsSettings::depth_of_field},
     {"vsync", &GraphicsSettings::vsync},
     {"hdr", &GraphicsSettings::hdr},
     {"anisotropic_filtering", &GraphicsSettings::anisotropic_filtering},
@@ -605,7 +606,7 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             std::puts("Settings: backend, HDR, resolution, temporal upscalers and frame generation apply after restarting the game.");
         if (next.fxaa != previous.fxaa || next.anisotropic_filtering != previous.anisotropic_filtering ||
             next.gran_turismo_7_tonemapping != previous.gran_turismo_7_tonemapping ||
-            next.motion_blur != previous.motion_blur || next.pbr != previous.pbr ||
+            next.motion_blur != previous.motion_blur || next.depth_of_field != previous.depth_of_field || next.pbr != previous.pbr ||
             next.gtao != previous.gtao || next.shadows != previous.shadows ||
             next.ssr != previous.ssr || next.track_lighting != previous.track_lighting ||
             next.headlight_illumination != previous.headlight_illumination ||
@@ -620,6 +621,7 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 !SDL_SetBooleanProperty(props, "sgt.anisotropic_filtering", next.anisotropic_filtering) ||
                 !SDL_SetBooleanProperty(props, "sgt.gran_turismo_7_tonemapping", next.gran_turismo_7_tonemapping) ||
                 !SDL_SetBooleanProperty(props, "sgt.motion_blur", next.motion_blur) ||
+                !SDL_SetBooleanProperty(props, "sgt.depth_of_field", next.depth_of_field) ||
                 !apply_lighting_switches(renderer, next))
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: effect switches updated without rebuilding GPU resources.");
@@ -1351,6 +1353,7 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
     }
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.fxaa", fxaa);
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.motion_blur", motion_blur);
+    SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.depth_of_field", depth_of_field);
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.window_mode", window_mode.c_str());
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.dlss.enabled", dlss_enabled);
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.upscaler", upscaler.c_str());
@@ -1599,6 +1602,12 @@ bool renderer_motion_blur(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.motion_blur", true);
+}
+
+bool renderer_depth_of_field(SDL_Renderer* renderer)
+{
+    return renderer_graphics_upgrades(renderer) &&
+           SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.depth_of_field", true);
 }
 
 unsigned renderer_ai_skill(SDL_Renderer* renderer, unsigned event_skill)

@@ -26,6 +26,10 @@ float2 depthBytes(int2 pixel, int2 dimensions)
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0, float4 colorUV : TEXCOORD1) : SV_Target0
 {
+    if (factor[0].z > 0.5)
+    {
+        return float4(sharp.SampleLevel(sharpSampler, colorUV.zw, 0).rgb, 0);
+    }
     uint w, h;
     depth.GetDimensions(w, h);
     int2 dims = int2(w, h);

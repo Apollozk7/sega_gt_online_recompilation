@@ -234,6 +234,8 @@ struct XboxInterpFilterOp
     std::array<float, 4> key_light{};
     SDL_Rect frame_mirror_view{};
     bool exposure_cut = false;
+    bool dof_active = false;
+    float dof_near_focus = 0.f, dof_far_focus = 0.f;
     uint32_t shadow_caster_count = 0;
     SDL_GPUTexture* shadow_casters_target = nullptr;
 };

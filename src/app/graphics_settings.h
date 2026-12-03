@@ -97,6 +97,7 @@ struct GraphicsSettings
     bool hdr = true;
     bool fxaa = false;
     bool motion_blur = true;
+    bool depth_of_field = true;
     bool dlss_enabled = true;
     std::string dlss_mode = "quality";
     std::string upscaler = "fsr";
@@ -141,6 +142,7 @@ float renderer_camera_aspect(SDL_Renderer*);
 bool renderer_hdr(SDL_Renderer*);
 bool renderer_fxaa(SDL_Renderer*);
 bool renderer_motion_blur(SDL_Renderer*);
+bool renderer_depth_of_field(SDL_Renderer*);
 bool renderer_shadows(SDL_Renderer*);
 bool renderer_ssr(SDL_Renderer*);
 bool renderer_ssgi(SDL_Renderer*);

@@ -1042,6 +1042,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool& bloom;
         bool& exposure;
         bool& motion_blur;
+        bool& dof;
         bool& ssr;
         bool& ssgi;
         bool& shafts;
@@ -1062,7 +1063,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool presented = false;
         std::string error;
     } frame{renderer, scanout_blanked ? nullptr : display_textures[slot], frame_stats, sgt::host::FrameStats::cpu_time(),
-            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
+            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_dof, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
     if (!scanout_blanked && surfaces[slot] &&
         (presented_frame_count == 60 || presented_frame_count == 180 || presented_frame_count == 360))
     {
@@ -1138,6 +1139,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             f.tonemap = sgt::host::renderer_gt7_tonemapping(f.renderer);
             f.cas = sgt::host::renderer_cas(f.renderer);
             f.motion_blur = sgt::host::renderer_motion_blur(f.renderer);
+            f.dof = sgt::host::renderer_depth_of_field(f.renderer);
             f.bloom = sgt::host::renderer_bloom(f.renderer);
             f.exposure = sgt::host::renderer_auto_exposure(f.renderer);
             const auto limit = sgt::host::renderer_race_frame_limit(f.renderer);
@@ -1505,6 +1507,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         ++strip_index_generation;
     }
     frame_mirror_view = {};
+    pending_dof = {};
+    modern_dof_applied = false;
     cached_color_target = nullptr;
     cached_color_target_depth_ready = false;
     baseline_source = baseline_depth = nullptr;
@@ -1778,12 +1782,15 @@ XboxGraphics::~XboxGraphics()
     if (ssr_surface_target) SDL_ReleaseGPUTexture(device, ssr_surface_target);
     if (scene_velocity) SDL_ReleaseGPUTexture(device, scene_velocity);
     if (ao_bent) SDL_ReleaseGPUTexture(device, ao_bent);
+    if (dof_near_pre) SDL_ReleaseGPUTexture(device, dof_near_pre);
+    if (dof_near_bokeh) SDL_ReleaseGPUTexture(device, dof_near_bokeh);
+    if (dof_near_smooth) SDL_ReleaseGPUTexture(device, dof_near_smooth);
     if (motion_tile_compute) SDL_ReleaseGPUComputePipeline(device, motion_tile_compute);
     for (auto* texture : filter_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : pre_dlss_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_down) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_up) if (texture) SDL_ReleaseGPUTexture(device, texture);
-    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal, &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
+    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal, &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_postfilter, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
     {
         if (filter->output) SDL_ReleaseGPUTexture(device, filter->output);
         if (filter->pipeline) SDL_ReleaseGPUGraphicsPipeline(device, filter->pipeline);

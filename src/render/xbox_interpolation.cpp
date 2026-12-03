@@ -1046,6 +1046,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             g.use_tonemap = sgt::host::renderer_gt7_tonemapping(g.renderer);
             g.use_cas = sgt::host::renderer_cas(g.renderer);
             g.use_motion_blur = sgt::host::renderer_motion_blur(g.renderer);
+            g.use_dof = sgt::host::renderer_depth_of_field(g.renderer);
             g.use_bloom = sgt::host::renderer_bloom(g.renderer);
             g.use_exposure = sgt::host::renderer_auto_exposure(g.renderer);
             g.update_interpolation_policy(true, &f.log);
@@ -3115,7 +3116,9 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             shadow_casters_target = r_src;
             if (op.exposure_cut)
                 exposure_cut_pending = true;
+            pending_dof = {op.dof_active, op.dof_near_focus, op.dof_far_focus};
             filter_scene(r_src, op.width, op.height, log);
+            pending_dof = {};
             active_filtered_source = op.source;
             if (filter_dlss)
             {
@@ -3171,7 +3174,18 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
             SDL_BindGPUFragmentSamplers(pass, 0, qs.data(), scount);
             if (op.fragment_bytes)
-                SDL_PushGPUFragmentUniformData(cmd, 0, op.fragment_data.data(), op.fragment_bytes);
+            {
+                if (op.focus && op.fragment_bytes >= 3 * sizeof(float))
+                {
+                    auto frag_data = op.fragment_data;
+                    frag_data[2] = (op.sharp_is_filtered && modern_dof_applied) ? 1.f : 0.f;
+                    SDL_PushGPUFragmentUniformData(cmd, 0, frag_data.data(), op.fragment_bytes);
+                }
+                else
+                {
+                    SDL_PushGPUFragmentUniformData(cmd, 0, op.fragment_data.data(), op.fragment_bytes);
+                }
+            }
             for (uint32_t q = 0; q < op.quad_count; ++q)
             {
                 const auto& qdata = rec.quads[op.quad_first + q];

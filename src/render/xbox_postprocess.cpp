@@ -449,6 +449,151 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
     return blurred;
 }
 
+SDL_GPUTexture* XboxGraphics::apply_depth_of_field(SDL_GPUTexture* input, SDL_GPUTexture* depth,
+                                                   const std::array<float, 4>& depth_proj,
+                                                   const std::array<float, 4>& jitter_uv,
+                                                   unsigned width, unsigned height,
+                                                   SDL_GPUTexture* out_target)
+{
+    const auto ensure_pipeline = [&](SceneFilter& filter, const char* name, SDL_GPUTextureFormat fmt,
+                                     unsigned samplers, unsigned num_targets)
+    {
+        if (filter.pipeline) return;
+        filter.pipeline = take_prewarmed_graphics(filter_pipeline_key(name, fmt, num_targets));
+        if (filter.pipeline) return;
+        auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
+        auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1);
+        SDL_GPUColorTargetDescription colors[2]{};
+        colors[0].format = fmt;
+        colors[1].format = fmt;
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        info.vertex_shader = vs.get();
+        info.fragment_shader = fs.get();
+        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.target_info.color_target_descriptions = colors;
+        info.target_info.num_color_targets = num_targets;
+        filter.pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+        if (!filter.pipeline) throw std::runtime_error(SDL_GetError());
+    };
+    const auto ensure_tex = [&](SDL_GPUTexture*& tex, unsigned& cur_w, unsigned& cur_h,
+                                unsigned w, unsigned h, SDL_GPUTextureFormat fmt)
+    {
+        if (tex && cur_w == w && cur_h == h) return;
+        if (tex) SDL_ReleaseGPUTexture(device, tex);
+        SDL_GPUTextureCreateInfo desc{};
+        desc.type = SDL_GPU_TEXTURETYPE_2D;
+        desc.format = fmt;
+        desc.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        desc.width = cur_w = w;
+        desc.height = cur_h = h;
+        desc.layer_count_or_depth = desc.num_levels = 1;
+        tex = SDL_CreateGPUTexture(device, &desc);
+        if (!tex) throw std::runtime_error(SDL_GetError());
+    };
+
+    const unsigned half_w = (std::max)(1u, (width + 1u) / 2u);
+    const unsigned half_h = (std::max)(1u, (height + 1u) / 2u);
+    const unsigned quart_w = (std::max)(1u, (half_w + 1u) / 2u);
+    const unsigned quart_h = (std::max)(1u, (half_h + 1u) / 2u);
+
+    ensure_pipeline(dof_prefilter, "dof_prefilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
+    ensure_pipeline(dof_dilate_h, "dof_dilate", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2, 1);
+    ensure_pipeline(dof_bokeh, "dof_bokeh", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3, 2);
+    ensure_pipeline(dof_postfilter, "dof_postfilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 2);
+    ensure_pipeline(dof_composite, "dof_composite", rgba_target_format, 4, 1);
+
+    unsigned dummy_w = dof_prefilter.width, dummy_h = dof_prefilter.height;
+    ensure_tex(dof_prefilter.output, dof_prefilter.width, dof_prefilter.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    ensure_tex(dof_near_pre, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+
+    ensure_tex(dof_dilate_h.output, dof_dilate_h.width, dof_dilate_h.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
+    ensure_tex(dof_dilate_v.output, dof_dilate_v.width, dof_dilate_v.height, quart_w, quart_h, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT);
+
+    dummy_w = dof_bokeh.width; dummy_h = dof_bokeh.height;
+    ensure_tex(dof_bokeh.output, dof_bokeh.width, dof_bokeh.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    ensure_tex(dof_near_bokeh, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+
+    dummy_w = dof_postfilter.width; dummy_h = dof_postfilter.height;
+    ensure_tex(dof_postfilter.output, dof_postfilter.width, dof_postfilter.height, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    ensure_tex(dof_near_smooth, dummy_w, dummy_h, half_w, half_h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+
+    const float near_m = (std::max)(pending_dof.near_focus, 0.1f);
+    const float far_m = (std::max)(pending_dof.far_focus, near_m + 0.5f);
+    const float inv_near = 1.f / near_m;
+    const float inv_far = 1.f / far_m;
+    const float inv_focus = 0.5f * (inv_near + inv_far);
+    const float inv_range = (std::max)(0.5f * (inv_near - inv_far), 1e-5f);
+    const float max_half_radius = std::clamp(float(half_h) * 0.015f, 4.f, 16.f);
+
+    struct DofUniforms
+    {
+        std::array<float, 4> dimensions;
+        std::array<float, 4> focus_params;
+        std::array<float, 4> projection;
+        std::array<float, 4> jitter_and_dir;
+    };
+    DofUniforms cb{};
+    cb.dimensions = {float(width), float(height), float(half_w), float(half_h)};
+    cb.focus_params = {inv_focus, inv_range, max_half_radius, float(half_h) / float(half_w)};
+    cb.projection = depth_proj;
+    cb.jitter_and_dir = {jitter_uv[0], jitter_uv[1], 0.f, 0.f};
+
+    auto* cmd = draw_commands();
+    const auto run_pass = [&](SDL_GPUGraphicsPipeline* pipe, SDL_GPUTexture* t0, SDL_GPUTexture* t1,
+                              const SDL_GPUTextureSamplerBinding* bindings, unsigned binding_count,
+                              const DofUniforms& uniforms)
+    {
+        SDL_GPUColorTargetInfo targets[2]{};
+        targets[0].texture = t0;
+        targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
+        targets[0].store_op = SDL_GPU_STOREOP_STORE;
+        targets[1].texture = t1;
+        targets[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
+        targets[1].store_op = SDL_GPU_STOREOP_STORE;
+        auto* pass = SDL_BeginGPURenderPass(cmd, targets, t1 ? 2u : 1u, nullptr);
+        if (!pass)
+        {
+            const std::string error = SDL_GetError();
+            cancel_draws();
+            throw std::runtime_error(error);
+        }
+        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        SDL_BindGPUFragmentSamplers(pass, 0, bindings, binding_count);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+    };
+
+    // 1. Half-res CoC-weighted prefilter separating far and near fields cleanly.
+    const SDL_GPUTextureSamplerBinding prefilter_inputs[]{{input, screen_sampler}, {depth, point_sampler()}};
+    run_pass(dof_prefilter.pipeline, dof_prefilter.output, dof_near_pre, prefilter_inputs, 2, cb);
+
+    // 2. Separable quarter-res near/far CoC dilation so foreground bokeh bleeds softly over sharp edges.
+    DofUniforms dilate_h_cb = cb;
+    dilate_h_cb.jitter_and_dir = {0.f, 0.f, 1.f / float(quart_w), 0.f};
+    const SDL_GPUTextureSamplerBinding dilate_h_inputs[]{{dof_near_pre, screen_sampler}, {dof_prefilter.output, screen_sampler}};
+    run_pass(dof_dilate_h.pipeline, dof_dilate_h.output, nullptr, dilate_h_inputs, 2, dilate_h_cb);
+
+    DofUniforms dilate_v_cb = cb;
+    dilate_v_cb.jitter_and_dir = {1.f, 0.f, 0.f, 1.f / float(quart_h)};
+    const SDL_GPUTextureSamplerBinding dilate_v_inputs[]{{dof_dilate_h.output, screen_sampler}, {dof_dilate_h.output, screen_sampler}};
+    run_pass(dof_dilate_h.pipeline, dof_dilate_v.output, nullptr, dilate_v_inputs, 2, dilate_v_cb);
+
+    // 3. Half-res 61-tap concentric circular bokeh gather for separated far and near fields.
+    const SDL_GPUTextureSamplerBinding bokeh_inputs[]{{dof_prefilter.output, screen_sampler}, {dof_near_pre, screen_sampler}, {dof_dilate_v.output, screen_sampler}};
+    run_pass(dof_bokeh.pipeline, dof_bokeh.output, dof_near_bokeh, bokeh_inputs, 3, cb);
+
+    // 4. Half-res 3x3 tent post-filter to smooth sampling while keeping circular bokeh discs crisp.
+    const SDL_GPUTextureSamplerBinding post_inputs[]{{dof_bokeh.output, screen_sampler}, {dof_near_bokeh, screen_sampler}};
+    run_pass(dof_postfilter.pipeline, dof_postfilter.output, dof_near_smooth, post_inputs, 2, cb);
+
+    // 5. Full-res depth-aware composite merging sharp scene with smooth far and near bokeh.
+    const SDL_GPUTextureSamplerBinding comp_inputs[]{{input, point_sampler()}, {depth, point_sampler()}, {dof_postfilter.output, screen_sampler}, {dof_near_smooth, screen_sampler}};
+    run_pass(dof_composite.pipeline, out_target, nullptr, comp_inputs, 4, cb);
+
+    return out_target;
+}
+
 // Ensure persistent GPU resources exist for the Stage Lighting + Live Sky IBL buffer.
 // Layout matches `shaders/xbox_stage_ibl.hlsli` (8 x float4 = 128 bytes):
 //   [0..3] updated on GPU by `xbox_sky_ibl.comp.hlsl` (skyZenith, skyHorizon, skySunDir, skyGround)
@@ -951,6 +1096,7 @@ void XboxGraphics::start_pipeline_warmup()
     const bool enable_cas = use_cas;
     const bool enable_fxaa = use_fxaa;
     const bool enable_blur = use_motion_blur;
+    const bool enable_dof = use_dof;
     const bool enable_temporal = use_mirror && temporal_provider != "off";
 
     auto jobs = std::make_shared<std::vector<std::function<void()>>>();
@@ -1270,6 +1416,14 @@ void XboxGraphics::start_pipeline_warmup()
         add_compute("motion_tile", mt);
         add_filter("motion_neighbor", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 1);
         add_filter("xbox_camera_blur", color_fmt, 5);
+    }
+    if (enable_dof)
+    {
+        add_filter("dof_prefilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 0, 2);
+        add_filter("dof_dilate", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2);
+        add_filter("dof_bokeh", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3, 0, 2);
+        add_filter("dof_postfilter", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 2, 0, 2);
+        add_filter("dof_composite", color_fmt, 4);
     }
     if (enable_blur || enable_gtao || enable_ssgi)
         add_filter("xbox_camera_velocity", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 1);
@@ -3662,15 +3816,25 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         fop.frame_mirror_view = frame_mirror_view;
         fop.exposure_cut = exposure_cut_pending;
         exposure_cut_pending = false;
+        fop.dof_active = pending_dof.active;
+        fop.dof_near_focus = pending_dof.near_focus;
+        fop.dof_far_focus = pending_dof.far_focus;
         fop.shadow_caster_count = uint32_t(interp.current->shadow_casters.size());
         fop.shadow_casters_target = shadow_casters_target;
         record_interp_filter(fop);
         return source;
     }
+    const auto depth_image_probe = scene_depths.find(source);
+    const bool do_dof = use_dof && pending_dof.active && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture;
     if (filtered_scene_output && filtered_scene_source == source &&
         filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
-        filtered_scene_width == width && filtered_scene_height == height)
+        filtered_scene_width == width && filtered_scene_height == height &&
+        filtered_scene_dof == do_dof)
+    {
+        modern_dof_applied = filtered_scene_dof;
         return filtered_scene_output;
+    }
+    modern_dof_applied = false;
     const unsigned orig_w = width, orig_h = height;
     const int selection = int(use_fxaa) | (int(use_cas) << 1) | (int(use_tonemap) << 2) | (int(use_bloom) << 3) | (int(use_exposure) << 4);
     if (selection != last_verified_filters && check_geometry)
@@ -3826,7 +3990,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const bool do_fg = sgt::host::frame_generation::active() && orig_w >= 640 && orig_h >= 480 && !fg_prepared_frame &&
         depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
-    if (!reconstruct && !do_fg && !selection && !shafts && !check_depth && !blur && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
+    if (!reconstruct && !do_fg && !selection && !shafts && !check_depth && !blur && !do_dof && !ao && !shadows_ready && !headlights_ready && !indirect && !resolve_ssr) return source;
     const bool render_csm_for_shafts = !shadows_ready && shafts && depth_image != scene_depths.end();
     frame_shadows = {};
     if (shadows_ready || render_csm_for_shafts)
@@ -4014,6 +4178,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&motion_tiles, blur, "motion_tile", {}, tiles_w, tiles_h},
         {&motion_neighbors, blur, "motion_neighbor", {}, tiles_w, tiles_h},
         {&camera_blur, blur, "xbox_camera_blur", {}, width, height, 5},
+        {&dof_composite, do_dof, "dof_composite", {}, width, height, 4},
         {&percentile, use_exposure, "exposure_percentile", {}, 1, 1, 0, 1},
         {&adapt, use_exposure, "exposure_adapt", {dt, float(history), exposure_min, exposure_max}, 1, 1, 2},
         // When GT7 tonemapping is active, fuse exposure + bloom composite directly into gt7_output
@@ -4038,6 +4203,19 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             input = apply_fidelityfx_ssr(input, source, depth_image->second.texture, depth_image->second.projection,
                                          ssr_w, ssr_h, w, h, ssr_out, parked, ssr_pbr_ready, resolve_baseline,
                                          has_scene_velocity, frame_mirror_rect, log, ssr_cp);
+            continue;
+        }
+        if (filter == &dof_composite)
+        {
+            const std::array<float, 4> dof_jitter = (reconstructed && temporal && temporal->active())
+                ? std::array<float, 4>{current_jitter[0] / float(temporal->render_width()),
+                                       current_jitter[1] / float(temporal->render_height()), 0.f, 0.f}
+                : std::array<float, 4>{};
+            auto* dof_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
+            input = apply_depth_of_field(input, depth_image->second.texture, depth_image->second.projection,
+                                         dof_jitter, w, h, dof_out);
+            modern_dof_applied = true;
+            mark_pass("dof");
             continue;
         }
         if (filter == &motion_tiles)
@@ -5341,6 +5519,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     filtered_scene_frame = guest_frame;
     filtered_scene_width = orig_w;
     filtered_scene_height = orig_h;
+    filtered_scene_dof = modern_dof_applied;
     return input;
 }
 

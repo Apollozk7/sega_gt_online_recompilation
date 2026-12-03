@@ -235,8 +235,22 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
     std::memcpy(quad.scale_bias.data(), vertex_constants[0].data(), 8);
     std::memcpy(quad.scale_bias.data() + 2, vertex_constants[1].data(), 8);
     auto* scene = focus ? unit.texture : filter_scene(unit.texture, unit.width, unit.height, log);
+    if (focus)
+    {
+        pending_dof = {};
+        if (const uint32_t pe = cpu.rd32(0x2bfcf0); pe)
+        {
+            const float near_m = cpu.rdf32(pe + 0x40);
+            const float far_m = cpu.rdf32(pe + 0x44);
+            if (std::isfinite(near_m) && std::isfinite(far_m) && near_m > 0.f && far_m > near_m)
+            {
+                pending_dof = {true, near_m, far_m};
+            }
+        }
+    }
     auto* sharp_scene = focus ? filter_scene(texture_units[2].texture, texture_units[2].width, texture_units[2].height, log)
                               : texture_units[2].texture;
+    if (focus) pending_dof = {};
     // UV normalization uses Xbox coordinates, but the PAL display filter operates on the rendered image.
     const auto source_scale = target_scale(unit.texture);
     const float settings[] = {quad.target[2] / source_scale, quad.target[3] / source_scale, (stage.factor0 >> 24) / 255.f, specular ? 1.f : 0.f};
@@ -262,6 +276,7 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
                 const auto c = combiners[i].factor0;
                 factors[i] = {(c & 255) / 255.f, (c >> 24) / 255.f, 0, 0};
             }
+            factors[0][2] = modern_dof_applied ? 1.f : 0.f;
             factors[3][2] = float(1u << (combiners[3].rgb_outputs >> 16));
             factors[4][2] = display_reversed_depth() ? 1.f : 0.f;
             float w_buffer_k = 0.f;
@@ -361,6 +376,7 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
             const auto c = combiners[i].factor0;
             factors[i] = {(c & 255) / 255.f, (c >> 24) / 255.f, 0, 0};
         }
+        factors[0][2] = modern_dof_applied ? 1.f : 0.f;
         factors[3][2] = float(1u << (combiners[3].rgb_outputs >> 16));
         factors[4][2] = display_reversed_depth() ? 1.f : 0.f;
         // 0x17e510 computes DoF focus depths in linear W-buffer space (dist - near) / (far - near)
