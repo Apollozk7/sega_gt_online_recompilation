@@ -252,7 +252,7 @@ jobs:
 
   build-linux:
     needs: prepare
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -262,21 +262,17 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends software-properties-common
-          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
-          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-13 g++-13 ninja-build pkg-config curl unzip \
-            python3 python3-pip \
+            build-essential ninja-build pkg-config curl unzip \
+            python3 python3-capstone \
             libfreetype-dev zlib1g-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
             libwayland-dev libxkbcommon-dev wayland-protocols \
             libegl-dev libgl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev
-          python3 -m pip install --upgrade pip
-          python3 -m pip install capstone
           cmake --version
-          g++-13 --version
+          g++ --version
+          python3 -c "import capstone; print('capstone', capstone.__version__)"
 
       - name: Cache glslangValidator 16.6.0 (Linux)
         id: cache-glslang-linux
@@ -337,7 +333,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .local/SDL3-3.4.16-linux
-          key: sdl3-3.4.16-linux-ubuntu2204-gcc13-${{ hashFiles('tools/build-sdl-linux.sh', 'tools/patch_sdl_*.py') }}
+          key: sdl3-3.4.16-linux-ubuntu2404-${{ hashFiles('tools/build-sdl-linux.sh', 'tools/patch_sdl_*.py') }}
 
       - name: Build patched Linux SDL3 (on cache miss)
         if: steps.cache-sdl-linux.outputs.cache-hit != 'true'
@@ -345,7 +341,7 @@ jobs:
         run: |
           set -euo pipefail
           sed -i 's/\r$//' tools/build-sdl-linux.sh
-          CC=gcc-13 CXX=g++-13 bash tools/build-sdl-linux.sh
+          bash tools/build-sdl-linux.sh
 
       - name: Configure and build Release Linux standalone binary
         shell: bash
@@ -353,7 +349,7 @@ jobs:
           set -euo pipefail
           LAUNCHER_DIR="$(realpath .local/ci-inputs/unpacked/launcher)"
           X86_DIR="$(realpath .local/ci-inputs/unpacked/tools/x86)"
-          CC=gcc-13 CXX=g++-13 cmake -S . -B .local/build-ci-linux -G Ninja \
+          cmake -S . -B .local/build-ci-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSGT_PUBLISH=OFF \
             -DSGT_VERSION="${{ needs.prepare.outputs.version }}" \

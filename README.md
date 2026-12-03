@@ -10,10 +10,11 @@ A complete, standalone native **Windows & Linux** recompilation of **Sega GT Onl
 
 ## Platforms
 
-| Platform | Release Binary | Graphics & Features |
-| :--- | :--- | :--- |
-| **Windows (x64)** | `sega_gt_online_windows.exe` | Native **Direct3D 12** (default) & **Vulkan**, full visual enhancements (PBR, IBL, CORTAO SSAO + SSGI, shadows, SSR, volumetric lighting, DoF, motion blur, HDR, GT7 tone mapping, 4× HD fonts & 4× AI UI textures), **DLSS / FSR / XeSS**, **2× Frame Generation**, DualSense, wheels, System Link, self-updater, and crash reporter. |
-| **Linux (x64)** | `sega_gt_online_linux` | Native **Vulkan** renderer with all visual enhancements (PBR, IBL, CORTAO SSAO + SSGI, shadows, SSR, volumetric lighting, DoF, motion blur, HDR, GT7 tone mapping, 4× HD fonts & 4× Vulkan-compute AI UI textures), native SDL3 launcher, DualSense, wheels, System Link, and self-updater. *(Direct3D 12-only upscalers and frame generation are cleanly grayed out in the Linux launcher.)* |
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
+[![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
+
+- **Windows:** `sega_gt_online_windows.exe`
+- **Linux:** `sega_gt_online_linux`
 
 ---
 
@@ -132,6 +133,14 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Race & career QoL** | Live `km/h` ↔ `MPH` speedometer toggle (using the disc's original `mph` HUD sprite), quick race retry from results, adjustable AI difficulty (`Auto` or `1–5`), Skip Intro, 3-slot rotating save backups, Sega GT 2002 save import, and optional developer race cheats (`F9`/`F10`) |
 | **System Link multiplayer** | UDP multiplayer (port `37680`) for up to 6 PCs via LAN, direct IPv4 peers, or an optional room directory server |
 | **Languages** | All 6 original European languages plus Greek localization |
+
+---
+
+## Original Xbox Bug Fixes
+
+Alongside visual and quality-of-life improvements, this recompilation patches bugs present in the original retail Xbox release while preserving authentic physics and game rules:
+
+- **Same-frame photo-finish ties** — On the original Xbox, race standings ranked finished cars solely by integer 60 Hz frame ticks, so two cars crossing the finish line on the same 1/60 s frame were both awarded `1st` place (and the next car `3rd`). Same-frame finishes are now resolved by each car's exact continuous track progress past the finish line, giving every finisher a distinct, accurate position.
 
 ---
 
