@@ -252,26 +252,16 @@ bool spinnerFind(float layer, out uint index)
 // inside this wheel's silhouette even when velocity is lower-resolution than scene (DLSS/FSR/XeSS).
 bool spinnerCoversStrict(spinner s, float2 uv, bool alignedInputs, out int2 exactTexel)
 {
-    exactTexel = clamp(int2(floor(uv * dimensions.zw)), 0, int2(dimensions.zw) - 1);
     if (alignedInputs)
     {
+        exactTexel = clamp(int2(floor(uv * dimensions.zw)), 0, int2(dimensions.zw) - 1);
         float layer = velocity.Load(int3(exactTexel, 0)).w;
         return abs(layer - s.id) < 0.5;
     }
 
-    int2 velMax = int2(dimensions.xy) - 1;
-    float2 vPx  = (uv + jitterUV.xy) * dimensions.xy - 0.5;
-    int2 v0     = int2(floor(vPx));
-    [unroll] for (int dy = 0; dy <= 1; ++dy)
-    {
-        [unroll] for (int dx = 0; dx <= 1; ++dx)
-        {
-            int2 vt = clamp(v0 + int2(dx, dy), 0, velMax);
-            if (abs(velocity.Load(int3(vt, 0)).w - s.id) >= 0.5)
-                return false;
-        }
-    }
-    return true;
+    exactTexel = 0;
+    float4 layers = velocity.GatherAlpha(velocitySampler, uv + jitterUV.xy);
+    return all(abs(layers - s.id) < 0.5);
 }
 
 float3 spinViewRay(float2 uv)
@@ -530,15 +520,18 @@ float4 main(Input input) : SV_Target0
     {
         // Tight per-wheel screen AABB test rejects >95% of non-wheel pixels inside the
         // coarse union rectangle before any velocity/depth fetch.
-        uint hitMask = 0u;
+        bool hitWheelBox = false;
         uint spinCount = (uint)jitterUV.w;
         [loop] for (uint wi = 0u; wi < spinCount; ++wi)
         {
             float4 wb = radialWheelBounds[wi];
             if (all(uv >= wb.xy) && all(uv <= wb.zw))
-                hitMask |= (1u << wi);
+            {
+                hitWheelBox = true;
+                break;
+            }
         }
-        if (hitMask != 0u)
+        if (hitWheelBox)
         {
             centerMotion = alignedInputs
                 ? velocity.Load(int3(pixel, 0))
@@ -549,7 +542,8 @@ float4 main(Input input) : SV_Target0
             {
                 s        = spinnerLoad(spinIndex);
                 spinning = abs(sweptHalfAngle(s, exposure.x)) >= 1e-4;
-                anchor   = spinScenePoint(uv);
+                if (spinning)
+                    anchor = spinScenePoint(uv);
             }
         }
     }
