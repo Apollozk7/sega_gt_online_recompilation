@@ -36,7 +36,9 @@ Inputs main(float4 position : SV_Position, float2 uv : TEXCOORD0)
         result.reactive = 1;
         return result;
     }
-    float4 vel = dimensions.w != 0 ? sceneVelocity.SampleLevel(velocitySampler, uv, 0) : float4(0, 0, 0, 0);
+    float4 centerVel = dimensions.w != 0 ? sceneVelocity.SampleLevel(velocitySampler, uv, 0) : float4(0, 0, 0, 0);
+    float4 vel = centerVel;
+    bool isWheelCenter = centerVel.w >= 31.5;
     if (dimensions.z != 0 && dimensions.w != 0)
     {
         bool revZ = dimensions.z < 0;
@@ -61,14 +63,16 @@ Inputs main(float4 position : SV_Position, float2 uv : TEXCOORD0)
         if (moved)
         {
             float4 tv = sceneVelocity.SampleLevel(velocitySampler, bestUV, 0);
-            if (tv.w > 0)
+            // Never let road/world pixels below a rear tire overwrite wheel velocity during
+            // 3x3 nearest-depth dilation, or DLSS smears road history across the tire edge.
+            if (tv.w > 0 && !(isWheelCenter && tv.w < 2.0))
                 vel = tv;
         }
     }
     if (vel.w > 0 && all(isfinite(vel.xy)))
     {
         result.motion = -vel.xy * dimensions.xy;
-        result.reactive = vel.w >= 31.5 ? 0.65 : 0;
+        result.reactive = (isWheelCenter || vel.w >= 31.5) ? 0.85 : 0;
     }
     else if (result.depth > 0 && result.depth < 1)
     {
