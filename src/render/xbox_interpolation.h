@@ -387,6 +387,7 @@ struct XboxInterpolationState
     bool enabled = false;
     bool scene_active = false;
     bool replaying = false;
+    uint64_t replay_guest_frame = 0;
     bool logged_mode = false;
     bool need_guest_depth = false;
     bool seen_visibility_this_frame = false;

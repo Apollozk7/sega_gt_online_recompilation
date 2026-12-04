@@ -846,13 +846,24 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         }
     }
     if (!screen_pipeline) create_screen_pipeline();
-    const bool has_env_cube = active_stage_env_cube != nullptr && guest_frame >= active_stage_env_cube_frame &&
-                              (guest_frame - active_stage_env_cube_frame) <= 4;
+    const uint64_t effective_guest_frame = interp.replaying ? interp.replay_guest_frame : guest_frame;
+    const bool has_env_cube = active_stage_env_cube != nullptr && effective_guest_frame >= active_stage_env_cube_frame &&
+                              (effective_guest_frame - active_stage_env_cube_frame) <= 30;
     const auto& m = current_camera.projection;
     const float sx = std::copysign(1.f, m[0]);
     const float sy = std::copysign(1.f, m[5]);
     const float sz = std::copysign(1.f, m[11]);
-    const float blend_alpha = (!stage_ibl_seeded || !camera_continuous || exposure_cut_pending) ? 1.0f : 0.16f;
+    const uint64_t now_ns = SDL_GetTicksNS();
+    const float ibl_dt = stage_ibl_last_update_ns && now_ns > stage_ibl_last_update_ns
+        ? std::clamp(float(double(now_ns - stage_ibl_last_update_ns) / 1e9), 0.002f, 0.1f)
+        : (1.0f / 60.0f);
+    stage_ibl_last_update_ns = now_ns;
+    // Hard-reset IBL only on stage/course change or the first frame a stage's 360-degree cubemap arrives;
+    // never snap on camera orbit rotations or camera angle cuts within the same stage.
+    const bool hard_reset = !stage_ibl_seeded || stage_ibl_reset_pending || (has_env_cube && !stage_ibl_cube_seeded);
+    const float blend_alpha = hard_reset ? 1.0f : (1.0f - std::exp(-1.5f * ibl_dt));
+    stage_ibl_reset_pending = false;
+    if (has_env_cube) stage_ibl_cube_seeded = true;
     std::array<float, 4> mirror_rect{0, 0, 0, 0};
     if (race_depth && frame_mirror_view.w > 0 && frame_mirror_view.h > 0 && motion_w > 0 && motion_h > 0)
     {
@@ -866,7 +877,8 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         {stage_lighting.fallback_ground_linear[0], stage_lighting.fallback_ground_linear[1], stage_lighting.fallback_ground_linear[2], float(extended_scene_active())},
         mirror_rect,
         {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), (scene_color && depth_tex && race_depth) ? (display_reversed_depth() ? 2.0f : 1.0f) : 0.0f, stage_lighting.is_night ? 1.0f : 0.0f},
-        clip_zw};
+        clip_zw,
+        {stage_lighting.view_up_eye[0] * sx, stage_lighting.view_up_eye[1] * sy, stage_lighting.view_up_eye[2] * sz, 0.0f}};
 
     auto* cmd = draw_commands();
     const SDL_GPUStorageBufferReadWriteBinding output{stage_ibl_buffer, false};
@@ -973,6 +985,9 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         active_stage_env_cube = nullptr;
         stage_ibl_last_scene = stage_lighting.scene_id;
         stage_ibl_last_course = stage_lighting.course_id;
+        stage_ibl_reset_pending = true;
+        stage_ibl_cube_seeded = false;
+        stage_ibl_last_update_ns = 0;
     }
     upload_stage_lighting(stage_changed);
     using namespace DirectX;

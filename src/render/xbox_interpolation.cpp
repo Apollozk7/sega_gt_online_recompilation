@@ -1490,9 +1490,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.active_dlss_scene_w = saved_dlss_scene_w;
             g.active_dlss_scene_h = saved_dlss_scene_h;
             g.interp.replaying = false;
+            g.interp.replay_guest_frame = 0;
         }
     } guard(*this);
 
+    interp.replay_guest_frame = rec.guest_frame;
     const uint64_t render_frame = ++interp.render_frame_counter;
     guest_frame = render_frame;
 

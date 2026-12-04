@@ -1495,6 +1495,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         active_stage_env_cube = nullptr;
                         stage_ibl_last_scene = stage_lighting.scene_id;
                         stage_ibl_last_course = stage_lighting.course_id;
+                        stage_ibl_reset_pending = true;
+                        stage_ibl_cube_seeded = false;
+                        stage_ibl_last_update_ns = 0;
                     }
                     upload_stage_lighting(stage_changed);
                     last_split_stage_slot = split_slot;

@@ -890,7 +890,10 @@ class XboxGraphics
     SDL_GPUTexture* active_stage_env_cube = nullptr;
     uint64_t active_stage_env_cube_frame = 0;
     uint32_t stage_ibl_last_scene = UINT32_MAX, stage_ibl_last_course = UINT32_MAX;
+    uint64_t stage_ibl_last_update_ns = 0;
     bool stage_ibl_seeded = false;
+    bool stage_ibl_reset_pending = true;
+    bool stage_ibl_cube_seeded = false;
     void ensure_stage_ibl_resources();
     void upload_stage_lighting(bool seed_sky);
     void update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth,
