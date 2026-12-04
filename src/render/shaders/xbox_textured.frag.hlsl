@@ -859,12 +859,18 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
             )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = loadDrawTable(drawTable, drawIndex);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+#ifdef XBOX_TRACK_LIGHTING
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+#else
+    dt = loadDrawTableFragBase(drawTable, drawIndex);
+#endif
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = loadDrawTable(drawTable, drawIndex);
-    dt2 = loadDrawTable(drawTable, drawIndex + 1);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+    dt2 = loadDrawTableReflFragExtra(drawTable, drawIndex + 1);
 #endif
     PbrSpecOutput output;
     output.color = shade(position, color, uvq, env1, env2, secondaryColor, maskUV, fogFactor,
@@ -904,12 +910,18 @@ ColorVelocityOutput main(float4 position : SV_Position, float4 color : COLOR0, f
             )
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = loadDrawTable(drawTable, drawIndex);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+#ifdef XBOX_TRACK_LIGHTING
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+#else
+    dt = loadDrawTableFragBase(drawTable, drawIndex);
+#endif
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = loadDrawTable(drawTable, drawIndex);
-    dt2 = loadDrawTable(drawTable, drawIndex + 1);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+    dt2 = loadDrawTableReflFragExtra(drawTable, drawIndex + 1);
 #endif
     ColorVelocityOutput output;
     output.color = shade(position, color, uvq, env1, env2, secondaryColor, maskUV, fogFactor,
@@ -937,12 +949,18 @@ float4 main(float4 position : SV_Position, float4 color : COLOR0, float3 uvq : T
             ) : SV_Target0
 {
 #ifdef XBOX_TEXTURE_TABLE
-    dt = loadDrawTable(drawTable, drawIndex);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+#ifdef XBOX_TRACK_LIGHTING
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+#else
+    dt = loadDrawTableFragBase(drawTable, drawIndex);
+#endif
 #elif defined(XBOX_REFLECTION_TABLE)
-    dt = loadDrawTable(drawTable, drawIndex);
-    dt2 = loadDrawTable(drawTable, drawIndex + 1);
-    if ((dt.drawMeta.z == 1u && !isFrontFace) || (dt.drawMeta.z == 2u && isFrontFace)) discard;
+    uint cullOp = loadDrawTableCullOp(drawTable, drawIndex);
+    if ((cullOp == 1u && !isFrontFace) || (cullOp == 2u && isFrontFace)) discard;
+    dt = loadDrawTableFragLit(drawTable, drawIndex);
+    dt2 = loadDrawTableReflFragExtra(drawTable, drawIndex + 1);
 #endif
     return shade(position, color, uvq, env1, env2, secondaryColor, maskUV, fogFactor,
 #ifdef XBOX_TEXTURE_TABLE

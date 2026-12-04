@@ -3065,7 +3065,7 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                         if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
                         bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
                     }
-                    if (course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())
+                    if (c < 3u && course_shadow_cache.alpha_vb && course_shadow_cache.alpha_ib && !course_shadow_cache.alpha_chunks.empty())
                     {
                         auto* pipe = shadow_depth_pipeline(20u, 12u, false, true);
                         if (pipe != bound_pipe) { SDL_BindGPUGraphicsPipeline(pass, pipe); bound_pipe = pipe; }
@@ -3078,8 +3078,10 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                         SDL_PushGPUFragmentUniformData(cmd, 0, alpha_params.data(), sizeof(alpha_params));
                         SDL_GPUTexture* bound_tex = nullptr;
                         SDL_GPUSampler* bound_smp = nullptr;
-                        // Skip tiny sub-texel alpha foliage/sign fragments in distant cascades (52..460m).
-                        const float min_alpha_extent = (c <= 1u) ? 0.f : (c == 2u ? 1.25f : 3.0f);
+                        // Skip tiny sub-texel alpha foliage/sign fragments in distant cascades (52..175m)
+                        // and coalesce consecutive same-texture contiguous index ranges.
+                        const float min_alpha_extent = (c <= 1u) ? 0.f : 1.5f;
+                        uint32_t run_first = 0, run_count = 0;
                         for (const auto& ch : course_shadow_cache.alpha_chunks)
                         {
                             if (!ch.alpha_texture || !ch.alpha_sampler) continue;
@@ -3091,13 +3093,30 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
                             if (!chunk_overlaps(ch, plan)) continue;
                             if (ch.alpha_texture != bound_tex || ch.alpha_sampler != bound_smp)
                             {
+                                if (run_count)
+                                {
+                                    SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
+                                    run_count = 0;
+                                }
                                 const SDL_GPUTextureSamplerBinding smp{ch.alpha_texture, ch.alpha_sampler};
                                 SDL_BindGPUFragmentSamplers(pass, 0, &smp, 1);
                                 bound_tex = ch.alpha_texture;
                                 bound_smp = ch.alpha_sampler;
+                                run_first = ch.first_index;
+                                run_count = ch.index_count;
                             }
-                            SDL_DrawGPUIndexedPrimitives(pass, ch.index_count, 1, ch.first_index, 0, 0);
+                            else if (run_count && ch.first_index == run_first + run_count)
+                            {
+                                run_count += ch.index_count;
+                            }
+                            else
+                            {
+                                if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
+                                run_first = ch.first_index;
+                                run_count = ch.index_count;
+                            }
                         }
+                        if (run_count) SDL_DrawGPUIndexedPrimitives(pass, run_count, 1, run_first, 0, 0);
                         bound_vb = nullptr; bound_vb_off = UINT32_MAX; bound_ib = nullptr;
                     }
                 }

@@ -57,8 +57,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         float4 oldG = oldGeometry.Load(int3(q, 0));
         if (oldG.w >= 0.999999) continue;
         float oldZ = 1.0 / max(1.0 - oldG.w, 1e-7);
+        if (abs(oldZ - motion.z) > max(0.08, motion.z * 0.045)) continue;
         float3 oldWorld = safeNormal(oldRight.xyz * oldG.x + oldUp.xyz * oldG.y + oldForward.xyz * oldG.z);
-        if (abs(oldZ - motion.z) > max(0.08, motion.z * 0.045) || dot(oldWorld, world) < 0.84) continue;
+        if (dot(oldWorld, world) < 0.84) continue;
         float4 tap = history.Load(int3(q, 0));
         if (tap.a <= 0.001) continue;
         float w = (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
@@ -73,11 +74,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 m1 = now.rgb, m2 = now.rgb * now.rgb;
     float cnt = 1.0;
     float curZTol = max(0.08, zNow * 0.045);
-    [unroll] for (int ny = -1; ny <= 1; ++ny)
-    [unroll] for (int nx = -1; nx <= 1; ++nx)
+    static const int2 kCross[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    [unroll] for (int ci = 0; ci < 4; ++ci)
     {
-        if (nx == 0 && ny == 0) continue;
-        int2 q = clamp(pixel + int2(nx, ny), 0, size - 1);
+        int2 q = clamp(pixel + kCross[ci], 0, size - 1);
         float4 gq = geometry.Load(int3(q, 0));
         if (gq.w >= 0.999999) continue;
         float zq = 1.0 / max(1.0 - gq.w, 1e-7);

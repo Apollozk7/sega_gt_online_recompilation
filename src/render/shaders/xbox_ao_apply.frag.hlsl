@@ -341,14 +341,14 @@ float sampleSunCascade(float3 worldPos, float3 worldNormal, float csmNdotL, int 
         }
         return vis * 0.125;
     }
-    [unroll] for (int j = 0; j < 6; ++j)
+    [unroll] for (int j = 0; j < 4; ++j)
     {
-        float2 tapDelta = rotVogel(kVogel6[j], ca, sa) * radius;
+        float2 tapDelta = rotVogel(kVogel8[j * 2 + 1], ca, sa) * radius;
         float2 q = clamp(uv + tapDelta, halfTexel, maxTexel);
         float tapRef = clamp(reference + clamp(dot(rpSlope, q - uv), -maxRpOffset, maxRpOffset), 0.0, 1.0);
         vis += sunShadow.SampleCmpLevelZero(sunSampler, sunAtlasUV(q, cascade), tapRef);
     }
-    return vis * (1.0 / 6.0);
+    return vis * 0.25;
 }
 
 float samplePlayerShadow(float3 worldPos, float3 worldNormal, float csmNdotL, float ca, float sa)

@@ -603,21 +603,20 @@ class XboxGraphics
     };
     struct StaticDrawEntry
     {
-        uint32_t generation = 0;
-        uint32_t source = 0, count = 0, vb_base = 0;
+        // Hot lookup + write-barrier validation keys packed into the first 64-byte cache line.
+        uint32_t source = 0, count = 0, vb_base = 0, generation = 0;
         uint64_t dma_revision = 0;
         uint32_t vb_first_page = 0, vb_last_page = 0;
         uint64_t vb_validated_write = 0;
         uint32_t ib_first_page = 0, ib_last_page = 0;
         uint64_t ib_validated_write = 0;
         bool normal = false, ib_protected = false, indexed = false;
+        bool pos_varies = false, has_bounds = false;
         uint32_t vb_first_vertex = 0, ib_first_index = 0, vb_lowest = 0;
         const uint8_t* guest_vb_data = nullptr;
         const uint16_t* guest_ib_data = nullptr;
         std::array<float, 3> pos_first{}, pos_mid{}, pos_last{};
         std::array<float, 3> pos_min{}, pos_max{};
-        bool pos_varies = false;
-        bool has_bounds = false;
         std::array<float, 4> last_pos{}, last_attr1{}, last_attr2{}, last_uv{};
         std::vector<uint16_t> ib_shadow;
     };
@@ -724,6 +723,10 @@ class XboxGraphics
         bool write_protected = false;
         uint64_t mip0_hash = 0;
         bool mip0_hash_valid = false;
+        sgt::host::HdPbrMaps hd_pbr_cached{};
+        bool hd_pbr_resolved = false;
+        uint32_t hd_sprite_gen = 0;
+        unsigned hd_sprite_lookup = 0;
     };
     static constexpr uint32_t phys_base = 0x80000000u;
     static constexpr uint32_t phys_pages = 16384; // 64 MiB Xbox physical RAM / 4 KiB
@@ -1246,6 +1249,7 @@ class XboxGraphics
     bool greek_language = false;
     bool sprite_offsets_refreshed = false;
     std::map<uint32_t, unsigned> hd_sprite_offsets;
+    uint32_t hd_sprite_offsets_gen = 1;
     struct GreekFontAtlas
     {
         uint32_t width = 0, height = 0;
@@ -1491,11 +1495,12 @@ public:
     uint32_t draw_indexed_vertices(Cpu& cpu, std::ostream& log);
     void consume_texture_factor(Cpu&, std::ostream&, uint32_t ring, uint32_t factor);
     void consume_texture_coordinates(Cpu&, std::ostream&, uint32_t stage, bool generated, uint32_t generator, uint32_t ring);
-    void consume_commands_inline(Cpu& cpu, std::ostream& log)
+    __forceinline void consume_commands_inline(Cpu& cpu, std::ostream& log)
     {
         if (get)
         {
-            const auto put = cpu.rd32(0x214f90);
+            uint32_t put;
+            std::memcpy(&put, cpu.mem + 0x214f90, sizeof(put));
             if (get != put) process_commands(cpu, log, put);
         }
     }

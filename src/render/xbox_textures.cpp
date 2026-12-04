@@ -480,6 +480,7 @@ void XboxGraphics::refresh_sprite_offsets(Cpu& cpu)
     glyph_offsets.clear();
     prompt_offsets.clear();
     hd_sprite_offsets.clear();
+    ++hd_sprite_offsets_gen;
     sprite_offsets_refreshed = true;
     const auto record = [&](auto& offsets, unsigned id) {
         const auto slot = 0x5c3518 + 8 * id;
@@ -736,16 +737,8 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
             if (it->second.gpu) return it->second.gpu;
         }
     }
-    unsigned hd_sprite_id = 0;
-    if ((greek_language || high_quality_fonts) && !volume && width <= 1024 && height <= 1024)
-    {
-        if (!sprite_offsets_refreshed) refresh_sprite_offsets(cpu);
-        if (!hd_sprite_offsets.empty())
-        {
-            if (const auto it = hd_sprite_offsets.find(unit.offset); it != hd_sprite_offsets.end())
-                hd_sprite_id = it->second;
-        }
-    }
+    const bool check_hd_sprite = (greek_language || high_quality_fonts) && !volume && width <= 1024 && height <= 1024;
+    if (check_hd_sprite && !sprite_offsets_refreshed) refresh_sprite_offsets(cpu);
     if (pitched && (!width || !height || unit.pitch < width * texel_bytes || unit.pitch % texel_bytes))
         cpu.stop(cpu.eip, "Xbox linear texture pitch or extent");
     const bool compressed = format == 0xc || format == 0xe || format == 0xf;
@@ -769,12 +762,32 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     if (!node || node->first != key) node = &*sampled_textures.try_emplace(key).first;
     else if (profile_end_ms) ++profile_texture_lookup_hits;
     auto& image = node->second;
+    unsigned hd_sprite_id = 0;
+    if (check_hd_sprite && !hd_sprite_offsets.empty())
+    {
+        if (image.hd_sprite_gen != hd_sprite_offsets_gen)
+        {
+            const auto it = hd_sprite_offsets.find(unit.offset);
+            image.hd_sprite_lookup = it != hd_sprite_offsets.end() ? it->second : 0u;
+            image.hd_sprite_gen = hd_sprite_offsets_gen;
+        }
+        hd_sprite_id = image.hd_sprite_lookup;
+    }
     const auto resolve_output = [&]() -> SDL_GPUTexture*
     {
         if (hd_sprite_id) return hd_sprite_texture(image, hd_sprite_id, width, height);
         if (glyph) return rasterized_glyph(image, width, height);
         if (use_hd_textures && !volume && hd_texture_pack.has_entries())
         {
+            if (image.hd_pbr_resolved)
+            {
+                if (image.hd_pbr_cached.albedo)
+                {
+                    if (out_hd_pbr) *out_hd_pbr = image.hd_pbr_cached;
+                    return image.hd_pbr_cached.albedo;
+                }
+                return image.texture;
+            }
             if (!image.mip0_hash_valid && !image.pixels.empty())
             {
                 const size_t mip0_bytes = compressed
@@ -798,13 +811,16 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
                     }
                 }
             }
-            if (image.mip0_hash_valid && hd_texture_pack.contains(image.mip0_hash))
+            if (image.mip0_hash_valid)
             {
-                const auto hd = hd_texture_pack.resolve(device, image.mip0_hash);
-                if (hd.albedo)
+                image.hd_pbr_cached = hd_texture_pack.contains(image.mip0_hash)
+                    ? hd_texture_pack.resolve(device, image.mip0_hash)
+                    : sgt::host::HdPbrMaps{};
+                image.hd_pbr_resolved = true;
+                if (image.hd_pbr_cached.albedo)
                 {
-                    if (out_hd_pbr) *out_hd_pbr = hd;
-                    return hd.albedo;
+                    if (out_hd_pbr) *out_hd_pbr = image.hd_pbr_cached;
+                    return image.hd_pbr_cached.albedo;
                 }
             }
         }
@@ -1070,6 +1086,8 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     ++texture_revisions[image.texture];
     std::memcpy(image.pixels.data(), source, bytes);
     image.mip0_hash_valid = false;
+    image.hd_pbr_resolved = false;
+    image.hd_pbr_cached = {};
     image.write_protected = armed;
     image.validated_write = armed ? texture_write_epoch : 0;
     return resolve_output();

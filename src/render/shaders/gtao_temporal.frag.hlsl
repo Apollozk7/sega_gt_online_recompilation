@@ -77,10 +77,13 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
         float4 surface=oldSurface.Load(int3(q,0));
 #ifdef XBOX_AO
         if(surface.w>=.999999) continue;
+        float oldZ=projection.z/max(1-surface.w,1e-7);
+        if(abs(oldZ-motion.z)>zTol) continue;
         float3 oldWorld=safeNormal(oldRight.xyz*surface.x+oldUp.xyz*surface.y+oldForward.xyz*surface.z);
-        surface=float4(projection.z/max(1-surface.w,1e-7),oldWorld);
-#endif
+        if(dot(oldWorld,world)<.84) continue;
+#else
         if(abs(surface.x-motion.z)>zTol||dot(surface.yzw,world)<.84) continue;
+#endif
         float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
         float4 tap=history.Load(int3(q,0));
         float tapLen=length(tap.yzw);
@@ -98,20 +101,22 @@ Output main(float4 position:SV_Position,float2 uv:TEXCOORD0)
     float3 oldBent=safeNormal(float3(dot(bentW,right.xyz),dot(bentW,up.xyz),dot(bentW,forward.xyz)));
     float m1=now.x,m2=now.x*now.x,cnt=1;
     float curZTol=max(.08,zNow*.045);
-    [unroll] for(int ny=-1;ny<=1;++ny) [unroll] for(int nx=-1;nx<=1;++nx)
+    static const int2 kCross[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+    [unroll] for(int ci=0;ci<4;++ci)
     {
-        if(nx==0 && ny==0) continue;
-        int2 q=clamp(pixel+int2(nx,ny),0,size-1);
+        int2 q=clamp(pixel+kCross[ci],0,size-1);
 #ifdef XBOX_AO
         float4 gq=depth.Load(int3(q,0));
         if(gq.w>=.999999) continue;
         float z=projection.z/max(1-gq.w,1e-7);
+        if(abs(z-zNow)>curZTol) continue;
         float3 tapNormal=safeNormal(gq.xyz);
 #else
         float z=projection.z/max(1-SURFACE_DEPTH(q),1e-7);
+        if(abs(z-zNow)>curZTol) continue;
         float3 tapNormal=safeNormal(normals.Load(int3(q,0)).xyz);
 #endif
-        if(abs(z-zNow)>curZTol||dot(n,tapNormal)<.84) continue;
+        if(dot(n,tapNormal)<.84) continue;
         float tap=current.Load(int3(q,0)).x;
         m1+=tap; m2+=tap*tap; cnt+=1;
     }

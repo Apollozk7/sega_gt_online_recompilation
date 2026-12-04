@@ -39,11 +39,20 @@ float3 unpackNormal(float2 p)
 float4 main(Input input) : SV_Target0
 {
     int2 pixel = int2(input.position.xy);
+#ifdef XBOX_AO
+    float4 centerSurf = sceneNormals.Load(int3(pixel, 0));
+    float depth = centerSurf.w;
+    if (depth >= 0.999999)
+        return float4(1, 0, 0, 0);
+    float z = projection.z / max(1 - depth, 1e-7);
+    float3 n = centerSurf.xyz;
+#else
     float depth = SURFACE_DEPTH(pixel);
     if (depth >= 0.999999)
         return float4(1, 0, 0, 0);
     float z = projection.z / max(1 - depth, 1e-7);
     float3 n = sceneNormals.Load(int3(pixel, 0)).xyz;
+#endif
     n *= rsqrt(max(dot(n, n), 1e-12));
     if (z > 185.0)
         return float4(1, n);
@@ -64,10 +73,8 @@ float4 main(Input input) : SV_Target0
     float invDepthDenom = 1.0 / max(projection.w * 0.5, z * 0.02);
     float invScoreZ = 1.0 / max(z, 0.25);
     bool useBent = options.z != 0;
-    [unroll] for (int y = -2; y <= 2; ++y)[unroll] for (int x = -2; x <= 2; ++x)
+    [unroll] for (int y = -1; y <= 1; ++y)[unroll] for (int x = -1; x <= 1; ++x)
     {
-        if (abs(x) + abs(y) > 3)
-            continue;
         int2 q = center + int2(x, y);
         if (any(q < 0) || any(q >= size))
             continue;

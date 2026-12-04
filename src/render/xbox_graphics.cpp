@@ -3935,8 +3935,8 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
     for (uint32_t way = 0; way < 4u; ++way)
     {
         auto& candidate = static_draws[set_base + way];
-        if (candidate.generation == static_cache_generation && candidate.source == source &&
-            candidate.count == count && candidate.vb_base == base && candidate.normal == normal &&
+        if (candidate.source == source && candidate.count == count && candidate.vb_base == base &&
+            candidate.generation == static_cache_generation && candidate.normal == normal &&
             candidate.dma_revision == revision)
         {
             if (range_pages_clean(candidate.vb_first_page, candidate.vb_last_page, candidate.vb_validated_write) &&

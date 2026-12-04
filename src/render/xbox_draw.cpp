@@ -269,16 +269,19 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const unsigned vertex_stride = packed_normal ? sizeof(NormalVertex) : packed_color ? sizeof(ColorVertex) : attribute_count * 16;
     const bool original_material = indexed_material && cpu.fs_base == indexed_material_thread &&
                                    cpu.eip >= 0x2078f0 && cpu.eip <= 0x207b44;
+    const uint32_t scene_id = cpu.rd32(0x51fc60);
+    const bool course_scene = is_course_scene(scene_id);
+    const bool original_textured_material = original_material && cpu.rd32(indexed_material + 0x8c) &&
+        (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000;
+    const uint32_t original_tex_key = original_textured_material ? cpu.rd32(indexed_material + 0x90) : 0u;
     // Suppress original blended shadow overlays (track/tree/prop/garage/showroom)
     // when real-time shadows are enabled; toggling off restores them live.
-    if (use_shadows && original_material && fixed && blend.enable_blend && !count_visibility &&
-        cpu.rd32(indexed_material + 0x8c) && (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000 &&
-        sgt::host::original_shadow_texture_key(cpu.rd32(indexed_material + 0x90)))
+    if (use_shadows && original_textured_material && fixed && blend.enable_blend && !count_visibility &&
+        sgt::host::original_shadow_texture_key(original_tex_key))
         return;
     const bool course_light_surface = (use_track_lighting || check_pbr) && original_material && fixed && lighting && light_mask &&
         !count_visibility && course_renderer_entered && (vertex_formats[0] & 255) == 0x32 &&
-        (material.is_textured || material.diffuse) &&
-        is_course_scene(cpu.rd32(0x51fc60));
+        (material.is_textured || material.diffuse) && course_scene;
     const bool track_lighting = course_light_surface && use_track_lighting;
     if (check_pbr && course_light_surface && !track_lighting && verified_track_lighting)
     {
@@ -286,11 +289,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         log << "Indexed course mesh returned to original vertex lighting.\n" << std::flush;
     }
     const PaintStrip* paint = nullptr;
-    if ((use_road_paint || check_road_paint) && primitive == 6 && fixed && !lighting && !count_visibility && original_material &&
-        !indexed_car && is_course_scene(cpu.rd32(0x51fc60)) && cpu.rd32(indexed_material + 0x8c) &&
-        (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000)
+    if ((use_road_paint || check_road_paint) && primitive == 6 && fixed && !lighting && !count_visibility &&
+        original_textured_material && !indexed_car && course_scene)
     {
-        const auto key = cpu.rd32(indexed_material + 0x90);
+        const auto key = original_tex_key;
         if (sgt::host::road_paint_texture(key))
         {
             if (deferred_indexed || deferred_array)
@@ -316,15 +318,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
         }
     }
-    const bool original_textured_material = original_material && cpu.rd32(indexed_material + 0x8c) &&
-        (cpu.rd32(indexed_material + 0x94) & 0xc000) != 0x4000;
-    const uint32_t original_tex_key = original_textured_material ? cpu.rd32(indexed_material + 0x90) : 0u;
     bool emissive_only_material = false;
     std::array<float, 3> material_emissive_rgb{0.f, 0.f, 0.f};
     if (original_material && fixed && lighting && (color_material & 0x0fu) == 0u)
     {
-        float d3d_mat[16]{};
-        std::memcpy(d3d_mat, cpu.host(indexed_material + 0x34), sizeof(d3d_mat));
+        const auto* d3d_mat = reinterpret_cast<const float*>(cpu.host(indexed_material + 0x34));
         material_emissive_rgb = {(std::max)(0.f, d3d_mat[12]), (std::max)(0.f, d3d_mat[13]), (std::max)(0.f, d3d_mat[14])};
         if ((color_material & 0xfcu) == 0u)
         {
@@ -363,7 +361,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // after filter_scene() and must never receive 3D world interpolation, temporal Halton
     // jitter, scene MRT capture, or shadow-caster registration.
     const bool hud_overlay_pass = (draw_mode >= 0xe && draw_mode <= 0x12) || draw_mode == 0x15;
-    const bool showroom_scene = cpu.rd32(0x51fc60) < 3u;
+    const bool showroom_scene = scene_id < 3u;
     const bool showroom_floor_mask_pass = fixed && depth_target && !mirror_active && !count_visibility &&
         (use_shadows || use_gtao || use_ssgi || use_ssr) && showroom_scene &&
         draw_mode == 0x13 && !cpu.rd8(0x4bba14) && !draw_depth.enable_depth_test;
@@ -435,6 +433,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         draw_raster.depth_bias_constant_factor =
             std::fabs(scaled) < 1.f ? std::copysign(1.f, draw_raster.depth_bias_constant_factor) : scaled;
     }
+    if (draw_raster.enable_depth_bias && draw_raster.depth_bias_constant_factor == 0.f && draw_raster.depth_bias_slope_factor == 0.f)
+        draw_raster.enable_depth_bias = false;
+    const bool vs_const_depth_bias = !check_geometry && !paint && !showroom_floor_tile_pass && depth_target &&
+        draw_raster.enable_depth_bias && draw_raster.depth_bias_slope_factor == 0.f && draw_raster.depth_bias_constant_factor != 0.f;
     const auto bias_bits = [&](float value) {
         uint32_t bits = 0;
         if (draw_raster.enable_depth_bias && value != 0.f) std::memcpy(&bits, &value, sizeof(bits));
@@ -478,6 +480,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             key[4] &= ~0xffffu;
             key[4] |= 1u << 23;
             if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
+        }
+        if (draw_table_vs && vs_const_depth_bias)
+        {
+            key[4] &= ~(1u << 16);
+            key[5] = 0;
+            key[6] = 0;
         }
         if (!color_input) key[4] &= ~(1u << 18);
         if (wheel_mask) key[4] |= 1u << 20;
@@ -631,6 +639,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
             p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            if (vs_const_depth_bias)
+            {
+                p.rasterizer_state.enable_depth_bias = false;
+                p.rasterizer_state.depth_bias_constant_factor = 0.f;
+                p.rasterizer_state.depth_bias_slope_factor = 0.f;
+            }
         }
         else if (points) p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         SDL_GPUColorTargetDescription targets[4]{};
@@ -3327,6 +3341,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
+            if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
             entry.lighting_options = constants.lighting_options;
             const int pbr_comb = int(fragment[0][3]);
             const bool unlit_pbr_combiner = refl_table
@@ -3733,6 +3748,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
+            if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
             entry.lighting_options = constants.lighting_options;
             const int rec_pbr_comb = int(fragment[0][3]);
             const bool rec_unlit_pbr_combiner = rec_refl_table

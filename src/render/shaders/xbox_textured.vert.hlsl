@@ -311,7 +311,7 @@ Output main(DrawVertex v
                           dot(v.normal.xyz, inverseModel[2].xyz));
         float3 eye = float3(dot(p, model[0]), dot(p, model[1]), dot(p, model[2]));
         DrawTableEntry dt0 = dt;
-        dt = loadDrawTable(drawTable, drawIndex + 1);
+        dt = loadDrawTableReflVertExtra(drawTable, drawIndex + 1);
         uint4 ro = arrayEnabled;
         if (ro.y != 0) n = normalize(n);
         float3 direction = reflect(ro.z != 0 ? float3(0,0,1) : normalize(eye), n);
@@ -347,5 +347,12 @@ Output main(DrawVertex v
     o.position.xy -= rasterOrigin.xy * o.position.w;
     if (fixedTransform.x != 0)
         o.position.xy += motionJitter.xy * o.position.w;
+#ifdef XBOX_TEXTURE_TABLE
+    if (uvTransform.w != 0.0)
+    {
+        float zNdc = o.position.z / max(abs(o.position.w), 1e-6);
+        o.position.z += uvTransform.w * (1.1920929e-7 * max(abs(zNdc), 1e-6)) * o.position.w;
+    }
+#endif
     return o;
 }

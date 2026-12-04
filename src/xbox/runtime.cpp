@@ -524,23 +524,40 @@ struct FastBatchArgs
 // Runs up to max_steps translated pages / native services under a single SEH
 // frame. Returns a kernel import (0x8000xxxx) if hit, or 0 when returning to
 // the outer scheduler loop.
-uint32_t run_fast_batch_body(Cpu& c, const FastBatchArgs& a)
+template<bool HasGraphics>
+__forceinline uint32_t run_fast_batch_loop(Cpu& c, const FastBatchArgs& a)
 {
     uint32_t dyn0 = *a.car_render_return;
     uint32_t dyn1 = *a.vehicle_return_pc;
     uint32_t dyn2 = *a.link_result_return;
     uint32_t dyn3 = *a.hud_return_pc;
-    const auto* table = a.table;
-    const auto* pages = a.pages;
+    uint32_t any_dyn = dyn0 | dyn1 | dyn2 | dyn3;
+    const uint16_t* const blk_idx = a.table->block_index.data();
+    const auto* const blks = a.table->blocks.data();
+    const auto* const svcs = a.table->services.data();
+    const auto* const pages = a.pages;
     const size_t page_count = a.page_count;
-    auto* graphics = a.graphics;
-    for (unsigned step = 0; step < a.max_steps; ++step)
+    auto* const graphics = a.graphics;
+    auto& log = *a.log;
+    const unsigned max_steps = a.max_steps;
+    for (unsigned step = 0; step < max_steps; ++step)
     {
         const uint32_t pc = c.eip;
         if (pc >= 0x80000000u) return 0;
+        const uint32_t b = pc >> 8;
+        uint8_t tag = 0;
         XboxPlatformService service = nullptr;
-        const uint8_t tag = table->lookup(pc, service);
-        const bool dyn = (pc == dyn0) || (pc == dyn1) || (pc == dyn2) || (pc == dyn3);
+        if (b < FastDispatchTable::max_blocks)
+        {
+            const uint16_t idx = blk_idx[b];
+            if (idx)
+            {
+                const auto& blk = blks[idx];
+                tag = blk.tags[pc & 255];
+                if (tag & 4) service = svcs[blk.service_ids[pc & 255]];
+            }
+        }
+        const bool dyn = any_dyn && ((pc == dyn0) || (pc == dyn1) || (pc == dyn2) || (pc == dyn3));
         if (tag || dyn)
         {
             if ((tag & 1) || dyn)
@@ -550,6 +567,7 @@ uint32_t run_fast_batch_body(Cpu& c, const FastBatchArgs& a)
                 dyn1 = *a.vehicle_return_pc;
                 dyn2 = *a.link_result_return;
                 dyn3 = *a.hud_return_pc;
+                any_dyn = dyn0 | dyn1 | dyn2 | dyn3;
                 if (c.eip != pc) continue;
             }
             if (tag & 2)
@@ -559,22 +577,32 @@ uint32_t run_fast_batch_body(Cpu& c, const FastBatchArgs& a)
             }
             if (tag & 4)
             {
-                c.eip = service(c, *a.files, graphics, a.input, *a.audio, *a.log);
-                if (graphics && c.eip == 0x2078f0 && c.eip != dyn0 && c.eip != dyn1 && c.eip != dyn2 && c.eip != dyn3)
-                    a.on_indexed_material(a.callback_ctx);
-                if (graphics && graphics->flip_wait_pending()) return 0;
+                c.eip = service(c, *a.files, graphics, a.input, *a.audio, log);
+                if constexpr (HasGraphics)
+                {
+                    if (c.eip == 0x2078f0 && (!any_dyn || (c.eip != dyn0 && c.eip != dyn1 && c.eip != dyn2 && c.eip != dyn3)))
+                        a.on_indexed_material(a.callback_ctx);
+                    if (graphics->flip_wait_pending()) return 0;
+                }
                 continue;
             }
         }
         const auto page = (pc - code_base) >> 12;
         if (page >= page_count || !pages[page]) c.untranslated(pc);
         const auto next = pages[page](c, pc);
-        if (graphics) graphics->consume_commands_inline(c, *a.log);
+        if constexpr (HasGraphics)
+            graphics->consume_commands_inline(c, log);
         if ((next >> 16) == 0x8000) return next;
         c.eip = next;
-        if (graphics && graphics->flip_wait_pending()) return 0;
+        if constexpr (HasGraphics)
+            if (graphics->flip_wait_pending()) return 0;
     }
     return 0;
+}
+
+uint32_t run_fast_batch_body(Cpu& c, const FastBatchArgs& a)
+{
+    return a.graphics ? run_fast_batch_loop<true>(c, a) : run_fast_batch_loop<false>(c, a);
 }
 
 uint32_t run_fast_batch(const std::vector<PageFunction>& pages, Cpu& c, const FastBatchArgs& a)

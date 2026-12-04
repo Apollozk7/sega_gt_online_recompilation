@@ -2,7 +2,7 @@
 #define CORTAO_HLSL 1
 #define CORTAO_PERSPECTIVE_PROJECTION 1
 #define CORTAO_PACKED_NORMAL_BITS 10
-#define CORTAO_SAMPLE_COUNT 24
+#define CORTAO_SAMPLE_COUNT 16
 #define CORTAO_RAY_COUNT 16
 #define CORTAO_CUSTOM_NOISE 1
 #define CORTAO_OCCLUDER_RADIUS_SCALE(dir, view, n, r) (1 + 0.25 * (r) * saturate(dot(dir, view)) * saturate(dot(dir, n)))

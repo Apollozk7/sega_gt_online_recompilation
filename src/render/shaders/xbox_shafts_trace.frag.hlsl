@@ -84,8 +84,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     // Fixed camera-space exponential depth grid independent of scene zEnd so background depth
     // discontinuities and camera motion never stretch, shift, or slice volumetric shafts.
-    // 48 exponential steps with IGN jitter and early-out at zEnd keep thin shadows continuous.
-    const int steps = 48;
+    // 28 exponential steps with IGN jitter and bilateral upsample keep shafts smooth and fast.
+    const int steps = 28;
     const float maxRange = sunUp.w > 1.0 ? sunUp.w : shaftRange;
     const float zNearGrid = 1.0;
     const float stepScale = exp(log(max(maxRange / zNearGrid, 1.01)) / float(steps));

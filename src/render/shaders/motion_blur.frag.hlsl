@@ -683,7 +683,14 @@ float4 main(Input input) : SV_Target0
     if (mirrorRect.z > mirrorRect.x && all(uv >= mirrorRect.xy) && all(uv <= mirrorRect.zw))
         return fusedTemporal ? origScene.SampleLevel(origSampler, uv, 0) : scene.Load(int3(pixel, 0));
     float4 center = scene.Load(int3(pixel, 0));
-    float outAlpha = fusedTemporal ? origScene.SampleLevel(origSampler, uv, 0).a : center.a;
+    float outAlpha = center.a;
+    if (fusedTemporal)
+    {
+        uint ow = 1u, oh = 1u;
+        origScene.GetDimensions(ow, oh);
+        int2 origPx = clamp(int2(uv * float2(ow, oh)), 0, int2(ow, oh) - 1);
+        outAlpha = origScene.Load(int3(origPx, 0)).a;
+    }
 
     // Radial blur for spinning wheels (and background/calipers swept by spinning spokes).
     bool alignedInputs = (dimensions.x == dimensions.z) && (dimensions.y == dimensions.w) &&
@@ -795,15 +802,24 @@ float4 main(Input input) : SV_Target0
     float centerDepth = linearDepth(uv);
 #endif
     // Scale stratified tap count with perceptual screen-fraction motion rather than raw
-    // 4x/5x supersample pixel count, keeping 5..11 stratified samples smooth and fast.
+    // 4x/5x supersample pixel count, keeping 3..7 stratified samples smooth and fast.
     float domLen = length(dominant);
     float perceptualRadius = domLen * (1080.0 * invMotionSize.y);
-    int pairs = int(clamp(ceil(perceptualRadius * 0.34), 2, 5));
+    int pairs = int(clamp(ceil(perceptualRadius * 0.20), 1, 3));
     float weight = float(pairs) / max(centerRadius, 1);
     float3 sum = linearColor(center.rgb) * weight;
     // Spatially stable stratification avoids coherent bands without temporal noise.
     float phase = frac(dot(float2(pixel), float2(0.754877666, 0.569840296)));
     float invPairs = 1.0 / float(pairs);
+#ifdef XBOX_CAMERA_MOTION
+    int2 motionMax = int2(dimensions.xy) - 1;
+    float2 sceneToMotion = dimensions.xy * invSceneSize;
+    float2 jitterMotionPx = jitterUV.xy * dimensions.xy;
+    bool hasMirror = mirrorRect.z > mirrorRect.x;
+    int2 mirrorPxMin = int2(floor(mirrorRect.xy * dimensions.zw));
+    int2 mirrorPxMax = int2(ceil(mirrorRect.zw * dimensions.zw));
+    bool hasSpinnersAny = jitterUV.w > 0.5;
+#endif
     [loop] for (int i = 0; i < pairs; ++i)
     {
         float t = (i + 0.25 + phase * 0.5) * invPairs;
@@ -824,34 +840,26 @@ float4 main(Input input) : SV_Target0
             // Snap to exact texel center so depth, velocity, and scene.Load all validate
             // the same single texel with zero bilinear silhouette bleeding.
 #ifdef XBOX_CAMERA_MOTION
-            if (mirrorRect.z > mirrorRect.x)
-            {
-                float2 mUV = (float2(tapTexel) + 0.5) * invSceneSize;
-                if (all(mUV >= mirrorRect.xy) && all(mUV <= mirrorRect.zw))
-                    continue;
-            }
+            if (hasMirror && all(tapTexel >= mirrorPxMin) && all(tapTexel <= mirrorPxMax))
+                continue;
+            int2 mTexel = alignedInputs
+                ? tapTexel
+                : clamp(int2((float2(tapTexel) + 0.5) * sceneToMotion + jitterMotionPx), 0, motionMax);
+            float dRaw = depth.Load(int3(mTexel, 0));
+            float denom = dRaw * xboxProjection.y - xboxProjection.x;
+            float tapDepth = (dRaw <= 0.0 || dRaw >= 1.0)
+                ? 1e6
+                : (abs(denom) > 1e-8 ? abs((xboxProjection.z - dRaw * xboxProjection.w) / denom) : 1e6);
+            float4 tapVector = velocity.Load(int3(mTexel, 0));
+#else
+            float2 tapUV = (float2(tapTexel) + 0.5) * invSceneSize;
+            float tapDepth = linearDepth(tapUV);
+            float4 tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
 #endif
-            float tapDepth;
-            float4 tapVector;
-#ifdef XBOX_CAMERA_MOTION
-            if (alignedInputs)
-            {
-                float dRaw = depth.Load(int3(tapTexel, 0));
-                float denom = dRaw * xboxProjection.y - xboxProjection.x;
-                tapDepth = abs(denom) > 1e-8 ? abs((xboxProjection.z - dRaw * xboxProjection.w) / denom) : 1e6;
-                tapVector = velocity.Load(int3(tapTexel, 0));
-            }
-            else
-#endif
-            {
-                float2 tapUV = (float2(tapTexel) + 0.5) * invSceneSize;
-                tapDepth = linearDepth(tapUV);
-                tapVector = velocity.SampleLevel(velocitySampler, tapUV + jitterUV.xy, 0);
-            }
             // Wheel rotation is confined to its radial blur pass; linear blur must not
             // smear a spinning wheel's chord velocity onto nearby fenders, calipers or road.
 #ifdef XBOX_CAMERA_MOTION
-            if (jitterUV.w > 0.5 && tapVector.w >= 31.5)
+            if (hasSpinnersAny && tapVector.w >= 31.5)
             {
                 uint tapSpinIndex;
                 if (spinnerFind(tapVector.w, tapSpinIndex))

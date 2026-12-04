@@ -820,7 +820,8 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
         float bumpFade = (1.0 - smoothstep(12.0, 55.0, dist)) * smoothstep(0.08, 0.35, NoV_flat);
         if (bumpFade > 0.001)
         {
-            float texLuma = dot(decodeSRGBFast(saturate(texRgb)), float3(0.2126, 0.7152, 0.0722));
+            float3 texSat = saturate(texRgb);
+            float texLuma = dot(texSat * texSat, float3(0.2126, 0.7152, 0.0722));
             float dLdx = ddx(texLuma), dLdy = ddy(texLuma);
             float3 r1 = cross(dPdy, N_flat), r2 = cross(N_flat, dPdx);
             float det = dot(dPdx, r1);
@@ -888,7 +889,8 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
             float NoH = saturate(dot(N, H));
             float VoH = saturate(dot(V, H));
             float3 F = fresnel(VoH, F0);
-            float specRoughAtten = smoothSurface ? 1.0 : lerp(pow(1.0 - rough, 1.2), 1.0, metallic);
+            float omr = max(1.0 - rough, 1e-4);
+            float specRoughAtten = smoothSurface ? 1.0 : lerp(omr * sqrt(sqrt(omr)), 1.0, metallic);
             specAdd = microfacet(NoV, NoL, NoH, rough) * F * NoL * 3.14159265359 * sunLin * specRoughAtten * lerp(0.15, 1.0, bakedVis);
         }
     }
@@ -933,9 +935,11 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
         float skyFacing = lerp(0.20, 1.0, saturate(dot(N_flat, worldUp) * 0.5 + 0.5));
         float nightGate = isNightStage ? 0.35 : lerp(0.45, 1.0, sceneryStrength);
         float oneMinusR = max(1.0 - rough, 1e-4);
+        float omrSqrt = sqrt(oneMinusR);
+        float omr22 = oneMinusR * oneMinusR * sqrt(omrSqrt);
         float roughFactor = metallic > 0.001
-            ? lerp(pow(oneMinusR, 2.2) * 0.55, pow(oneMinusR, 1.6) * 0.70, metallic)
-            : (pow(oneMinusR, 2.2) * 0.55);
+            ? lerp(omr22 * 0.55, (oneMinusR * omrSqrt) * 0.70, metallic)
+            : (omr22 * 0.55);
         float unlitVis = isNightStage ? smoothstep(0.003, 0.05, bakedLuma) : bakedVis;
         envScale = roughFactor * unlitVis * skyFacing * nightGate;
     }

@@ -18,7 +18,7 @@ cbuffer Settings : register(b0, space3)
     float4 mirrorRect;  // normalized UV rect (x0, y0, x1, y1) of rear-view mirror
 };
 
-static const uint SSGI_SAMPLE_COUNT = 16u;
+static const uint SSGI_SAMPLE_COUNT = 12u;
 static const uint SSGI_RAY_COUNT = 16u;
 static const float SSGI_GOLDEN_ANGLE = 2.3999632297286533;
 static const float SSGI_PI2 = 6.2831853071795865;
