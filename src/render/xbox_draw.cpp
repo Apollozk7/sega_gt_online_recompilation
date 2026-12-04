@@ -1556,7 +1556,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         }
     }
     const bool apply_jitter = jitter_frame == guest_frame && full_3d && temporal && temporal->active();
-    const bool subpixel_precision = apply_jitter || (mirror_active && fixed);
+    // Keep continuous subpixel vertex coordinates for all 3D fixed-function draws.
+    // Snapping XY to 1/16th of a 640x480 guest pixel without adjusting Z tilts grazing
+    // ground-decal depth planes past reversed-Z D32_FLOAT depth bias when AA is off.
+    const bool subpixel_precision = apply_jitter || fixed;
     constants.motion_jitter = {
         apply_jitter ? current_jitter_ndc[0] : 0.f,
         apply_jitter ? current_jitter_ndc[1] : 0.f,

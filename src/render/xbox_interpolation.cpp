@@ -3020,7 +3020,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     entry.motion_jitter = {
                         apply_jitter ? current_jitter_ndc[0] : 0.f,
                         apply_jitter ? current_jitter_ndc[1] : 0.f,
-                        apply_jitter ? 1.f : 0.f,
+                        1.f,
                         motion_layer};
                     entry.prev_uv_row0 = p_uv0;
                     entry.prev_uv_row1 = p_uv1;
@@ -3105,7 +3105,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                         const std::array<float, 4> mj{
                             apply_jitter ? current_jitter_ndc[0] : 0.f,
                             apply_jitter ? current_jitter_ndc[1] : 0.f,
-                            apply_jitter ? 1.f : 0.f,
+                            1.f,
                             motion_layer};
                         std::memcpy(vc_scratch.data() + 752, p_uv0.data(), 16);
                         std::memcpy(vc_scratch.data() + 768, p_uv1.data(), 16);
