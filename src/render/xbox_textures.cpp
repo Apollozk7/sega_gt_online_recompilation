@@ -1273,19 +1273,18 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
     const auto prog_control = program.control, prog_textures = program.texture_stages;
     const bool fixed = (program.flags & 1) != 0, points = (program.flags & 2) != 0;
     const auto& stage = prog_stages[0];
-    squared_color = prog_textures == 1 && stage.rgb_inputs == 0x04040000 && stage.alpha_inputs == 0x14140000;
-    diffuse = squared_color || ((!prog_textures || (fixed && points && prog_textures == 1)) && stage.rgb_inputs == 0x04200000 && stage.alpha_inputs == 0x14200000);
-    vertex_alpha = prog_textures == 1 && stage.rgb_inputs == 0x08040000 && stage.alpha_inputs == 0x2014;
-    // These draws leave extra projected textures and cubes bound from the
-    // car material. The vertex program's single combiner only samples T0.
-    const bool preview_textures = prog_textures == 0x21 || prog_textures == 0x421 || prog_textures == 0xc61 || prog_textures == 0x18c21;
-    modulate = (prog_textures == 1 || (!fixed && preview_textures && prog_control == 1)) &&
+    // Single-stage and T0-only combiners never sample stages 1..3; draws like
+    // skidmarks (0x154650) and sparks (0x159d40) leave prior stage bindings live
+    // (e.g. stage 3 left bound by point-sprite particles 0x17bdd0).
+    const bool stage0_2d = (prog_textures & 0x1fu) == 1u;
+    squared_color = prog_control == 1 && stage0_2d && stage.rgb_inputs == 0x04040000 && stage.alpha_inputs == 0x14140000;
+    diffuse = squared_color || ((!prog_textures || prog_control == 1) && stage.rgb_inputs == 0x04200000 && stage.alpha_inputs == 0x14200000);
+    vertex_alpha = prog_control == 1 && stage0_2d && stage.rgb_inputs == 0x08040000 && stage.alpha_inputs == 0x2014;
+    modulate = prog_control == 1 && stage0_2d &&
         stage.rgb_inputs == 0x08040000 && stage.alpha_inputs == 0x18140000;
-    texture_rgb = (prog_textures == 1 || (!fixed && prog_textures == 0x21)) &&
+    texture_rgb = prog_control == 1 && stage0_2d &&
         stage.rgb_inputs == 0x08200000 && stage.alpha_inputs == 0x14200000;
-    // The night replay leaves a second 2D stage enabled; this single
-    // combiner reads only T0 and primary alpha.
-    texture_rgb_modulated_alpha = (prog_textures == 1 || (fixed && prog_control == 1 && prog_textures == 0x21)) &&
+    texture_rgb_modulated_alpha = prog_control == 1 && stage0_2d &&
                                              stage.rgb_inputs == 0x08200000 &&
                                              stage.alpha_inputs == 0x18140000;
     const auto matches = [&](unsigned i, uint32_t rgb, uint32_t rgb_out, uint32_t alpha, uint32_t alpha_out) {
@@ -1331,20 +1330,20 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
     point_sprite = points && (prog_textures >> 15) == 1 &&
         matches(0, 0x040b0000, 0xc00, 0x141b0000, 0xc00);
     double_rgb = prog_control == 1 && modulate && stage.rgb_outputs == 0x10c00 && stage.alpha_outputs == 0xc00;
-    constant_alpha = fixed && prog_textures == 1 && prog_control == 2 &&
+    constant_alpha = fixed && stage0_2d && prog_control == 2 &&
         matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00) && matches(1, 0x200c, 0xc00, 0x111c0000, 0xc00);
-    texture_rgba = fixed && prog_textures == 1 && prog_control == 1 &&
+    texture_rgba = fixed && stage0_2d && prog_control == 1 &&
         matches(0, 0x08200000, 0xc00, 0x18200000, 0xc00);
     add_primary_texture = matches(0, 0x08202004, 0xc00, 0x2014, 0xc00);
-    single_add = fixed && prog_textures == 1 && prog_control == 1 && add_primary_texture;
-    interpolate_texture = fixed && prog_textures == 1 && prog_control == 1 &&
+    single_add = fixed && stage0_2d && prog_control == 1 && add_primary_texture;
+    interpolate_texture = fixed && stage0_2d && prog_control == 1 &&
         matches(0, 0x08113104, 0xc00, 0x2014, 0xc00);
     single = double_rgb || constant_alpha || texture_rgba || interpolate_texture || single_add || (prog_control == 1 && (diffuse || modulate || vertex_alpha || texture_rgb || texture_rgb_modulated_alpha || point_sprite) &&
                         stage.rgb_outputs == 0xc00 && stage.alpha_outputs == 0xc00);
     // The second stage multiplies R0 by V0, without reading T1.
-    repeat_diffuse = fixed && prog_control == 2 && prog_textures == 0x21 &&
+    repeat_diffuse = fixed && prog_control == 2 && stage0_2d &&
         matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00) && matches(1, 0x040c0000, 0xc00, 0x141c0000, 0xc00);
-    texture_then_diffuse = fixed && prog_control == 2 && prog_textures == 0x21 &&
+    texture_then_diffuse = fixed && prog_control == 2 && stage0_2d &&
         matches(0, 0x08200000, 0xc00, 0x18200000, 0xc00) && matches(1, 0x040c0000, 0xc00, 0x141c0000, 0xc00);
     // Each reflection stage either adds its sample or interpolates with the shared C0 alpha.
     blend_first = matches(1, 0x0911310c, 0xc00, 0x201c, 0xc00);
@@ -1359,7 +1358,7 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
         matches(3, 0x0b0c0000, 0xc00, 0x1b1c0000, 0xc00);
     dual_projector = fixed && ((prog_control == 3 && prog_textures == 0x442) || dual_projector_detail) &&
         add_primary_texture && add_first && matches(2, 0x0a0c0000, 0xc00, 0x1a1c0000, 0xc00);
-    projector_only = fixed && prog_control == 1 && prog_textures == 2 && add_primary_texture;
+    projector_only = fixed && prog_control == 1 && (prog_textures & 0x1fu) == 2u && add_primary_texture;
     projector = projector_only || dual_projector || projector_detail || (fixed && prog_control == 2 && prog_textures == 0x22 && add_primary_texture &&
         matches(1, 0x090c0000, 0xc00, 0x191c0000, 0xc00));
     pair_then_primary = fixed && prog_control == 3 && (prog_textures == 0x421 || prog_textures == 0x463) &&
@@ -1386,7 +1385,7 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
     detail_reflections = fixed && prog_control == 4 && (prog_textures == 0x18c21 || prog_textures == 0x8421) &&
         matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00) && matches(1, 0x090c0000, 0xc00, 0x191c0000, 0xc00) &&
         blend_second && matches(3, 0x0b20200c, 0xc00, 0x201c, 0xc00);
-    single_cube = fixed && prog_control == 1 && prog_textures == 3 &&
+    single_cube = fixed && prog_control == 1 && (prog_textures & 0x1fu) == 3u &&
         (add_primary_texture || matches(0, 0x08113104, 0xc00, 0x2014, 0xc00));
     triple_cube = fixed && prog_control == 3 && prog_textures == 0xc63 &&
         matches(0, 0x08113104, 0xc00, 0x2014, 0xc00) && (blend_first || add_first) && (blend_second || add_second);

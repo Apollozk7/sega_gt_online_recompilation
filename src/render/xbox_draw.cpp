@@ -149,9 +149,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     if (fixed && points && !material.single && !material.repeat_diffuse && !material.texture_then_diffuse)
         cpu.stop(cpu.eip, "Xbox textured fixed-function points");
     const unsigned first_reflection = material.slots.first_reflection;
-    const bool radial_fog = fixed && fog_enabled && final_abcd == 0x130e0300 && fog_mode == 0x2601 && fog_coordinate == 1;
+    const bool radial_fog = fixed && fog_enabled &&
+        (final_abcd == 0x130e0300u || (!specular && final_abcd == 0x130c0300u)) &&
+        fog_mode == 0x2601 && fog_coordinate == 1;
     const bool valid_final_abcd = radial_fog ||
-        (material.point_sprite ? (final_abcd == 0xcu || final_abcd == 0xeu) : final_abcd == (material.four_tap ? 0xcu : 0xeu));
+        (material.four_tap ? final_abcd == 0xcu : (final_abcd == 0xeu || ((material.point_sprite || !specular) && final_abcd == 0xcu)));
     if ((!material.single && !material.repeat_diffuse && !material.texture_then_diffuse && !material.preview_color && !material.negative_filter && !material.print_filter && !material.edge_filter && !material.glare_extract && !material.glare_sum && !material.reflections && !material.texture_mix && !material.four_tap && !material.projector) ||
         !valid_final_abcd || final_efg != 0x1c80)
     {
