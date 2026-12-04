@@ -458,6 +458,7 @@ struct XboxInterpolationState
     std::vector<std::array<float, 4>> last_subframe_uv0;
     std::vector<std::array<float, 4>> last_subframe_uv1;
     std::vector<std::array<float, 4>> last_subframe_w;
+    std::vector<std::array<float, 16>> last_subframe_mv;
     std::vector<uint8_t> last_subframe_valid;
     uint64_t last_subframe_recording_frame = 0;
 

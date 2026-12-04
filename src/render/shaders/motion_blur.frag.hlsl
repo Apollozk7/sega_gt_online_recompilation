@@ -305,7 +305,7 @@ bool faceHit(spinner s, float3 direction, out float t)
 {
     t = 0.0;
     float facing = dot(direction, s.axis);
-    if (!s.disc || abs(facing) < 0.05)
+    if (!s.disc || abs(facing) < 0.25)
         return false;
 
     float side  = dot(s.pivot, s.axis) <= 0.0 ? 1.0 : -1.0;
@@ -396,7 +396,8 @@ bool spinnerInFront(float2 uv, uint hitMask, float sceneRange, out spinner neare
             continue;
 
         float t;
-        if ((faceHit(s, direction, t) || lugHit(s, direction, t)) && t < tNearest)
+        bool allowLug = abs(dot(direction, s.axis)) >= 0.25;
+        if ((faceHit(s, direction, t) || (allowLug && lugHit(s, direction, t))) && t < tNearest)
         {
             tNearest = t;
             nearest  = s;
@@ -444,7 +445,7 @@ float3 sweepPointTrig(spinSweep w, float t, float sn, float cs)
     float3 ray      = w.ray - w.rayDrift * t;
 
     float facing = dot(ray, w.axis);
-    if (facing * facing > 0.0025 * dot(ray, ray))
+    if (facing * facing > 0.0625 * dot(ray, ray))
     {
         float distance = w.centerAlongAxis / facing;
         if (distance > 0.0)
@@ -541,12 +542,11 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
     }
     bool  hasRubber     = rubber > 0.001;
     float invColorReach = rcp(max(colorReach, 1e-6));
-    float slack         = 0.0;
-    if (hasRubber)
-    {
-        float tClosest;
-        slack = max(orbit - axleApproach(s, normalize(w.ray), tClosest), 0.0);
-    }
+    // Only open spokes viewed from the side can reveal background behind the wheel; solid
+    // rubber tread and edge-on views (e.g. rear tires in chase camera) must never pull road
+    // or bumper pixels through the opaque tire silhouette.
+    float sideView      = smoothstep(0.20, 0.45, abs(dot(normalize(w.ray), s.axis)));
+    float openMask      = (1.0 - rubber) * sideView;
 
     float perceptualPx = lengthPx * (1080.0 / max(resolution.y, 1.0));
     int   taps         = clamp((int)ceil(perceptualPx * 0.48), 5, SPIN_MAX_TAPS);
@@ -587,15 +587,7 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
 
         if (!spinnerCovers(s, tapUV))
         {
-            float exposed = saturate((behind - revealBehind) / 0.02 + 0.5);
-            if (hasRubber)
-            {
-                float3 surface  = position * (sceneDist / max(range, 1e-6));
-                float  rTap     = axleDistance(s, position);
-                float  rSurface = axleDistance(s, surface);
-                float  pressed  = saturate((rTap - rSurface) / 0.02) * step(abs(dot(s.axis, surface - s.pivot)), s.halfWidth);
-                exposed = max(exposed, rubber * pressed);
-            }
+            float exposed = saturate((behind - revealBehind) / 0.02 + 0.5) * openMask;
             still.weight += exposed;
             if (!isGap && exposed > 0.0)
             {
@@ -607,17 +599,9 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
 
         float visible  = nearSide(behind, orbit);
         float coverage = visible;
-        if (hasRubber)
-        {
-            float3 surface  = position * (sceneDist / max(range, 1e-6));
-            float  rTap     = axleDistance(s, position);
-            float  rSurface = axleDistance(s, surface);
-            coverage = visible * lerp(1.0, saturate((rSurface - rTap + slack) / 0.02 + 1.5), rubber);
-        }
-        still.weight  += visible - coverage;
 
         float  hidden = isGap ? 1.0 - saturate((ownBehind - behind) / 0.01) : saturate((behind - ownBehind) / 0.02 - 1.0);
-        float  back   = coverage * hidden;
+        float  back   = coverage * hidden * openMask;
         float  tailWeight = 1.0;
         if (hasRubber)
         {
@@ -640,19 +624,6 @@ float3 spinBlur(float2 uv, float2 resolution, float exposureScale, float noise, 
         deeper.color    += color * back;
         deeper.affinity += back * affinity;
         deeper.weight   += back;
-    }
-
-    if (!isGap && rubber > 0.0)
-    {
-        float3 beyond = w.center + orbitOffset * (1.0 + s.radius * SPIN_LUG_REACH / max(orbit, 1e-4));
-        float  viewDepth;
-        float2 beyondUV = spinScreenPoint(beyond, viewDepth);
-        if (viewDepth > 0.0 && isValidSpinUV(beyondUV) && !spinnerCovers(s, beyondUV) && spinSceneRange(beyondUV) > length(beyond))
-        {
-            float affinity  = tapAffinity(beyondUV, uv, resolution, spacingSq);
-            still.color    += spinColorAt(beyondUV) * affinity;
-            still.affinity += affinity;
-        }
     }
 
     float3 clear  = clearColor;

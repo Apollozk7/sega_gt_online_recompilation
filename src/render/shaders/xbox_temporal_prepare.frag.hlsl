@@ -68,7 +68,7 @@ Inputs main(float4 position : SV_Position, float2 uv : TEXCOORD0)
     if (vel.w > 0 && all(isfinite(vel.xy)))
     {
         result.motion = -vel.xy * dimensions.xy;
-        result.reactive = 0;
+        result.reactive = vel.w >= 31.5 ? 0.65 : 0;
     }
     else if (result.depth > 0 && result.depth < 1)
     {

@@ -1968,10 +1968,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     static thread_local std::vector<std::array<float, 4>> next_uv0;
     static thread_local std::vector<std::array<float, 4>> next_uv1;
     static thread_local std::vector<std::array<float, 4>> next_w;
+    static thread_local std::vector<std::array<float, 16>> next_mv;
     static thread_local std::vector<uint8_t> next_valid;
     next_uv0.resize(rec.draws.size());
     next_uv1.resize(rec.draws.size());
     next_w.resize(rec.draws.size());
+    next_mv.resize(rec.draws.size());
     next_valid.assign(rec.draws.size(), 0);
 
     // Track which guest offscreen textures have been written during this replay so samplers remap cleanly.
@@ -2661,11 +2663,14 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 next_uv0[draw_idx] = c_uv0;
                 next_uv1[draw_idx] = c_uv1;
                 next_w[draw_idx] = c_w;
+                next_mv[draw_idx] = interp_mv;
                 next_valid[draw_idx] = 1;
 
                 if (op.want_velocity)
                 {
                     bool has_prev_sub_uv = false;
+                    const std::array<float, 16>* prev_wheel_mv = nullptr;
+                    const std::array<float, 16>* prev_wheel_view = nullptr;
                     if (same_rec && interp.last_subframe_valid[draw_idx])
                     {
                         p_uv0 = interp.last_subframe_uv0[draw_idx];
@@ -2673,12 +2678,19 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                         p_w = interp.last_subframe_w[draw_idx];
                         motion_layer = op.motion_layer;
                         has_prev_sub_uv = true;
+                        if (draw_idx < interp.last_subframe_mv.size() && interp.has_last_rendered_cam)
+                        {
+                            prev_wheel_mv = &interp.last_subframe_mv[draw_idx];
+                            prev_wheel_view = &interp.last_rendered_view;
+                        }
                     }
                     else if (op.has_prev_mv && can_interp_cam)
                     {
                         uv_rows_from_comp(op.prev_comp, op.viewport_offset, op.size_scale, op.raster_origin, p_uv0, p_uv1, p_w);
                         motion_layer = op.motion_layer;
                         has_prev_sub_uv = true;
+                        prev_wheel_mv = &op.prev_mv;
+                        prev_wheel_view = &rec.prev_camera.view;
                     }
                     else if (op.motion_layer != 0.0f)
                     {
@@ -2686,6 +2698,44 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                         p_uv1 = c_uv1;
                         p_w = c_w;
                         motion_layer = op.motion_layer;
+                    }
+                    if (op.is_wheel && has_prev_sub_uv && prev_wheel_mv && prev_wheel_view && have_cam)
+                    {
+                        const auto mul_dir = [](const std::array<float, 3>& d, const std::array<float, 16>& m) -> std::array<float, 3>
+                        {
+                            return {
+                                d[0] * m[0] + d[1] * m[4] + d[2] * m[8],
+                                d[0] * m[1] + d[1] * m[5] + d[2] * m[9],
+                                d[0] * m[2] + d[1] * m[6] + d[2] * m[10]
+                            };
+                        };
+                        const auto& pmv = *prev_wheel_mv;
+                        const std::array<float, 3> c1_curr{interp_mv[1], interp_mv[5], interp_mv[9]};
+                        const std::array<float, 3> c1_prev{pmv[1], pmv[5], pmv[9]};
+                        const std::array<float, 3> c2_prev{pmv[2], pmv[6], pmv[10]};
+                        const float len1 = std::sqrt(c1_prev[0] * c1_prev[0] + c1_prev[1] * c1_prev[1] + c1_prev[2] * c1_prev[2]);
+                        const float len2 = std::sqrt(c2_prev[0] * c2_prev[0] + c2_prev[1] * c2_prev[1] + c2_prev[2] * c2_prev[2]);
+                        if (len1 > 1e-5f && len2 > 1e-5f)
+                        {
+                            const auto y_prev = mul_dir(mul_dir(c1_curr, interp_inv_view_arr), *prev_wheel_view);
+                            const float a = (y_prev[0] * c1_prev[0] + y_prev[1] * c1_prev[1] + y_prev[2] * c1_prev[2]) / len1;
+                            const float b = (y_prev[0] * c2_prev[0] + y_prev[1] * c2_prev[1] + y_prev[2] * c2_prev[2]) / len2;
+                            const float ab = std::hypot(a, b);
+                            if (ab > 1e-4f)
+                            {
+                                const float cs = a / ab;
+                                const float sn = b / ab;
+                                auto rot_cols = [cs, sn](std::array<float, 4>& r)
+                                {
+                                    const float r1 = r[1], r2 = r[2];
+                                    r[1] = cs * r1 + sn * r2;
+                                    r[2] = -sn * r1 + cs * r2;
+                                };
+                                rot_cols(p_uv0);
+                                rot_cols(p_uv1);
+                                rot_cols(p_w);
+                            }
+                        }
                     }
                     if (use_motion_blur && op.is_wheel && op.wheel_slot < 64 && motion_layer >= 32.0f &&
                         std::fabs(op.wheel_delta_spin) > 1e-5f)
@@ -3290,6 +3340,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     interp.last_subframe_uv0.swap(next_uv0);
     interp.last_subframe_uv1.swap(next_uv1);
     interp.last_subframe_w.swap(next_w);
+    interp.last_subframe_mv.swap(next_mv);
     interp.last_subframe_valid.swap(next_valid);
     interp.last_subframe_recording_frame = rec.guest_frame;
     rec.presented_once = true;

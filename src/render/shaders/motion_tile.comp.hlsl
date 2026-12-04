@@ -12,7 +12,7 @@ cbuffer Settings : register(b0, space2)
 
 float2 halfMotion(float4 motion)
 {
-    if (motion.w == 0 || !all(isfinite(motion.xy)))
+    if (motion.w == 0 || motion.w >= 31.5 || !all(isfinite(motion.xy)))
         return 0;
     float2 pixels = motion.xy * dimensions.xy * exposure.x;
     return pixels * min(1.0, exposure.y / max(length(pixels), 0.0001));

@@ -1743,6 +1743,47 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         interp_has_prev_mv = true;
                         interp_prev_mv = prev_entry->model_view;
                         interp_prev_comp = prev_entry->composite;
+                        if (indexed_motion_mesh.rotating_wheel() && has_mv && previous_camera.valid)
+                        {
+                            // Remove the wheel's axle spin from screen-space velocity so upscalers,
+                            // frame generation, and temporal AO/SSGI follow the wheel silhouette instead
+                            // of a large rotational chord pointing onto the road or bumper.
+                            const auto mul_dir = [](const std::array<float, 3>& d, const std::array<float, 16>& m) -> std::array<float, 3>
+                            {
+                                return {
+                                    d[0] * m[0] + d[1] * m[4] + d[2] * m[8],
+                                    d[0] * m[1] + d[1] * m[5] + d[2] * m[9],
+                                    d[0] * m[2] + d[1] * m[6] + d[2] * m[10]
+                                };
+                            };
+                            const auto& pmv = prev_entry->model_view;
+                            const std::array<float, 3> c1_curr{model_view[0][1], model_view[0][5], model_view[0][9]};
+                            const std::array<float, 3> c1_prev{pmv[1], pmv[5], pmv[9]};
+                            const std::array<float, 3> c2_prev{pmv[2], pmv[6], pmv[10]};
+                            const float len1 = std::sqrt(c1_prev[0] * c1_prev[0] + c1_prev[1] * c1_prev[1] + c1_prev[2] * c1_prev[2]);
+                            const float len2 = std::sqrt(c2_prev[0] * c2_prev[0] + c2_prev[1] * c2_prev[1] + c2_prev[2] * c2_prev[2]);
+                            if (len1 > 1e-5f && len2 > 1e-5f)
+                            {
+                                const auto y_prev = mul_dir(mul_dir(c1_curr, current_inv_view), previous_camera.view);
+                                const float a = (y_prev[0] * c1_prev[0] + y_prev[1] * c1_prev[1] + y_prev[2] * c1_prev[2]) / len1;
+                                const float b = (y_prev[0] * c2_prev[0] + y_prev[1] * c2_prev[1] + y_prev[2] * c2_prev[2]) / len2;
+                                const float ab = std::hypot(a, b);
+                                if (ab > 1e-4f)
+                                {
+                                    const float cs = a / ab;
+                                    const float sn = b / ab;
+                                    auto rot_cols = [cs, sn](std::array<float, 4>& r)
+                                    {
+                                        const float r1 = r[1], r2 = r[2];
+                                        r[1] = cs * r1 + sn * r2;
+                                        r[2] = -sn * r1 + cs * r2;
+                                    };
+                                    rot_cols(constants.prev_uv_row0);
+                                    rot_cols(constants.prev_uv_row1);
+                                    rot_cols(constants.prev_w_row);
+                                }
+                            }
+                        }
                         if (interp_recording_active() && !interp.current->has_moving_3d)
                         {
                             for (size_t k = 0; k < 16; ++k)
