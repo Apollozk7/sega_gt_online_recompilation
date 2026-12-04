@@ -1,6 +1,7 @@
 #include "app/package_paths.h"
 #include "app/launcher_adapter.h"
 #include "app_version.h"
+#include "render/hd_textures.h"
 #include "settings_defaults.h"
 #include "recompilation_launcher.h"
 #include <algorithm>
@@ -147,6 +148,7 @@ const Presentation presentation[]{
     {"graphics", "graphics_upgrades", graphics_section, L"Enhanced graphics", "Master switch for visual upgrades (Ctrl+G in game)"},
     {"graphics", "mirror_resolution_multiplier", graphics_section, L"Mirror resolution", nullptr},
     {"graphics", "pbr", graphics_section, L"Materials & lighting", "PBR car paint, track lighting and headlights"},
+    {"graphics", "hd_textures", graphics_section, L"HD textures", "High-resolution PBR texture pack with normal, roughness and metalness maps"},
     {"graphics", "shadows", graphics_section, L"Shadows", "Cascaded, player car, headlight & screen-space shadows"},
     {"graphics", "screen_space_lighting", graphics_section, L"Screen Space Lighting", "Ambient occlusion with one diffuse light bounce"},
     {"graphics", "ssr", graphics_section, L"Reflections", "Live environment and screen-space reflections"},
@@ -172,7 +174,6 @@ const Presentation presentation[]{
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
-    {"game", "high_quality_ui", interface_section, L"HD UI textures", "4x shape-faithful upscaling for menus, badges and HUD"},
     {"game", "speedometer_mph", interface_section, L"MPH speedometer", "Display speed in MPH instead of km/h"},
     {"game", "hide_car_scene_ui_on_idle", interface_section, L"Hide idle UI", "Hide menus after 10s idle in car views"},
     {"game", "garage_sorting_favourites", interface_section, L"Garage & menus", "Sorting, favourites and remembered selections"},
@@ -259,6 +260,21 @@ void present(Field& f, int index)
         f.value = "false";
     }
 #endif
+    if (f.key == "hd_textures")
+    {
+        const size_t count = hd_texture_pack_count();
+        if (count == 0)
+        {
+            f.unavailable = true;
+            f.summary = L"Pack not installed — extract textures/ next to the executable";
+            f.initial = "false";
+            f.value = "false";
+        }
+        else
+        {
+            f.summary = L"Curated HD PBR & UI texture pack (" + std::to_wstring(count) + L" textures installed)";
+        }
+    }
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
     if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
@@ -366,7 +382,17 @@ std::vector<Field> schema()
 void save(const std::vector<Field>& fields,
           const std::filesystem::path& destination = preferences())
 {
-    auto text = serialize(fields);
+    // Do not lock an optional uninstalled pack to false in saved preferences so
+    // it auto-enables cleanly the moment the user drops textures/ next to the exe.
+    std::vector<Field> persistable;
+    persistable.reserve(fields.size());
+    for (const auto& f : fields)
+    {
+        if (f.key == "hd_textures" && f.unavailable)
+            continue;
+        persistable.push_back(f);
+    }
+    auto text = serialize(persistable);
     std::istringstream input(text);
     parse_pc_settings(input, destination);
     std::filesystem::create_directories(destination.parent_path());
@@ -477,6 +503,8 @@ std::vector<Field> restore()
         }
         if (f.key == "upscaler" && f.value == "auto")
             f.value = "fsr";
+        if (f.unavailable)
+            f.value = f.initial;
     }
     return fields;
 }

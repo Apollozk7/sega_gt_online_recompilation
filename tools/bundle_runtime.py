@@ -63,9 +63,6 @@ else:
 
 files += [
     ("assets/sssr-blue-noise.bin", root / "third_party/fidelityfx/blue_noise.bin"),
-    ("assets/ui_sr_4x_compact_pretrain.bin", root / "third_party/ui_sr/4x_compact_pretrain_fp16.bin"),
-    ("licenses/ui-sr/LICENSE", root / "third_party/ui_sr/LICENSE"),
-    ("licenses/ui-sr/NOTICE.txt", root / "third_party/ui_sr/NOTICE.txt"),
     ("licenses/cortao/LICENSE", root / "third_party/cortao/LICENSE"),
     ("licenses/spartan/LICENSE.md", root / "third_party/spartan/LICENSE.md"),
 ]

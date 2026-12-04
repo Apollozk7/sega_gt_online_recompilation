@@ -1038,18 +1038,18 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             g.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(g.renderer), std::memory_order_relaxed);
             g.use_mirror = sgt::host::renderer_graphics_upgrades(g.renderer);
             g.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(g.renderer), "sgt.high_quality_fonts", true);
-            {
-                bool ui_on = SDL_GetBooleanProperty(SDL_GetRendererProperties(g.renderer), "sgt.high_quality_ui", true);
-                if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
-                    ui_on = env_ui[0] != '0';
-                g.high_quality_ui = ui_on;
-            }
             g.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(g.renderer);
             g.playstation_prompts = sgt::host::active_prompt_style == sgt::host::PromptStyle::playstation &&
                                     sgt::host::renderer_qol(g.renderer, "modern_controls") &&
                                     sgt::host::renderer_qol(g.renderer, "ps5_controller_prompts");
             g.use_road_paint = sgt::host::renderer_qol(g.renderer, "grounded_road_markings");
             g.use_pbr = sgt::host::renderer_pbr(g.renderer);
+            {
+                bool hd_on = sgt::host::renderer_hd_textures(g.renderer);
+                if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
+                    hd_on = env_hd[0] != '0';
+                g.use_hd_textures = hd_on;
+            }
             g.use_ssr = sgt::host::renderer_ssr(g.renderer);
             g.use_ssgi = sgt::host::renderer_ssgi(g.renderer);
             g.use_shafts = sgt::host::renderer_volumetric_lighting(g.renderer);
@@ -2794,28 +2794,28 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             };
             bool table_full = false;
             bool refl_sampler_changed = false;
+            const bool has_hd_normal = op.uses_draw_table && !op.refl_table && !op.material_diffuse && op.hd_normal != nullptr;
+            const bool has_hd_orm = op.uses_draw_table && !op.refl_table && !op.material_diffuse && op.hd_orm != nullptr;
+            const SDL_GPUTextureSamplerBinding hd_normal_binding{op.hd_normal, samplers[0].sampler};
+            const SDL_GPUTextureSamplerBinding hd_orm_binding{op.hd_orm, samplers[0].sampler};
             if (op.uses_draw_table && !op.refl_table)
             {
                 if (!op.material_diffuse)
                 {
-                    unsigned s0 = 0;
-                    while (s0 < group_texture_count && !match_pair(group_textures[s0], samplers[0])) ++s0;
-                    if (op.table_mix && op.sampler_count >= 2)
-                    {
-                        if (match_pair(samplers[0], samplers[1]))
-                            table_full = (s0 == group_textures.size());
-                        else
-                        {
-                            unsigned s1 = 0;
-                            while (s1 < group_texture_count && !match_pair(group_textures[s1], samplers[1])) ++s1;
-                            const unsigned need = unsigned(s0 == group_texture_count) + unsigned(s1 == group_texture_count);
-                            table_full = (group_texture_count + need > group_textures.size());
-                        }
-                    }
-                    else
-                    {
-                        table_full = (s0 == group_textures.size());
-                    }
+                    unsigned need = 0;
+                    SDL_GPUTextureSamplerBinding pending[4]{};
+                    const auto check_slot = [&](const SDL_GPUTextureSamplerBinding& b) {
+                        for (unsigned i = 0; i < group_texture_count; ++i)
+                            if (match_pair(group_textures[i], b)) return;
+                        for (unsigned i = 0; i < need; ++i)
+                            if (match_pair(pending[i], b)) return;
+                        pending[need++] = b;
+                    };
+                    check_slot(samplers[0]);
+                    if (op.table_mix && op.sampler_count >= 2) check_slot(samplers[1]);
+                    if (has_hd_normal) check_slot(hd_normal_binding);
+                    if (has_hd_orm) check_slot(hd_orm_binding);
+                    table_full = (group_texture_count + need > group_textures.size());
                 }
             }
             else if (op.uses_draw_table && op.refl_table && op.sampler_count)
@@ -2915,7 +2915,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
 
                 // Pack up to 16 unique textures per indirect draw group (matching xbox_draw.cpp).
-                uint32_t slot0 = 0, slot1 = 0;
+                uint32_t slot0 = 0, slot1 = 0, slot_normal = 0, slot_orm = 0;
                 if (!op.refl_table)
                 {
                     if (op.material_diffuse)
@@ -2934,6 +2934,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                         slot0 = alloc_slot(samplers[0]);
                         if (op.table_mix && op.sampler_count >= 2)
                             slot1 = alloc_slot(samplers[1]);
+                        if (has_hd_normal)
+                            slot_normal = alloc_slot(hd_normal_binding);
+                        if (has_hd_orm)
+                            slot_orm = alloc_slot(hd_orm_binding);
                     }
                 }
                 else if (op.sampler_count && refl_sampler_changed)
@@ -2982,7 +2986,9 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 DrawTableEntry entry{};
                 std::memcpy(&entry, &rec.draw_entries[op.draw_entry_index], sizeof(entry));
                 if (!op.refl_table)
-                    entry.draw_meta[0] = slot0 | (slot1 << 4);
+                    entry.draw_meta[0] = slot0 | (slot1 << 4) |
+                        (has_hd_normal ? ((slot_normal << 8) | (1u << 16)) : 0u) |
+                        (has_hd_orm ? ((slot_orm << 12) | (1u << 17)) : 0u);
                 entry.draw_meta[1] = light_base;
                 if (mv_changed)
                 {

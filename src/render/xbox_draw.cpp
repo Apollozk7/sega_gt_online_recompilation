@@ -1920,9 +1920,6 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // Bitmap sprites and glyphs use the SDK screen program with a single asset texture.
     const bool ui_texture = !fixed && !preview && !projected_texture && !points && !pitched &&
         !sampled_target && !unit.texture && material.sampler_count == 1 && !material.projector_only;
-    const bool ui_upscale_candidate = (ui_texture || (pitched && !fixed && !preview && !projected_texture &&
-        !points && !sampled_target && !unit.texture && material.sampler_count == 1 &&
-        !material.projector_only && !material.four_tap)) && high_quality_ui;
     const bool ui_bilinear = ui_texture && anisotropic_filtering;
     if (ui_texture && logged_ui_filter != int(ui_bilinear))
     {
@@ -1930,16 +1927,16 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             << ", original filter 0x" << std::hex << unit.filter << std::dec << ".\n" << std::flush;
         logged_ui_filter = int(ui_bilinear);
     }
-    const auto sampler_for = [&](const TextureUnit& t, bool aniso, bool hd_ui_mip = false) {
+    const auto sampler_for = [&](const TextureUnit& t, bool aniso, bool hd_pbr_mip = false) {
         const unsigned minify = (t.filter >> 16) & 255;
         // Each Xbox texture stage owns its minification filter. In particular a
         // point-sampled mask must stay point-sampled beside a filtered base map.
-        aniso = aniso && (minify & 1) == 0;
-        const bool mipmapped = minify >= 3 && minify <= 6;
+        aniso = aniso && (hd_pbr_mip || (minify & 1) == 0);
+        const bool mipmapped = hd_pbr_mip || (minify >= 3 && minify <= 6);
         // Each 2D image or cube face uses U/V. W only addresses slices on a
         // volume. The replay retains its previous volume's W border mode.
         const uint32_t address = black_border_reflection(t) ? 0x030303 : (t.format & 0xf0) == 0x20 ? (t.address_mode & ~0xf0000u) | 0x10000 : t.address_mode;
-        const std::array<uint32_t, 3> key{address, t.filter, unsigned(aniso) | (unsigned(ui_bilinear) << 1) | (unsigned(hd_ui_mip) << 2)};
+        const std::array<uint32_t, 3> key{address, t.filter, unsigned(aniso) | (unsigned(ui_bilinear) << 1) | (unsigned(hd_pbr_mip) << 2)};
         const uint32_t shash = ((key[0] * 31u + key[1]) * 31u + key[2]) * 2654435761u;
         auto& last = recent_samplers[shash >> 24];
         if (last && last->first == key)
@@ -1952,13 +1949,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         auto& sampler = entry->second;
         if (sampler) return sampler;
         SDL_GPUSamplerCreateInfo desc{};
-        desc.min_filter = hd_ui_mip || ui_bilinear || !(minify & 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-        desc.mag_filter = hd_ui_mip || ui_bilinear || (t.filter >> 24) == 2 ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-        if (hd_ui_mip)
+        desc.min_filter = hd_pbr_mip || ui_bilinear || !(minify & 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        desc.mag_filter = hd_pbr_mip || ui_bilinear || (t.filter >> 24) == 2 ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        if (hd_pbr_mip)
         {
             desc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
-            desc.mip_lod_bias = -0.35f;
-            desc.max_lod = 2.f;
+            desc.mip_lod_bias = 0.f;
+            desc.max_lod = 15.f;
         }
         else if (mipmapped)
         {
@@ -1990,7 +1987,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         return sampler;
     };
     SDL_GPUTexture* texture = nullptr;
-    bool used_hd_ui = false;
+    sgt::host::HdPbrMaps hd_pbr{};
     if (!material.diffuse && !material.reflection_only && !material.projector_only)
     {
         if (sampled_target && swizzled_target->second == color_target) texture = color_target;
@@ -1998,7 +1995,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         else
         {
             const auto glyph = (ui_texture && !glyph_offsets.empty()) ? glyph_offsets.find(unit.offset) : glyph_offsets.end();
-            texture = upload_guest_texture(cpu, unit, glyph != glyph_offsets.end(), ui_upscale_candidate, &used_hd_ui);
+            texture = upload_guest_texture(cpu, unit, glyph != glyph_offsets.end(), &hd_pbr);
             static const bool verify_scenes_env = SDL_getenv("SGT_VERIFY_SCENES") != nullptr;
             if (glyph != glyph_offsets.end() && verify_scenes_env)
             {
@@ -2064,7 +2061,21 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             interp_tex0_filtered = true;
     }
     if ((gaussian_ramp || material.projector_only) && !screen_pipeline) create_screen_pipeline();
-    SDL_GPUTextureSamplerBinding bindings[4]{{texture, material.diffuse ? nullptr : (gaussian_ramp || material.projector_only) ? screen_sampler : sampler_for(unit, anisotropic, used_hd_ui)}};
+    SDL_GPUTextureSamplerBinding bindings[4]{{texture, material.diffuse ? nullptr : (gaussian_ramp || material.projector_only) ? screen_sampler : sampler_for(unit, anisotropic, hd_pbr.albedo != nullptr)}};
+    if (use_pbr && fixed && !lighting && texture_table && !material.diffuse && !unlit_pbr &&
+        (hd_pbr.normal || hd_pbr.orm) && !count_visibility && !mirror_active && !preview &&
+        !projected_texture && !paint && !hud_overlay_pass &&
+        (!blend.enable_blend || showroom_floor_pass))
+    {
+        unlit_pbr = true;
+        unlit_pbr_flags = 128u | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
+        unlit_pbr_params = {0.5f, 0.0f, 0.0f, 0.0f};
+        if (stage_lighting.valid)
+        {
+            unlit_sun_dir = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.direct_share};
+            unlit_sun_radiance = {stage_lighting.scenery_diffuse[0], stage_lighting.scenery_diffuse[1], stage_lighting.scenery_diffuse[2], stage_lighting.scenery_strength};
+        }
+    }
     if (material.projector)
     {
         const auto& t = texture_units[0];
@@ -3050,30 +3061,42 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const bool blend_constants = blend.enable_blend && (constant(blend.src_color_blendfactor) || constant(blend.dst_color_blendfactor));
         const bool blend_changed = blend_constants && (!shared_pass || mesh_blend_alpha != blend_constant_alpha);
         const bool table_mix = table && material.texture_mix;
+        const bool has_hd_normal = table && !material.diffuse && hd_pbr.normal != nullptr;
+        const bool has_hd_orm = table && !material.diffuse && hd_pbr.orm != nullptr;
+        const SDL_GPUTextureSamplerBinding hd_normal_binding{hd_pbr.normal, bindings[0].sampler};
+        const SDL_GPUTextureSamplerBinding hd_orm_binding{hd_pbr.orm, bindings[0].sampler};
         const auto match_pair = [](const auto& a, const auto& b) { return a.texture == b.texture && a.sampler == b.sampler; };
-        unsigned slot = 0, slot1 = 0;
+        unsigned slot = 0, slot1 = 0, slot_normal = 0, slot_orm = 0;
         bool table_full = false;
         if (table && !material.diffuse)
         {
-            while (slot < group_texture_count && !match_pair(group_textures[slot], bindings[0])) ++slot;
+            unsigned need = 0;
+            const auto check_binding = [&](const SDL_GPUTextureSamplerBinding& b, const SDL_GPUTextureSamplerBinding* added, unsigned added_count) -> unsigned {
+                for (unsigned i = 0; i < group_texture_count; ++i)
+                    if (match_pair(group_textures[i], b)) return i;
+                for (unsigned i = 0; i < added_count; ++i)
+                    if (match_pair(added[i], b)) return group_texture_count + i;
+                return group_texture_count + added_count;
+            };
+            SDL_GPUTextureSamplerBinding pending[4]{};
+            slot = check_binding(bindings[0], pending, need);
+            if (slot == group_texture_count + need) pending[need++] = bindings[0];
             if (table_mix)
             {
-                if (match_pair(bindings[0], bindings[1]))
-                {
-                    slot1 = slot;
-                    table_full = (slot == group_textures.size());
-                }
-                else
-                {
-                    while (slot1 < group_texture_count && !match_pair(group_textures[slot1], bindings[1])) ++slot1;
-                    const unsigned need = unsigned(slot == group_texture_count) + unsigned(slot1 == group_texture_count);
-                    table_full = (group_texture_count + need > group_textures.size());
-                }
+                slot1 = check_binding(bindings[1], pending, need);
+                if (slot1 == group_texture_count + need) pending[need++] = bindings[1];
             }
-            else
+            if (has_hd_normal)
             {
-                table_full = (slot == group_textures.size());
+                slot_normal = check_binding(hd_normal_binding, pending, need);
+                if (slot_normal == group_texture_count + need) pending[need++] = hd_normal_binding;
             }
+            if (has_hd_orm)
+            {
+                slot_orm = check_binding(hd_orm_binding, pending, need);
+                if (slot_orm == group_texture_count + need) pending[need++] = hd_orm_binding;
+            }
+            table_full = (group_texture_count + need > group_textures.size());
         }
         const bool sampler_change = table ? (!material.diffuse && table_full) : !material.diffuse && (!shared_pass || !mesh_pipeline || group_texture_count || mesh_sampler_count != material.sampler_count ||
             !std::equal(bindings, bindings + material.sampler_count, mesh_samplers.begin(),
@@ -3101,7 +3124,6 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (profile_end_ms && same_bindings && !same_state && argument_count != group_start &&
             group_indexed == indexed && (!indexed || mesh_index_binding == index_buffer))
             ++profile_uniform_group_breaks;
-        bool flushed_group = false;
         if (shared_pass && (!same_state || group_indexed != indexed || (indexed && mesh_index_binding != index_buffer)))
         {
             if (profile_end_ms && argument_count != group_start)
@@ -3159,7 +3181,6 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
             }
             flush_mesh_group();
-            flushed_group = true;
         }
         uint32_t draw_instance = slot;
         if (uses_draw_table)
@@ -3168,32 +3189,21 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             {
                 if (material.diffuse)
                 {
-                    slot = slot1 = 0;
+                    slot = slot1 = slot_normal = slot_orm = 0;
                     if (!group_texture_count) group_textures[group_texture_count++] = {dummy_table_texture, dummy_table_sampler};
-                }
-                else if (flushed_group)
-                {
-                    slot = 0;
-                    group_textures[group_texture_count++] = bindings[0];
-                    if (table_mix)
-                    {
-                        if (match_pair(bindings[0], bindings[1])) slot1 = 0;
-                        else { slot1 = 1; group_textures[group_texture_count++] = bindings[1]; }
-                    }
                 }
                 else
                 {
-                    const unsigned orig_count = group_texture_count;
-                    if (slot == orig_count) group_textures[group_texture_count++] = bindings[0];
-                    if (table_mix)
-                    {
-                        if (match_pair(bindings[0], bindings[1])) slot1 = slot;
-                        else if (slot1 == orig_count)
-                        {
-                            slot1 = group_texture_count;
-                            group_textures[group_texture_count++] = bindings[1];
-                        }
-                    }
+                    const auto alloc_table_slot = [&](const SDL_GPUTextureSamplerBinding& b) -> unsigned {
+                        unsigned idx = 0;
+                        while (idx < group_texture_count && !match_pair(group_textures[idx], b)) ++idx;
+                        if (idx == group_texture_count) group_textures[group_texture_count++] = b;
+                        return idx;
+                    };
+                    slot = alloc_table_slot(bindings[0]);
+                    if (table_mix) slot1 = alloc_table_slot(bindings[1]);
+                    if (has_hd_normal) slot_normal = alloc_table_slot(hd_normal_binding);
+                    if (has_hd_orm) slot_orm = alloc_table_slot(hd_orm_binding);
                 }
             }
             if (!shared_pass || !mesh_texture_slots_bound)
@@ -3347,7 +3357,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             const uint32_t mode = (refl_table ? 3u : material.diffuse ? 1u : table_mix ? 2u : 0u) |
                 (fragment[8][3] != 0.f ? 0x100u : 0u) | (fragment[9][3] != 0.f ? 0x200u : 0u);
-            entry.draw_meta = {slot | (slot1 << 4), light_offset, cull_op, mode};
+            const uint32_t packed_slots = slot | (slot1 << 4) |
+                (has_hd_normal ? ((slot_normal << 8) | (1u << 16)) : 0u) |
+                (has_hd_orm ? ((slot_orm << 12) | (1u << 17)) : 0u);
+            entry.draw_meta = {packed_slots, light_offset, cull_op, mode};
             entry.prev_uv_row0 = constants.prev_uv_row0;
             entry.prev_uv_row1 = constants.prev_uv_row1;
             entry.prev_w_row = constants.prev_w_row;
@@ -3560,6 +3573,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.table_mix = rec_table && material.texture_mix;
         op.material_diffuse = material.diffuse;
         op.track_lighting = track_lighting;
+        op.hd_normal = (rec_table && !material.diffuse) ? hd_pbr.normal : nullptr;
+        op.hd_orm = (rec_table && !material.diffuse) ? hd_pbr.orm : nullptr;
         op.sampler_count = uint8_t(material.sampler_count);
         for (unsigned s = 0; s < material.sampler_count && s < 4u; ++s)
         {

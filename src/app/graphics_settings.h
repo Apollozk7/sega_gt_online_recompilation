@@ -81,7 +81,6 @@ struct GraphicsSettings
 {
     bool graphics_upgrades = true;
     bool high_quality_fonts = true;
-    bool high_quality_ui = true;
     GameplaySettings gameplay;
     WheelSettings wheel;
     OcclusionSettings occlusion;
@@ -112,6 +111,7 @@ struct GraphicsSettings
     std::string xess_mode = "quality";
     bool frame_generation = false;
     bool pbr = true;
+    bool hd_textures = true;
     bool screen_space_lighting = true;
     bool gtao = true;
     bool shadows = true;
@@ -153,6 +153,7 @@ bool renderer_hdr(SDL_Renderer*);
 bool renderer_fxaa(SDL_Renderer*);
 bool renderer_motion_blur(SDL_Renderer*);
 bool renderer_depth_of_field(SDL_Renderer*);
+bool renderer_hd_textures(SDL_Renderer*);
 bool renderer_shadows(SDL_Renderer*);
 bool renderer_ssr(SDL_Renderer*);
 bool renderer_ssgi(SDL_Renderer*);

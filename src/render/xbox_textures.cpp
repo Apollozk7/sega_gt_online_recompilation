@@ -700,67 +700,9 @@ SDL_GPUTexture* XboxGraphics::rasterized_glyph(SampledTexture& image, unsigned w
     return image.glyph;
 }
 
-void XboxGraphics::evict_hd_ui_cache()
+SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph, sgt::host::HdPbrMaps* out_hd_pbr)
 {
-    const uint64_t k_max_hd_ui_bytes = low_vram ? (48ull << 20) : (160ull << 20);
-    while (hd_ui_vram_bytes > k_max_hd_ui_bytes)
-    {
-        SampledTexture* victim = nullptr;
-        for (auto& entry : sampled_textures)
-        {
-            auto& tex = entry.second;
-            if (!tex.hd_ui || tex.hd_ui_last_frame == hd_ui_frame_index) continue;
-            if (!victim || tex.hd_ui_last_frame < victim->hd_ui_last_frame)
-                victim = &tex;
-        }
-        if (!victim) break;
-        defer_or_release_texture(victim->hd_ui);
-        victim->hd_ui = nullptr;
-        hd_ui_vram_bytes = hd_ui_vram_bytes > victim->hd_ui_bytes ? hd_ui_vram_bytes - victim->hd_ui_bytes : 0;
-        victim->hd_ui_bytes = 0;
-    }
-}
-
-SDL_GPUTexture* XboxGraphics::hd_ui_texture(SampledTexture& image, unsigned width, unsigned height, bool has_alpha)
-{
-    if (image.hd_ui)
-    {
-        image.hd_ui_last_frame = hd_ui_frame_index;
-        return image.hd_ui;
-    }
-    if (image.hd_ui_dynamic || !ui_upscaler.available()) return nullptr;
-    const uint32_t pixels = width * height;
-    static const bool unlimited_budget =
-        SDL_getenv("SGT_CAPTURE_MENU_PPM") != nullptr ||
-        SDL_getenv("SGT_CAPTURE_BOOT_PPM") != nullptr ||
-        SDL_getenv("SGT_CAPTURE_RESULT_PPM") != nullptr ||
-        SDL_getenv("SGT_VERIFY_SCENES") != nullptr;
-    if (!unlimited_budget && hd_ui_frame_pixels > 0 && hd_ui_frame_pixels + pixels > 131072u)
-        return nullptr;
-
-    auto* cmd = draw_commands();
-    auto* upscaled = ui_upscaler.upscale(cmd, image.texture, width, height, has_alpha);
-    if (!upscaled) return nullptr;
-
-    image.hd_ui = upscaled;
-    // 4x RGBA8 base + 2x + 1x mip chain (~1.33x of base level)
-    image.hd_ui_bytes = uint32_t(uint64_t(width) * height * 16ull * 4ull * 4ull / 3ull);
-    image.hd_ui_last_frame = hd_ui_frame_index;
-    hd_ui_vram_bytes += image.hd_ui_bytes;
-    hd_ui_frame_pixels += pixels;
-    if (!hd_ui_logged)
-    {
-        hd_ui_logged = true;
-        SDL_Log("HD UI textures: AI upscaler active (first texture %ux%u -> %ux%u, alpha=%d).",
-                width, height, width * 4u, height * 4u, has_alpha ? 1 : 0);
-    }
-    evict_hd_ui_cache();
-    return image.hd_ui;
-}
-
-SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph, bool ui_upscale, bool* out_used_hd_ui)
-{
-    if (out_used_hd_ui) *out_used_hd_ui = false;
+    if (out_hd_pbr) *out_hd_pbr = {};
     const auto format = (unit.format >> 8) & 255;
     const bool rgb565 = format == 5 || format == 0x11;
     const unsigned texel_bytes = format == 0 ? 1 : rgb565 ? 2 : 4;
@@ -831,15 +773,39 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     {
         if (hd_sprite_id) return hd_sprite_texture(image, hd_sprite_id, width, height);
         if (glyph) return rasterized_glyph(image, width, height);
-        if (ui_upscale && high_quality_ui && !volume && format != 0 &&
-            sgt::host::UiUpscaler::eligible(width, height) &&
-            (!pitched || (image.hd_ui_upload_frame != 0 && hd_ui_frame_index >= image.hd_ui_upload_frame + 2)))
+        if (use_hd_textures && !volume && hd_texture_pack.has_entries())
         {
-            const bool has_alpha = format != 5 && format != 0x11 && format != 7 && format != 0x1e;
-            if (auto* upscaled = hd_ui_texture(image, width, height, has_alpha))
+            if (!image.mip0_hash_valid && !image.pixels.empty())
             {
-                if (out_used_hd_ui) *out_used_hd_ui = true;
-                return upscaled;
+                const size_t mip0_bytes = compressed
+                    ? size_t((width + 3u) / 4u) * size_t((height + 3u) / 4u) * size_t(block_bytes)
+                    : pitched ? size_t(unit.pitch) * size_t(height) : size_t(width) * size_t(height) * size_t(texel_bytes);
+                if (mip0_bytes > 0 && mip0_bytes <= image.pixels.size())
+                {
+                    image.mip0_hash = sgt::host::HdTexturePack::fnv64(image.pixels.data(), mip0_bytes);
+                    image.mip0_hash_valid = true;
+                    static const bool debug_hd = SDL_getenv("SGT_DEBUG_HD_TEXTURES") != nullptr;
+                    if (debug_hd && compressed && width >= 64)
+                    {
+                        static std::set<uint64_t> seen_hashes;
+                        if (seen_hashes.size() < 200 && seen_hashes.insert(image.mip0_hash).second)
+                        {
+                            std::fprintf(stderr, "[HD_DEBUG] tex %ux%u fmt=0x%x levels=%u mip0=%zu hash=%016llx matched=%d\n",
+                                         width, height, format, levels, mip0_bytes,
+                                         static_cast<unsigned long long>(image.mip0_hash),
+                                         hd_texture_pack.contains(image.mip0_hash) ? 1 : 0);
+                        }
+                    }
+                }
+            }
+            if (image.mip0_hash_valid && hd_texture_pack.contains(image.mip0_hash))
+            {
+                const auto hd = hd_texture_pack.resolve(device, image.mip0_hash);
+                if (hd.albedo)
+                {
+                    if (out_hd_pbr) *out_hd_pbr = hd;
+                    return hd.albedo;
+                }
             }
         }
         return image.texture;
@@ -1008,23 +974,6 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         image.hd_sprite_id = 0;
         image.hd_sprite_greek = false;
     }
-    if (image.hd_ui)
-    {
-        defer_or_release_texture(image.hd_ui);
-        image.hd_ui = nullptr;
-        hd_ui_vram_bytes = hd_ui_vram_bytes > image.hd_ui_bytes ? hd_ui_vram_bytes - image.hd_ui_bytes : 0;
-        image.hd_ui_bytes = 0;
-    }
-    if (image.hd_ui_upload_frame && hd_ui_frame_index <= image.hd_ui_upload_frame + 120)
-    {
-        if (++image.hd_ui_uploads >= 2) image.hd_ui_dynamic = true;
-    }
-    else
-    {
-        image.hd_ui_uploads = 1;
-        image.hd_ui_dynamic = false;
-    }
-    image.hd_ui_upload_frame = hd_ui_frame_index;
     auto* pass = SDL_BeginGPUCopyPass(commands);
     if (!pass)
     {
@@ -1120,6 +1069,7 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
     image.pixels.resize(bytes);
     ++texture_revisions[image.texture];
     std::memcpy(image.pixels.data(), source, bytes);
+    image.mip0_hash_valid = false;
     image.write_protected = armed;
     image.validated_write = armed ? texture_write_epoch : 0;
     return resolve_output();

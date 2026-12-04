@@ -167,6 +167,8 @@ struct XboxInterpDrawOp
     bool material_diffuse = false;
     bool track_lighting = false;
     std::array<SDL_GPUTextureSamplerBinding, 4> samplers{};
+    SDL_GPUTexture* hd_normal = nullptr;
+    SDL_GPUTexture* hd_orm = nullptr;
     uint8_t sampler_count = 0;
     uint8_t filtered_sampler_mask = 0;
     uint8_t feedback_sampler_mask = 0;

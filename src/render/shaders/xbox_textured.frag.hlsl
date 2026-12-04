@@ -564,6 +564,10 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
 #ifdef XBOX_TEXTURE_TABLE
     float4 result;
     float3 pbrTexRgb = 1;
+#ifdef XBOX_TRACK_LIGHTING
+    gHasHdNormal = false;
+    gHasHdOrm = false;
+#endif
     const uint drawMode = dt.drawMeta.w & 15u;
     if (drawMode == 1u)
     {
@@ -587,8 +591,22 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     }
     else if (drawMode == 2u)
     {
-        float4 base = sampleTableSlot(textureSlot & 15u, uvq.xy / uvq.z);
+        float2 uv = uvq.xy / uvq.z;
+        float4 base = sampleTableSlot(textureSlot & 15u, uv);
         float4 detail = sampleTableSlot((textureSlot >> 4) & 15u, env1.xy / env1.z);
+#ifdef XBOX_TRACK_LIGHTING
+        if ((textureSlot & (1u << 16)) != 0u)
+        {
+            gHdNormalXY = sampleTableSlot((textureSlot >> 8) & 15u, uv).xy * 2.0 - 1.0;
+            gHdUv = uv;
+            gHasHdNormal = true;
+        }
+        if ((textureSlot & (1u << 17)) != 0u)
+        {
+            gHdOrm = sampleTableSlot((textureSlot >> 12) & 15u, uv).rgb;
+            gHasHdOrm = true;
+        }
+#endif
         pbrTexRgb = base.rgb;
         result = colorRange(base * color);
         if (alphaTest.w == 16 || alphaTest.w == 22)
@@ -638,6 +656,19 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     {
         float2 uv = uvq.xy / uvq.z;
         float4 texel = sampleTableSlot(textureSlot & 15u, uv);
+#ifdef XBOX_TRACK_LIGHTING
+        if ((textureSlot & (1u << 16)) != 0u)
+        {
+            gHdNormalXY = sampleTableSlot((textureSlot >> 8) & 15u, uv).xy * 2.0 - 1.0;
+            gHdUv = uv;
+            gHasHdNormal = true;
+        }
+        if ((textureSlot & (1u << 17)) != 0u)
+        {
+            gHdOrm = sampleTableSlot((textureSlot >> 12) & 15u, uv).rgb;
+            gHasHdOrm = true;
+        }
+#endif
         if (alphaTest.z != 0) texel.a = 1;
         pbrTexRgb = texel.rgb;
 #ifdef XBOX_TRACK_LIGHTING

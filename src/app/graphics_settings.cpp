@@ -149,6 +149,7 @@ constexpr GraphicsFlag graphics_flags[]{
     {"fidelityfx_cas", &GraphicsSettings::fidelityfx_cas},
     {"motion_blur", &GraphicsSettings::motion_blur},
     {"depth_of_field", &GraphicsSettings::depth_of_field},
+    {"hd_textures", &GraphicsSettings::hd_textures},
     {"vsync", &GraphicsSettings::vsync},
     {"hdr", &GraphicsSettings::hdr},
     {"anisotropic_filtering", &GraphicsSettings::anisotropic_filtering},
@@ -252,9 +253,6 @@ bool apply_lighting_switches(SDL_Renderer* renderer, const GraphicsSettings& set
     // Font atlases are rebuilt during asset loading, never during a race frame.
     if (!SDL_HasProperty(properties, "sgt.high_quality_fonts") &&
         !SDL_SetBooleanProperty(properties, "sgt.high_quality_fonts", settings.high_quality_fonts))
-        return false;
-    if (!SDL_HasProperty(properties, "sgt.high_quality_ui") &&
-        !SDL_SetBooleanProperty(properties, "sgt.high_quality_ui", settings.high_quality_ui))
         return false;
     if (!SDL_SetBooleanProperty(properties, "sgt.track_lighting", settings.track_lighting))
         return false;
@@ -573,12 +571,6 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: HD fonts updated.");
         }
-        if (next.high_quality_ui != previous.high_quality_ui)
-        {
-            if (!SDL_SetBooleanProperty(props, "sgt.high_quality_ui", next.high_quality_ui))
-                throw std::runtime_error(SDL_GetError());
-            std::puts("Settings: HD UI textures updated.");
-        }
         if (next.widescreen != previous.widescreen || next.ultrawide != previous.ultrawide)
         {
             if (!apply_aspect_ratio(renderer, SDL_GetRenderWindow(renderer), next.widescreen, next.ultrawide, true))
@@ -607,7 +599,7 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             std::puts("Settings: backend, HDR, resolution, temporal upscalers and frame generation apply after restarting the game.");
         if (next.fxaa != previous.fxaa || next.anisotropic_filtering != previous.anisotropic_filtering ||
             next.gran_turismo_7_tonemapping != previous.gran_turismo_7_tonemapping ||
-            next.motion_blur != previous.motion_blur || next.depth_of_field != previous.depth_of_field || next.pbr != previous.pbr ||
+            next.motion_blur != previous.motion_blur || next.depth_of_field != previous.depth_of_field || next.hd_textures != previous.hd_textures || next.pbr != previous.pbr ||
             next.gtao != previous.gtao || next.shadows != previous.shadows ||
             next.ssr != previous.ssr || next.track_lighting != previous.track_lighting ||
             next.headlight_illumination != previous.headlight_illumination ||
@@ -623,6 +615,7 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 !SDL_SetBooleanProperty(props, "sgt.gran_turismo_7_tonemapping", next.gran_turismo_7_tonemapping) ||
                 !SDL_SetBooleanProperty(props, "sgt.motion_blur", next.motion_blur) ||
                 !SDL_SetBooleanProperty(props, "sgt.depth_of_field", next.depth_of_field) ||
+                !SDL_SetBooleanProperty(props, "sgt.hd_textures", next.hd_textures) ||
                 !apply_lighting_switches(renderer, next))
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: effect switches updated without rebuilding GPU resources.");
@@ -852,11 +845,12 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
             result.graphics.high_quality_fonts = parse_boolean(key, value, fail);
             continue;
         }
+        // Retired option: runtime AI UI upscaler replaced by pre-authored HD texture packs.
         if (section == "game" && key == "high_quality_ui")
         {
             if (!seen_flags.insert(key).second)
                 fail("Duplicate " + key);
-            result.graphics.high_quality_ui = parse_boolean(key, value, fail);
+            (void)parse_boolean(key, value, fail);
             continue;
         }
         // Retired option: menus always use the original presentation.
@@ -1370,6 +1364,7 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.fxaa", fxaa);
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.motion_blur", motion_blur);
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.depth_of_field", depth_of_field);
+    SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.hd_textures", hd_textures);
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.window_mode", window_mode.c_str());
     SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.dlss.enabled", dlss_enabled);
     SDL_SetStringProperty(SDL_GetRendererProperties(renderer), "sgt.upscaler", upscaler.c_str());
@@ -1624,6 +1619,12 @@ bool renderer_depth_of_field(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.depth_of_field", true);
+}
+
+bool renderer_hd_textures(SDL_Renderer* renderer)
+{
+    return renderer_graphics_upgrades(renderer) &&
+           SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.hd_textures", true);
 }
 
 unsigned renderer_ai_skill(SDL_Renderer* renderer, unsigned event_skill)

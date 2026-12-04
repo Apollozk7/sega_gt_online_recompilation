@@ -7,7 +7,7 @@
 #include "render/frame_generation.h"
 #include "render/contact_shadows.h"
 #include "render/screen_space_reflections.h"
-#include "render/ui_upscaler.h"
+#include "render/hd_textures.h"
 #include "render/xbox_interpolation.h"
 #include "render/xbox_stage_lighting.h"
 #include <SDL3/SDL.h>
@@ -279,7 +279,8 @@ class XboxGraphics
     // values above white until SDL decodes the composed image for scRGB output.
     std::set<SDL_GPUTexture*> hdr_surfaces;
     const unsigned render_scale;
-    bool anisotropic_filtering, use_mirror, use_pbr = false, use_track_lighting = false;
+    bool anisotropic_filtering, use_mirror, use_pbr = false, use_track_lighting = false, use_hd_textures = false;
+    sgt::host::HdTexturePack hd_texture_pack;
     struct LitMaterialInputs
     {
         uint32_t texture, model, flags, shininess;
@@ -714,12 +715,6 @@ class XboxGraphics
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUTexture* glyph = nullptr;
         SDL_GPUTexture* hd_sprite = nullptr;
-        SDL_GPUTexture* hd_ui = nullptr;
-        uint32_t hd_ui_bytes = 0;
-        uint64_t hd_ui_last_frame = 0;
-        uint64_t hd_ui_upload_frame = 0;
-        uint32_t hd_ui_uploads = 0;
-        bool hd_ui_dynamic = false;
         unsigned hd_sprite_id = 0;
         bool hd_sprite_greek = false;
         std::vector<uint8_t> pixels;
@@ -727,6 +722,8 @@ class XboxGraphics
         uint64_t mapping_revision = 0, validated_write = 0;
         uint32_t first_page = 0, last_page = 0;
         bool write_protected = false;
+        uint64_t mip0_hash = 0;
+        bool mip0_hash_valid = false;
     };
     static constexpr uint32_t phys_base = 0x80000000u;
     static constexpr uint32_t phys_pages = 16384; // 64 MiB Xbox physical RAM / 4 KiB
@@ -1245,14 +1242,6 @@ class XboxGraphics
     std::atomic<float> active_camera_aspect{4.f / 3.f};
     std::atomic<bool> active_speedometer_mph{false};
     bool high_quality_fonts = false;
-    bool high_quality_ui = false;
-    sgt::host::UiUpscaler ui_upscaler;
-    uint64_t hd_ui_vram_bytes = 0;
-    uint64_t hd_ui_frame_index = 0;
-    uint32_t hd_ui_frame_pixels = 0;
-    bool hd_ui_logged = false;
-    void evict_hd_ui_cache();
-    SDL_GPUTexture* hd_ui_texture(SampledTexture& image, unsigned width, unsigned height, bool has_alpha);
     std::map<uint32_t, unsigned> glyph_offsets;
     bool greek_language = false;
     bool sprite_offsets_refreshed = false;
@@ -1270,7 +1259,7 @@ class XboxGraphics
     SDL_GPUTexture* rasterized_glyph(SampledTexture& image, unsigned width, unsigned height);
     SDL_GPUTexture* hd_sprite_texture(SampledTexture& image, unsigned id, unsigned width, unsigned height);
     SDL_GPUTexture* prompt_texture(unsigned id);
-    SDL_GPUTexture* upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph = false, bool ui_upscale = false, bool* out_used_hd_ui = nullptr);
+    SDL_GPUTexture* upload_guest_texture(Cpu& cpu, const TextureUnit& unit, bool glyph = false, sgt::host::HdPbrMaps* out_hd_pbr = nullptr);
     bool logged_textured_draw = false;
     bool verified_linear_texture = false;
     void draw_textured_vertices(Cpu& cpu, std::ostream& log, const PackedSpan* direct = nullptr);
@@ -1799,10 +1788,10 @@ public:
         active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(host), std::memory_order_relaxed);
         const auto settings = SDL_GetRendererProperties(host);
         high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
-        high_quality_ui = SDL_GetBooleanProperty(settings, "sgt.high_quality_ui", true);
-        if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
-            high_quality_ui = env_ui[0] != '0';
-        ui_upscaler.init(device);
+        use_hd_textures = sgt::host::renderer_hd_textures(host);
+        if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
+            use_hd_textures = env_hd[0] != '0';
+        hd_texture_pack.initialize();
         temporal_provider = SDL_GetStringProperty(settings, "sgt.upscaler", "off");
         if (temporal_provider == "auto")
             temporal_provider = SDL_GetBooleanProperty(settings, "sgt.dlss.enabled", true) ? "dlss" : "off";

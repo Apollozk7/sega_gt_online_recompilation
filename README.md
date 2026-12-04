@@ -88,6 +88,7 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | Feature | Details |
 | :--- | :--- |
 | **PBR & car paint** | Inferred roughness/metalness, clear-coated car paint, per-pixel course lighting, and dynamic headlights |
+| **HD texture pack (optional)** | Curated bang-for-buck pack targeting the textures you see most — 2K PBR track/showroom/tire surfaces (albedo, tangent normal, Toksvig ORM) and 4× remastered title screen, menus, badges & HUD — compressed in hardware BC7/BC5 and auto-detected by the launcher when `textures/` is placed next to the executable |
 | **Image-based lighting (IBL)** | Live sky & environment cube-map lighting and real-time car reflection updates |
 | **SSAO & indirect bounce** | CORTAO screen-space ambient occlusion with one diffuse indirect light bounce (SSGI) |
 | **Shadows** | Cascaded sun shadow maps, dedicated player-car shadow map, headlight shadows, and screen-space contact shadows |
@@ -109,7 +110,6 @@ Press **`Ctrl+G`** anytime in-game to toggle all visual enhancements on or off l
 | **Aspect ratio** | 4:3 original, 16:9 widescreen, and 21:9 ultrawide with automatic HUD and menu anchoring |
 | **Frame rate & V-Sync** | 30–1000 FPS cap (or `0` = uncapped) with live V-Sync; game physics stay locked at 60 Hz |
 | **HD fonts** | 4× traced and re-rasterized bitmap UI fonts for crisp high-DPI text |
-| **HD UI textures** | Live-toggleable 4× shape-faithful super-resolution (non-GAN, text-preserving) for menus, badges, logos, panels, and HUD |
 | **Spatial 3D audio** | Native SDL3 mixer with HRTF 3D spatialization and Xbox custom soundtrack (`MUSIC` / `ST.DB`) support |
 
 ### Controls
@@ -150,9 +150,10 @@ Alongside visual and quality-of-life improvements, this recompilation patches bu
    - **Windows:** place `sega_gt_online_windows.exe` in any writable folder and run it.
    - **Linux:** place `sega_gt_online_linux` in any writable folder, run `chmod +x sega_gt_online_linux`, and launch `./sega_gt_online_linux`.
 2. **Select your own legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
-3. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update the binary in place, and relaunch.
-4. **Built-in crash reporter**: if the game ever crashes, it saves a crash report in `crashdumps/` and opens a dialog to inspect the crash folder and report it on GitHub. Attach those files when opening an issue.
-5. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
+3. **Optional HD texture pack**: download `sega_gt_online_hd_textures.zip` from GitHub Releases and extract its `textures/` folder next to the executable. The launcher automatically detects the pack and unlocks **Graphics → HD textures** (otherwise the option stays greyed out).
+4. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update the binary in place, and relaunch.
+5. **Built-in crash reporter**: if the game ever crashes, it saves a crash report in `crashdumps/` and opens a dialog to inspect the crash folder and report it on GitHub. Attach those files when opening an issue.
+6. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
 
 ---
 

@@ -1079,6 +1079,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool& mirror;
         bool& road_paint;
         bool& pbr;
+        bool& hd_textures;
         bool& headlight;
         bool& live_reflections;
         bool& track_lighting;
@@ -1109,7 +1110,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool presented = false;
         std::string error;
     } frame{renderer, scanout_blanked ? nullptr : display_textures[slot], frame_stats, sgt::host::FrameStats::cpu_time(),
-            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_dof, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
+            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_hd_textures, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_dof, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
     if (!scanout_blanked && surfaces[slot] &&
         (presented_frame_count == 60 || presented_frame_count == 180 || presented_frame_count == 360))
     {
@@ -1151,18 +1152,18 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             f.graphics.active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(f.renderer), std::memory_order_relaxed);
             f.mirror = sgt::host::renderer_graphics_upgrades(f.renderer);
             f.graphics.high_quality_fonts = SDL_GetBooleanProperty(SDL_GetRendererProperties(f.renderer), "sgt.high_quality_fonts", true);
-            {
-                bool ui_on = SDL_GetBooleanProperty(SDL_GetRendererProperties(f.renderer), "sgt.high_quality_ui", true);
-                if (const char* env_ui = SDL_getenv("SGT_HIGH_QUALITY_UI"); env_ui && *env_ui)
-                    ui_on = env_ui[0] != '0';
-                f.graphics.high_quality_ui = ui_on;
-            }
             f.anisotropic_filtering = sgt::host::renderer_anisotropic_filtering(f.renderer);
             f.graphics.playstation_prompts = sgt::host::active_prompt_style == sgt::host::PromptStyle::playstation &&
                                              sgt::host::renderer_qol(f.renderer, "modern_controls") &&
                                              sgt::host::renderer_qol(f.renderer, "ps5_controller_prompts");
             f.road_paint = sgt::host::renderer_qol(f.renderer, "grounded_road_markings");
             f.pbr = sgt::host::renderer_pbr(f.renderer);
+            {
+                bool hd_on = sgt::host::renderer_hd_textures(f.renderer);
+                if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
+                    hd_on = env_hd[0] != '0';
+                f.hd_textures = hd_on;
+            }
             f.ssr = sgt::host::renderer_ssr(f.renderer);
             f.ssgi = sgt::host::renderer_ssgi(f.renderer);
             f.shafts = sgt::host::renderer_volumetric_lighting(f.renderer);
@@ -1730,9 +1731,6 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     }
     flip_pending = true;
     flip_read = (flip_read + 1) % flip_modulo;
-    ++hd_ui_frame_index;
-    hd_ui_frame_pixels = 0;
-    ui_upscaler.tick_frame();
     if (!logged_present)
     {
         log << "SDL presented Xbox scanout at 0x" << std::hex << address << std::dec << std::endl;
@@ -1760,6 +1758,7 @@ XboxGraphics::~XboxGraphics()
     }
     pending_swizzled_downloads.clear();
     for (const auto& entry : prompt_images) SDL_DestroyTexture(entry.second.owner);
+    hd_texture_pack.release(device);
     semaphore_releases.clear();
     if (mirror_color) SDL_ReleaseGPUTexture(device, mirror_color);
     if (mirror_depth) SDL_ReleaseGPUTexture(device, mirror_depth);
@@ -1871,9 +1870,7 @@ XboxGraphics::~XboxGraphics()
         if (entry.second.texture) SDL_ReleaseGPUTexture(device, entry.second.texture);
         if (entry.second.glyph) SDL_ReleaseGPUTexture(device, entry.second.glyph);
         if (entry.second.hd_sprite) SDL_ReleaseGPUTexture(device, entry.second.hd_sprite);
-        if (entry.second.hd_ui) SDL_ReleaseGPUTexture(device, entry.second.hd_ui);
     }
-    ui_upscaler.destroy();
     for (const auto& entry : greek_font_atlases)
     {
         if (entry.second.gpu) SDL_ReleaseGPUTexture(device, entry.second.gpu);

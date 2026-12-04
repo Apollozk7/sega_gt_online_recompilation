@@ -320,6 +320,40 @@ float3 smoothShadingNormal(float3 eyePos, float3 eyeNormal, float3 V)
     return N;
 }
 
+// Per-fragment optional HD PBR material maps populated by XBOX_TEXTURE_TABLE draws.
+static bool gHasHdNormal = false;
+static float2 gHdNormalXY = 0;
+static float2 gHdUv = 0;
+static bool gHasHdOrm = false;
+static float3 gHdOrm = float3(1.0, 0.5, 0.0);
+
+float3 applyHdNormalMap(float3 N_base, float3 eyePos, float3 V, float2 uv, float2 nxy, float strength)
+{
+    float3 dPdx = ddx(eyePos);
+    float3 dPdy = ddy(eyePos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) < 1e-10) return N_base;
+    float invDet = 1.0 / det;
+    float3 T = (dPdx * duv2.y - dPdy * duv1.y) * invDet;
+    float3 B = (dPdy * duv1.x - dPdx * duv2.x) * invDet;
+    T = T - N_base * dot(T, N_base);
+    B = B - N_base * dot(B, N_base);
+    float tLen2 = dot(T, T);
+    float bLen2 = dot(B, B);
+    if (tLen2 < 1e-10 || bLen2 < 1e-10) return N_base;
+    T *= rsqrt(tLen2);
+    B *= rsqrt(bLen2);
+    // DirectX (+Y down) tangent normal maps: +X aligns with +U (T), +Y aligns with +V (B).
+    float2 xy = nxy * strength;
+    float nz = sqrt(saturate(1.0 - dot(nxy, nxy)));
+    float3 N_out = unitVector(T * xy.x + B * xy.y + N_base * max(nz, 0.05));
+    float ndv = dot(N_out, V);
+    if (ndv < 0.02) N_out = unitVector(N_out + (0.02 - ndv) * V);
+    return N_out;
+}
+
 // Fragment-stage physically based lighting in linear light.
 // lightingOptions.x bits: 32 = per-pixel lit PBR, 64 = wheel atlas split,
 // 128 = unlit track specular, 256 = glass, 512 = water, 1024 = asphalt, 2048 = lit scenery.
@@ -329,6 +363,10 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 {
     float3 V = unitVector(-eyePos);
     float3 N = smoothShadingNormal(eyePos, eyeNormal, V);
+    if (gHasHdNormal)
+    {
+        N = applyHdNormalMap(N, eyePos, V, gHdUv, gHdNormalXY, 0.85);
+    }
     float NoV = max(dot(N, V), 0.001);
 
     // Tokuyoshi & Kaplanyan (2019) geometric specular AA for low-poly normals.
@@ -346,7 +384,14 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float metallic = pbr.y;
     float clearCoat = pbr.z * envMask;
     float coatRough = min(pbr.w, 0.075);
-    if (isWheelAtlas && hasTex)
+    if (gHasHdOrm)
+    {
+        rough = clamp(gHdOrm.g, 0.06, 0.96);
+        metallic = saturate(gHdOrm.b);
+        if (isWheelAtlas || (rough > 0.45 && metallic < 0.1))
+            clearCoat = 0.0;
+    }
+    else if (isWheelAtlas && hasTex)
     {
         float wheelLuma = dot(texLin, float3(0.2126, 0.7152, 0.0722));
         float metalMask = smoothstep(0.035, 0.22, wheelLuma);
@@ -756,16 +801,21 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     bool isAsphalt = (lightingOptions.x & 1024u) != 0u;
     bool smoothSurface = isGlass || isWater;
     bool polishedFloor = !smoothSurface && pbr.z > 0.05;
-    float rough = clamp(pbr.x, 0.06, 0.96);
-    float metallic = pbr.y;
+    float rough = clamp(gHasHdOrm ? gHdOrm.g : pbr.x, 0.06, 0.96);
+    float metallic = gHasHdOrm ? saturate(gHdOrm.b) : pbr.y;
 
     float NoV_flat = max(dot(N_flat, V), 0.001);
 
-    // Bounded, subtle Mikkelsen micro-normal relief from authored texture luminance.
-    // Saturating the world-space gradient prevents low-res Xbox texel steps and painted
-    // sponsor logos/road lines from turning flat tarmac or concrete walls into glossy blisters.
+    // Use authored HD tangent normal map when bound; otherwise bounded Mikkelsen luminance relief.
     float3 N = N_flat;
-    if (!smoothSurface && !polishedFloor)
+    if (gHasHdNormal && !smoothSurface)
+    {
+        float nFade = 1.0 - smoothstep(35.0, 120.0, dist);
+        float nStrength = (polishedFloor ? 0.65 : isAsphalt ? 0.55 : 0.75) * nFade;
+        if (nStrength > 0.01)
+            N = applyHdNormalMap(N_flat, eyePos, V, gHdUv, gHdNormalXY, nStrength);
+    }
+    else if (!smoothSurface && !polishedFloor)
     {
         float bumpFade = (1.0 - smoothstep(12.0, 55.0, dist)) * smoothstep(0.08, 0.35, NoV_flat);
         if (bumpFade > 0.001)
@@ -843,12 +893,14 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
         }
     }
 
-    // Physical split-sum environment BRDF on smooth geometric normal N_flat.
+    // Physical split-sum environment BRDF on smooth geometric normal N_flat (or HD normal N when bound).
     // Baked unlit Xbox surfaces already contain diffuse sky ambient, so matte dielectrics
     // (dry asphalt rough=0.94, concrete 0.85, stone 0.82) attenuate strongly with roughness
     // and stay dark under shadowed overhangs or at night; glass, water, and polished floors gleam.
-    float3 envBrdf = envBrdfApprox(NoV_flat, rough, F0);
-    float3 R = reflect(-V, N_flat);
+    float3 N_env = gHasHdNormal ? N : N_flat;
+    float NoV_env = gHasHdNormal ? NoV : NoV_flat;
+    float3 envBrdf = envBrdfApprox(NoV_env, rough, F0);
+    float3 R = reflect(-V, N_env);
     float3 envSky;
     float3 worldUp = float3(0, 1, 0);
 #ifdef XBOX_STAGE_IBL_BOUND
@@ -911,7 +963,7 @@ float3 pbrShadeUnlit(float3 eyePos, float3 baseRgb, float3 texRgb, float3 fogRgb
     float ssrWeightUnlit = allowSsrUnlit ? saturate(max(envBrdf.r, max(envBrdf.g, envBrdf.b)) * envScale * distFade) : 0.0;
     // Negative alpha distinguishes flat unlit baked geometry from positive smooth lit vertex normals
     // for downstream shadow/AO passes while SSR uses abs(alpha) as roughness.
-    gSsrSurfaceOut = float4(encodeOctNormal(N_flat), ssrWeightUnlit, -max(rough, 0.04));
+    gSsrSurfaceOut = float4(encodeOctNormal(gHasHdNormal ? N : N_flat), ssrWeightUnlit, -max(rough, 0.04));
     return lerp(bakedLin, shadedLin, distFade);
 }
 #endif
