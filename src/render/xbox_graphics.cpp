@@ -1809,6 +1809,7 @@ XboxGraphics::~XboxGraphics()
     temporal.reset();
     sgt::host::Dlss::shutdown_device(device);
     xbox_ssr.reset();
+    cortao.reset();
     if (ssr_prepare_pipeline) SDL_ReleaseGPUComputePipeline(device, ssr_prepare_pipeline);
     for (auto* texture : {ssr_prep_depth, ssr_prep_normals, ssr_prep_material, ssr_prep_baseline, ssr_zero_velocity})
         if (texture) SDL_ReleaseGPUTexture(device, texture);
@@ -1838,7 +1839,6 @@ XboxGraphics::~XboxGraphics()
     if (pbr_spec_target) SDL_ReleaseGPUTexture(device, pbr_spec_target);
     if (ssr_surface_target) SDL_ReleaseGPUTexture(device, ssr_surface_target);
     if (scene_velocity) SDL_ReleaseGPUTexture(device, scene_velocity);
-    if (ao_bent) SDL_ReleaseGPUTexture(device, ao_bent);
     if (dof_near_pre) SDL_ReleaseGPUTexture(device, dof_near_pre);
     if (dof_near_bokeh) SDL_ReleaseGPUTexture(device, dof_near_bokeh);
     if (dof_near_smooth) SDL_ReleaseGPUTexture(device, dof_near_smooth);
@@ -1847,7 +1847,7 @@ XboxGraphics::~XboxGraphics()
     for (auto* texture : pre_dlss_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_down) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_up) if (texture) SDL_ReleaseGPUTexture(device, texture);
-    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal, &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far, &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
+    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &ao_apply, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far, &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
     {
         if (filter->output) SDL_ReleaseGPUTexture(device, filter->output);
         if (filter->pipeline) SDL_ReleaseGPUGraphicsPipeline(device, filter->pipeline);
@@ -1894,6 +1894,7 @@ void XboxGraphics::release_enhanced_resources()
     SDL_WaitForGPUIdle(device);
     temporal.reset();
     xbox_ssr.reset();
+    cortao.reset();
     xbox_ssr_width = xbox_ssr_height = 0;
     ssr_history_frame = 0;
     for (auto** tex : {&ssr_prep_depth, &ssr_prep_normals, &ssr_prep_material, &ssr_prep_baseline, &ssr_zero_velocity})
@@ -1915,7 +1916,7 @@ void XboxGraphics::release_enhanced_resources()
     temporal_width = temporal_height = 0;
     for (auto** tex : {&sun_shadow_atlas, &player_shadow_map, &point_shadow_atlas, &headlight_shadow_atlas,
                        &contact_mask, &race_baseline, &pbr_spec_target, &ssr_surface_target, &scene_velocity,
-                       &ao_bent, &dof_near_pre, &dof_near_bokeh, &dof_near_smooth})
+                       &dof_near_pre, &dof_near_bokeh, &dof_near_smooth})
     {
         if (*tex)
         {
@@ -1928,7 +1929,6 @@ void XboxGraphics::release_enhanced_resources()
     pbr_spec_width = pbr_spec_height = 0;
     ssr_surface_width = ssr_surface_height = 0;
     velocity_width = velocity_height = 0;
-    ao_bent_width = ao_bent_height = 0;
     dof_near_width = dof_near_height = 0;
     release_course_shadow_cache();
     for (auto*& tex : filter_color_pool)
@@ -1968,8 +1968,8 @@ void XboxGraphics::release_enhanced_resources()
     bloom_width = bloom_height = 0;
     for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply,
                          &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply,
-                         &headlights_apply, &contact_apply, &old_ao_geometry, &old_ao_temporal, &ao_temporal,
-                         &ao_apply, &ao_resolve, &ao_trace, &ao_geometry, &camera_blur, &motion_neighbors,
+                         &headlights_apply, &contact_apply, &old_ao_geometry,
+                         &ao_apply, &ao_geometry, &camera_blur, &motion_neighbors,
                          &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter,
                          &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far,
                          &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt,

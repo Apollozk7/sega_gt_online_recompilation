@@ -12,7 +12,7 @@ namespace sgt::host
 struct OcclusionSettings
 {
     bool gtao_bent_normals = true;
-    float gtao_radius = 0.90f;
+    float gtao_radius = 1.5f;
     float gtao_intensity = 1.f;
     float screen_space_shadows_intensity = 1.f;
     float screen_space_shadows_surface_thickness = .005f;

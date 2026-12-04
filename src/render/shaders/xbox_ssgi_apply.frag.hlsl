@@ -147,6 +147,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     float3 diffuseBounce = estAlbedo * indirectIrr * (grid.w * diffuseShare * shoulder);
     float3 finalLin = max(linColor + max(diffuseBounce, 0), linColor);
-    color.rgb = encodeSRGBFastHdr(finalLin);
+    color.rgb = max(encodeSRGBFastHdr(finalLin), color.rgb);
     return color;
 }

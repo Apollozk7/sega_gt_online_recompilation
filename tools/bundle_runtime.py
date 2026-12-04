@@ -63,6 +63,8 @@ else:
 
 files += [
     ("assets/sssr-blue-noise.bin", root / "third_party/fidelityfx/blue_noise.bin"),
+    ("assets/cortao-occluder-lut.bin", root / "third_party/cortao/occluder_lut_24x24x16_16_rays.bin"),
+    ("assets/cortao-bent-normal-lut.bin", root / "third_party/cortao/bent_normal_lut_16_rays.bin"),
     ("licenses/cortao/LICENSE", root / "third_party/cortao/LICENSE"),
     ("licenses/spartan/LICENSE.md", root / "third_party/spartan/LICENSE.md"),
 ]

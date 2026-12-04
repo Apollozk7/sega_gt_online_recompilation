@@ -6,6 +6,7 @@
 #include "render/temporal_upscaler.h"
 #include "render/frame_generation.h"
 #include "render/contact_shadows.h"
+#include "render/cortao.h"
 #include "render/screen_space_reflections.h"
 #include "render/hd_textures.h"
 #include "render/xbox_interpolation.h"
@@ -898,9 +899,10 @@ class XboxGraphics
     void upload_stage_lighting(bool seed_sky);
     void update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUTexture* depth_tex, bool race_depth,
                               const std::array<float, 4>& clip_zw, unsigned motion_w, unsigned motion_h);
-    SceneFilter ao_geometry, ao_trace, ao_resolve, ao_temporal, ao_apply;
+    SceneFilter ao_geometry, ao_apply;
     SceneFilter ssgi_trace, ssgi_resolve, ssgi_temporal, old_ssgi_temporal, ssgi_apply, shafts_trace, shafts_apply;
-    SceneFilter old_ao_geometry, old_ao_temporal;
+    SceneFilter old_ao_geometry;
+    std::unique_ptr<sgt::host::Cortao> cortao;
     SceneFilter visible_reflection, ssr_apply;
     SDL_GPUTexture* race_baseline = nullptr;
     SDL_GPUTexture* baseline_source = nullptr;
@@ -966,8 +968,6 @@ class XboxGraphics
         bool valid = false;
     };
     std::array<CarWorldHistory, 16> curr_car_worlds{}, prev_car_worlds{};
-    SDL_GPUTexture* ao_bent = nullptr;
-    unsigned ao_bent_width = 0, ao_bent_height = 0;
     bool use_ssr = false;
     uint64_t geom_frame = 0, ao_frame = 0, ssgi_frame = 0, ssr_frame = 0;
     float previous_ao_radius = 0;

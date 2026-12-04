@@ -69,6 +69,7 @@ add_executable(sega_gt_online
     src/render/inferred_materials.cpp
     src/render/xbox_interpolation.cpp
     src/render/contact_shadows.cpp
+    src/render/cortao.cpp
     src/render/screen_space_reflections.cpp
     src/render/dlss.cpp
     src/render/temporal_upscaler.cpp
@@ -309,9 +310,6 @@ compile_shader(xbox_temporal_prepare frag "${SHADER_SRC_DIR}/xbox_temporal_prepa
 compile_shader(xbox_temporal_output  frag "${SHADER_SRC_DIR}/xbox_temporal_output.frag.hlsl"  PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
 compile_shader(xbox_fg_prepare       frag "${SHADER_SRC_DIR}/xbox_fg_prepare.frag.hlsl"       PROFILE ps_6_0)
 compile_shader(xbox_ao_geometry      frag "${SHADER_SRC_DIR}/xbox_ao_geometry.frag.hlsl"  PROFILE ps_6_0)
-compile_shader(xbox_ao_trace         frag "${SHADER_SRC_DIR}/cortao.frag.hlsl"            PROFILE ps_6_0 DEFINES XBOX_AO=1 DEPENDS "${CMAKE_SOURCE_DIR}/third_party/cortao/CORTAOBase.h" "${CMAKE_SOURCE_DIR}/third_party/cortao/CORTAOMainPass.h")
-compile_shader(xbox_ao_resolve       frag "${SHADER_SRC_DIR}/gtao_composite.frag.hlsl"    PROFILE ps_6_0 DEFINES XBOX_AO=1)
-compile_shader(xbox_ao_temporal      frag "${SHADER_SRC_DIR}/gtao_temporal.frag.hlsl"     PROFILE ps_6_0 DEFINES XBOX_AO=1)
 compile_shader(xbox_ao_apply         frag "${SHADER_SRC_DIR}/xbox_ao_apply.frag.hlsl"     PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli" "${SHADER_SRC_DIR}/xbox_stage_ibl.hlsli")
 compile_shader(xbox_contact_apply    frag "${SHADER_SRC_DIR}/xbox_ao_apply.frag.hlsl"     PROFILE ps_6_0 DEFINES XBOX_CONTACT_SHADOWS=1 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli" "${SHADER_SRC_DIR}/xbox_stage_ibl.hlsli")
 compile_shader(xbox_ssgi_trace       frag "${SHADER_SRC_DIR}/xbox_ssgi_trace.frag.hlsl"   PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
@@ -345,6 +343,15 @@ compile_shader(cas                   frag "${SHADER_SRC_DIR}/cas.frag.hlsl"     
 
 # Compute shaders
 file(GLOB SSSR_HEADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/*.h")
+set(CORTAO_HEADERS
+    "${CMAKE_SOURCE_DIR}/third_party/cortao/CORTAOBase.h"
+    "${CMAKE_SOURCE_DIR}/third_party/cortao/CORTAOPrepass.h"
+    "${CMAKE_SOURCE_DIR}/third_party/cortao/CORTAOMainPass.h"
+)
+compile_shader(xbox_cortao_prepass      comp "${SHADER_SRC_DIR}/xbox_cortao_prepass.comp.hlsl"      PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=r32f u1=r32f DEPENDS ${CORTAO_HEADERS})
+compile_shader(xbox_cortao_main         comp "${SHADER_SRC_DIR}/xbox_cortao_main.comp.hlsl"         PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f DEPENDS ${CORTAO_HEADERS})
+compile_shader(xbox_cortao_temporal     comp "${SHADER_SRC_DIR}/xbox_cortao_temporal.comp.hlsl"     PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=rgba16f)
+compile_shader(xbox_cortao_denoise      comp "${SHADER_SRC_DIR}/xbox_cortao_denoise.comp.hlsl"      PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f)
 compile_shader(screen_space_shadows     comp "${SHADER_SRC_DIR}/screen_space_shadows.comp.hlsl"     PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/bend_sss_gpu.hlsl")
 compile_shader(xbox_sky_ibl             comp "${SHADER_SRC_DIR}/xbox_sky_ibl.comp.hlsl"             PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
 compile_shader(exposure_histogram       comp "${SHADER_SRC_DIR}/exposure_histogram.comp.hlsl"       PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
@@ -395,6 +402,8 @@ if(WIN32)
             "${CMAKE_SOURCE_DIR}/third_party/bend/NOTICE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/spartan/LICENSE.md"
             "${CMAKE_SOURCE_DIR}/third_party/cortao/LICENSE"
+            "${CMAKE_SOURCE_DIR}/third_party/cortao/occluder_lut_24x24x16_16_rays.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/cortao/bent_normal_lut_16_rays.bin"
         VERBATIM
     )
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/runtime_bundle.rc" PROPERTIES
@@ -437,6 +446,8 @@ else()
             "${CMAKE_SOURCE_DIR}/third_party/bend/NOTICE.txt"
             "${CMAKE_SOURCE_DIR}/third_party/spartan/LICENSE.md"
             "${CMAKE_SOURCE_DIR}/third_party/cortao/LICENSE"
+            "${CMAKE_SOURCE_DIR}/third_party/cortao/occluder_lut_24x24x16_16_rays.bin"
+            "${CMAKE_SOURCE_DIR}/third_party/cortao/bent_normal_lut_16_rays.bin"
         VERBATIM
     )
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/runtime_bundle_embed.S" PROPERTIES

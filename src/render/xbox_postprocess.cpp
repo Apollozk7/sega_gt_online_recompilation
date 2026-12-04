@@ -1384,9 +1384,20 @@ void XboxGraphics::start_pipeline_warmup()
     // Priority 2: heaviest post-processing and SSR shaders.
     if (enable_gtao)
     {
-        add_filter("xbox_ao_trace", SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 2, 0, 2);
-        add_filter("xbox_ao_resolve", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 4);
-        add_filter("xbox_ao_temporal", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 6);
+        for (unsigned i = 0; i < sgt::host::Cortao::prewarm_pipeline_count; ++i)
+        {
+            jobs->push_back([this, gpu, i]()
+            {
+                if (warmup_cancel.load(std::memory_order_acquire)) return;
+                try
+                {
+                    sgt::host::Cortao::prewarm_pipeline(gpu, i);
+                }
+                catch (...)
+                {
+                }
+            });
+        }
         add_filter("xbox_ao_apply", color_fmt, 6, 1);
     }
     if (enable_shadows)
@@ -1655,6 +1666,7 @@ void XboxGraphics::stop_background_warmup()
             if (p) SDL_ReleaseGPUGraphicsPipeline(device, p);
         driver_warm_pipelines.clear();
         sgt::host::ScreenSpaceReflections::release_cached_pipelines(device);
+        sgt::host::Cortao::release_cached_pipelines(device);
     }
 }
 
@@ -4104,8 +4116,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         geom_frame = guest_frame;
         if (ao)
         {
-            ao_history_valid = geom_cont && ao_frame && ao_frame + 1 == guest_frame && previous_ao_radius == ao_radius;
-            std::swap(ao_temporal, old_ao_temporal);
+            ao_history_valid = geom_cont && ao_frame && ao_frame + 1 == guest_frame &&
+                previous_ao_radius == ao_radius &&
+                cortao && cortao->width() == ao_w && cortao->height() == ao_h;
             previous_ao_radius = ao_radius;
             ao_frame = guest_frame;
         }
@@ -4580,12 +4593,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const Pass passes[]{
         {&visible_reflection, resolve_baseline && race_depth && check_geometry && !visible_reflection.verified, "xbox_visible_reflection", {}, motion_w, motion_h, 2},
         {&ao_geometry, ao || contact || indirect || resolve_baseline || headlights_ready, "xbox_ao_geometry", {}, ao_w, ao_h, 2},
-        {&ao_trace, ao, "xbox_ao_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 2},
-        {&ao_resolve, ao, "xbox_ao_resolve", {}, ao_w, ao_h, 4},
         {&scene_depth, check_depth, "xbox_scene_depth", check_depth ? depth_image->second.projection : std::array<float, 4>{}, 128, 96},
         {&camera_velocity, check_velocity, "xbox_camera_velocity", {}, 128, 96},
         {&race_velocity, (blur || (ao && ao_history_valid) || (indirect && ssgi_history_valid)) && !has_scene_velocity, "xbox_camera_velocity", {}, ao_w, ao_h},
-        {&ao_temporal, ao, "xbox_ao_temporal", {}, ao_w, ao_h, 6},
         {&ssgi_trace, indirect, "xbox_ssgi_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
         {&ssgi_resolve, indirect, "xbox_ssgi_resolve", {}, ao_w, ao_h, 2},
         {&ssgi_temporal, indirect, "xbox_ssgi_temporal", {}, ao_w, ao_h, 5},
@@ -4614,11 +4624,117 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     bool reconstructed = false;
     bool temporal_fused_into_blur = false;
     SDL_GPUTexture* temporal_orig_source = nullptr;
+    SDL_GPUTexture* cortao_output = nullptr;
     std::vector<uint32_t> reference_depth;
     for (const auto& [filter, enabled, name, params, w, h, samplers, storage] : passes)
     {
         if (!enabled || (filter == &fxaa && reconstructed)) continue;
         auto* alpha_source = input;
+        if (ao && !cortao_output && (filter == &contact_apply || filter == &ao_apply))
+        {
+            if (!cortao || cortao->width() != ao_w || cortao->height() != ao_h)
+            {
+                cortao = std::make_unique<sgt::host::Cortao>(device, ao_w, ao_h);
+                ao_history_valid = false;
+            }
+            const auto& m = current_camera.projection;
+            const bool scene_jittered = jitter_frame == guest_frame && temporal && temporal->active();
+            const float jx_ndc = scene_jittered ? current_jitter_ndc[0] : 0.f;
+            const float jy_ndc = scene_jittered ? current_jitter_ndc[1] : 0.f;
+            const float old_jx_ndc = scene_jittered ? previous_jitter_ndc[0] : 0.f;
+            const float old_jy_ndc = scene_jittered ? previous_jitter_ndc[1] : 0.f;
+            const float vp_ndc_x = (current_size_scale[0] > 0.f && std::abs(current_viewport_offset[0]) < 4.f)
+                ? (2.f * current_viewport_offset[0] / current_size_scale[0]) : 0.f;
+            const float vp_ndc_y = (current_size_scale[1] > 0.f && std::abs(current_viewport_offset[1]) < 4.f)
+                ? (-2.f * current_viewport_offset[1] / current_size_scale[1]) : 0.f;
+            const float prev_vp_ndc_x = (previous_size_scale[0] > 0.f && std::abs(previous_viewport_offset[0]) < 4.f)
+                ? (2.f * previous_viewport_offset[0] / previous_size_scale[0]) : vp_ndc_x;
+            const float prev_vp_ndc_y = (previous_size_scale[1] > 0.f && std::abs(previous_viewport_offset[1]) < 4.f)
+                ? (-2.f * previous_viewport_offset[1] / previous_size_scale[1]) : vp_ndc_y;
+            const auto axis = [](const RaceCamera& camera, unsigned col) -> std::array<float, 4>
+            {
+                const float diagonal = camera.projection[col == 0 ? 0 : col == 1 ? 5 : 11];
+                const float sign = std::copysign(1.f, diagonal);
+                return {camera.view[col] * sign, camera.view[col + 4] * sign, camera.view[col + 8] * sign, 0.f};
+            };
+            const auto& prev_cam = previous_camera.valid ? previous_camera : current_camera;
+            sgt::host::CortaoParams cp{};
+            cp.projection = {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]),
+                             m[8] / m[11] + jx_ndc + vp_ndc_x, m[9] / m[11] + jy_ndc + vp_ndc_y};
+            cp.cam_right = axis(current_camera, 0);
+            cp.cam_up = axis(current_camera, 1);
+            cp.cam_forward = axis(current_camera, 2);
+            cp.old_right = axis(prev_cam, 0);
+            cp.old_up = axis(prev_cam, 1);
+            cp.old_forward = axis(prev_cam, 2);
+            {
+                using namespace DirectX;
+                const float sx = std::copysign(1.f, m[0]);
+                const float sy = std::copysign(1.f, m[5]);
+                const float sz = std::copysign(1.f, m[11]);
+                const XMMATRIX scale_pos_z = XMMatrixScaling(sx, sy, sz);
+                const XMMATRIX inv_v = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(current_inv_view.data()));
+                const XMMATRIX old_v = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(prev_cam.view.data()));
+                const XMMATRIX old_p = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(prev_cam.projection.data()));
+                XMFLOAT4X4 vp_mat{};
+                XMStoreFloat4x4(&vp_mat, scale_pos_z * inv_v * old_v * old_p);
+                std::memcpy(cp.view_to_prev_clip.data(), &vp_mat, sizeof(vp_mat));
+            }
+            cp.jitter = {jx_ndc, jy_ndc, old_jx_ndc, old_jy_ndc};
+            cp.radius = ao_radius;
+            cp.vel_z_scale = has_scene_velocity ? 1.f : std::abs(prev_cam.projection[11]);
+            cp.prev_proj_m11 = std::abs(prev_cam.projection[11]);
+            cp.prev_vp_ndc_x = prev_vp_ndc_x;
+            cp.prev_vp_ndc_y = prev_vp_ndc_y;
+            cp.frame_index = uint32_t(guest_frame);
+            cp.bent_normals = ao_bent_normals;
+            cp.reset_history = !ao_history_valid;
+            cp.camera_static = camera_continuous && !camera_moved;
+            cp.has_scene_velocity = has_scene_velocity;
+            auto* const vel_tex = has_scene_velocity ? scene_velocity : race_velocity.output;
+            sgt::host::Cortao::PassCheckpoint cortao_cp = prof_mark;
+            cortao_output = cortao->render(draw_commands(), ao_geometry.output,
+                                           ao_history_valid ? old_ao_geometry.output : nullptr,
+                                           vel_tex, cp, cortao_cp);
+            if (race_depth && check_geometry && !verified_ao_history)
+            {
+                const auto combined = read_target(cortao_output, ao_w, ao_h, false, 2);
+                const auto half_to_float = [](uint16_t hv) -> float
+                {
+                    const uint32_t sign = (uint32_t(hv) & 0x8000u) << 16;
+                    uint32_t exp = (hv >> 10) & 0x1fu, mant = hv & 0x3ffu;
+                    uint32_t bits = 0;
+                    if (exp == 0)
+                    {
+                        if (mant)
+                        {
+                            exp = 113;
+                            while (!(mant & 0x400u)) { mant <<= 1; --exp; }
+                            bits = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+                        }
+                        else bits = sign;
+                    }
+                    else if (exp == 31) bits = sign | 0x7f800000u | (mant << 13);
+                    else bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                    float f;
+                    std::memcpy(&f, &bits, sizeof(f));
+                    return f;
+                };
+                unsigned occluded = 0;
+                for (size_t i = 0; i < combined.size(); i += 2)
+                {
+                    const float sample = half_to_float(uint16_t(combined[i] & 0xffffu));
+                    if (!std::isfinite(sample) || sample < 0.f || sample > 1.f)
+                        throw std::runtime_error("Invalid race ambient visibility");
+                    if (sample < 0.95f) ++occluded;
+                }
+                if (occluded >= 16)
+                {
+                    verified_ao_history = true;
+                    log << "Spartan CORTAO occluded " << occluded << " race samples cleanly.\n" << std::flush;
+                }
+            }
+        }
         if (filter == &ssr_apply)
         {
             sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp = prof_mark;
@@ -4720,23 +4836,21 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         const bool velocity = filter == &camera_velocity || filter == &race_velocity;
         const bool tiles = filter == &motion_tiles || filter == &motion_neighbors;
         const bool baseline_pass = filter == &visible_reflection;
-        const bool ao_surface = filter == &ao_geometry || filter == &ao_trace;
-        const bool ao_bent_pass = filter == &ao_resolve || filter == &ao_temporal;
+        const bool ao_surface = filter == &ao_geometry;
         const bool ssgi_pass = filter == &ssgi_trace || filter == &ssgi_resolve || filter == &ssgi_temporal;
         const bool float_color_pass = filter == &bloom_composite || filter == &exposure_output;
-        const bool intermediate = baseline_pass || filter == &shafts_trace || ssgi_pass || ao_bent_pass || ao_surface || tiles || velocity || filter == &scene_depth || filter == &percentile || filter == &adapt;
-        const auto format = (filter == &shafts_trace || ssgi_pass || ao_bent_pass || float_color_pass) ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : (ao_surface || baseline_pass) ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : tiles ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : velocity ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : intermediate ? SDL_GPU_TEXTUREFORMAT_R32_FLOAT : rgba_target_format;
+        const bool intermediate = baseline_pass || filter == &shafts_trace || ssgi_pass || ao_surface || tiles || velocity || filter == &scene_depth || filter == &percentile || filter == &adapt;
+        const auto format = (filter == &shafts_trace || ssgi_pass || float_color_pass) ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : (ao_surface || baseline_pass) ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : tiles ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : velocity ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : intermediate ? SDL_GPU_TEXTUREFORMAT_R32_FLOAT : rgba_target_format;
         if (!filter->pipeline)
         {
-            const unsigned num_targets = filter == &ao_trace ? 2u : 1u;
+            const unsigned num_targets = 1u;
             filter->pipeline = take_prewarmed_graphics(filter_pipeline_key(name, format, num_targets));
             if (!filter->pipeline)
             {
                 auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
                 auto fs = load_shader(device, name, SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, storage);
-                SDL_GPUColorTargetDescription colors[2]{};
+                SDL_GPUColorTargetDescription colors[1]{};
                 colors[0].format = format;
-                colors[1].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
                 SDL_GPUGraphicsPipelineCreateInfo pipeline{};
                 pipeline.vertex_shader = vs.get();
                 pipeline.fragment_shader = fs.get();
@@ -4776,19 +4890,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             }
             pass_output = filter->output;
         }
-        if (filter == &ao_trace && (!ao_bent || ao_bent_width != w || ao_bent_height != h))
-        {
-            if (ao_bent) SDL_ReleaseGPUTexture(device, ao_bent);
-            SDL_GPUTextureCreateInfo desc{};
-            desc.type = SDL_GPU_TEXTURETYPE_2D;
-            desc.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            desc.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-            desc.width = ao_bent_width = w;
-            desc.height = ao_bent_height = h;
-            desc.layer_count_or_depth = desc.num_levels = 1;
-            ao_bent = SDL_CreateGPUTexture(device, &desc);
-            if (!ao_bent) throw std::runtime_error(SDL_GetError());
-        }
         if (filter == &percentile)
         {
             meter_scene(input, width, height, extended_pre_tonemap);
@@ -4807,19 +4908,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             exposure_output.height = height;
         }
         auto* cmd = draw_commands();
-        SDL_GPUColorTargetInfo targets[2]{};
+        SDL_GPUColorTargetInfo targets[1]{};
         targets[0].texture = pass_output;
         targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
         targets[0].store_op = SDL_GPU_STOREOP_STORE;
         targets[0].cycle = false;
-        if (filter == &ao_trace)
-        {
-            targets[1].texture = ao_bent;
-            targets[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
-            targets[1].store_op = SDL_GPU_STOREOP_STORE;
-            targets[1].cycle = false;
-        }
-        auto* pass = SDL_BeginGPURenderPass(cmd, targets, filter == &ao_trace ? 2u : 1u, nullptr);
+        auto* pass = SDL_BeginGPURenderPass(cmd, targets, 1u, nullptr);
         if (!pass)
         {
             const std::string error = SDL_GetError();
@@ -4831,7 +4925,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         auto* secondary = filter == &temporal_output ? (pre_dlss_scaled ? source : alpha_source)
                         : filter == &bloom_composite ? bloom_pyramid : input;
         if (filter == &ssgi_trace) secondary = ao_geometry.output;
-        if (filter == &ao_trace || filter == &ao_resolve) scene = secondary = ao_geometry.output;
         auto* const active_velocity = has_scene_velocity ? scene_velocity : race_velocity.output;
         if (filter == &ao_geometry || filter == &scene_depth || velocity) scene = depth_image->second.texture;
         if (filter == &motion_tiles) scene = active_velocity;
@@ -4844,9 +4937,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         }
         if (filter == &exposure_output) secondary = adapt.output;
         const SDL_GPUTextureSamplerBinding bindings[]{
-            {scene, (ao_surface || filter == &ao_resolve || filter == &scene_depth || velocity || tiles || filter == &percentile || filter == &adapt) ? point_sampler() : screen_sampler},
+            {scene, (ao_surface || filter == &scene_depth || velocity || tiles || filter == &percentile || filter == &adapt) ? point_sampler() : screen_sampler},
             {secondary, (filter == &camera_blur || filter == &ssgi_trace || filter == &adapt || filter == &exposure_output) ? point_sampler() : screen_sampler},
-            {filter == &ao_resolve ? ao_trace.output : blur ? depth_image->second.texture : nullptr, filter == &ao_resolve || blur ? point_sampler() : nullptr},
+            {blur ? depth_image->second.texture : nullptr, blur ? point_sampler() : nullptr},
             {motion_neighbors.output, blur ? point_sampler() : nullptr},
             {temporal_fused_into_blur && temporal_orig_source ? temporal_orig_source : scene, temporal_fused_into_blur && temporal_orig_source ? screen_sampler : point_sampler()}};
         SDL_BindGPUGraphicsPipeline(pass, filter->pipeline);
@@ -4903,27 +4996,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {depth_image->second.texture, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, shaft_inputs, samplers);
         }
-        else if (filter == &ao_resolve)
-        {
-            const SDL_GPUTextureSamplerBinding resolve_inputs[]{
-                {ao_geometry.output, point_sampler()}, {ao_geometry.output, point_sampler()},
-                {ao_trace.output, point_sampler()}, {ao_bent, point_sampler()}};
-            SDL_BindGPUFragmentSamplers(pass, 0, resolve_inputs, samplers);
-        }
-        else if (filter == &ao_temporal)
-        {
-            const SDL_GPUTextureSamplerBinding temporal_inputs[]{
-                {ao_resolve.output, point_sampler()}, {ao_history_valid ? old_ao_temporal.output : ao_resolve.output, point_sampler()},
-                {ao_history_valid && active_velocity ? active_velocity : ao_geometry.output, point_sampler()}, {ao_geometry.output, point_sampler()},
-                {ao_geometry.output, point_sampler()}, {ao_history_valid ? old_ao_geometry.output : ao_geometry.output, point_sampler()}};
-            SDL_BindGPUFragmentSamplers(pass, 0, temporal_inputs, samplers);
-        }
         else if (filter == &ao_apply)
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
                 pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
             const SDL_GPUTextureSamplerBinding composite[]{
-                {scene, point_sampler()}, {ao_temporal.output, screen_sampler},
+                {scene, point_sampler()}, {cortao_output ? cortao_output : ao_geometry.output, screen_sampler},
                 {depth_image->second.texture, point_sampler()}, {ao_geometry.output, screen_sampler},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
                 {fuse_ao_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler}};
@@ -5006,7 +5084,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {player_tex, cmp_smp},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
                 {point_tex, cmp_smp},
-                {fuse_contact_ao ? ao_temporal.output : ao_geometry.output, screen_sampler},
+                {fuse_contact_ao && cortao_output ? cortao_output : ao_geometry.output, screen_sampler},
                 {fuse_contact_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler},
                 {ssr_surface_valid ? ssr_surface_target : ao_geometry.output, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
@@ -5036,7 +5114,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         const float focal_jx = jx_ndc + vp_ndc_x;
         const float focal_jy = jy_ndc + vp_ndc_y;
         const bool camera_static = camera_continuous && !camera_moved;
-        if (filter == &ao_temporal || filter == &ssgi_temporal)
+        if (filter == &ssgi_temporal)
         {
             // View matrix columns give the camera basis in world space. The
             // reconstructed positive-Z frame follows clip W on both Xbox projections.
@@ -5045,7 +5123,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 const float sign = std::copysign(1.f, diagonal);
                 return {camera.view[col] * sign, camera.view[col + 4] * sign, camera.view[col + 8] * sign, 0};
             };
-            const bool valid_hist = filter == &ao_temporal ? ao_history_valid : ssgi_history_valid;
+            const bool valid_hist = ssgi_history_valid;
             const float vel_z_scale = has_scene_velocity ? 1.f : std::abs(previous_camera.projection[11]);
             const std::array<float, 4> constants[]{
                 {0, 0, 1, vel_z_scale}, {1.f / ao_w, 1.f / ao_h, float(valid_hist), .92f},
@@ -5277,7 +5355,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 depth_image->second.projection, focal, texel, view_sign};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants.data(), sizeof(constants));
         }
-        else if (ao_surface || filter == &ssgi_resolve || filter == &ao_resolve)
+        else if (ao_surface || filter == &ssgi_resolve)
         {
             const auto& m = current_camera.projection;
             const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + focal_jx, m[9] / m[11] + focal_jy};
@@ -5286,10 +5364,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             if (filter == &ssgi_resolve)
                 constants = {{{focal[0], focal[1], 1.f, 5.5f}, texel, {focal[2], focal[3], 0, 0}}};
             else
-            {
                 constants = {{{focal[0], focal[1], 1, ao_radius}, {texel[0], texel[1], ao_bent_normals ? 1.f : 0.f, 0}, {focal[2], focal[3], 0, 0}}};
-                if (filter == &ao_trace) constants[1][3] = float(guest_frame % 65536);
-            }
             SDL_PushGPUFragmentUniformData(cmd, 0, constants.data(), sizeof(constants));
         }
         else if (filter == &shafts_trace || filter == &shafts_apply)
@@ -5639,54 +5714,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 shafts_trace.verified = true;
                 log << "Course depth occluded sun shafts on " << blocked << " rays and left "
                     << open << " illuminated rays open.\n" << std::flush;
-            }
-        }
-        if (filter == &ao_temporal && race_depth && check_geometry &&
-            ((ao_history_valid && !verified_ao_history) || (!ao_history_valid && !verified_ao_cut &&
-             previous_camera.valid && current_camera.mode != previous_camera.mode)))
-        {
-            const auto current = read_target(ao_resolve.output, w, h, false, 2);
-            const auto combined = read_target(ao_temporal.output, w, h, false, 2);
-            const auto half_to_float = [](uint16_t h) -> float {
-                const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
-                uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;
-                uint32_t bits = 0;
-                if (exp == 0)
-                {
-                    if (mant)
-                    {
-                        exp = 113;
-                        while (!(mant & 0x400u)) { mant <<= 1; --exp; }
-                        bits = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
-                    }
-                    else bits = sign;
-                }
-                else if (exp == 31) bits = sign | 0x7f800000u | (mant << 13);
-                else bits = sign | ((exp + 112u) << 23) | (mant << 13);
-                float f;
-                std::memcpy(&f, &bits, sizeof(f));
-                return f;
-            };
-            unsigned changed = 0;
-            for (size_t i = 0; i < combined.size(); i += 2)
-            {
-                const uint16_t h_comb = uint16_t(combined[i] & 0xffffu);
-                const uint16_t h_curr = uint16_t(current[i] & 0xffffu);
-                const float sample = half_to_float(h_comb);
-                if (!std::isfinite(sample) || sample < 0 || sample > 1) throw std::runtime_error("Invalid race ambient visibility");
-                changed += h_comb != h_curr;
-            }
-            if (!ao_history_valid)
-            {
-                if (changed) throw std::runtime_error("Race ambient occlusion retained history across camera cut");
-                verified_ao_cut = true;
-                log << "Race ambient occlusion discarded history on camera switch " << previous_camera.mode << " -> "
-                    << current_camera.mode << ".\n" << std::flush;
-            }
-            else if (changed >= 16)
-            {
-                verified_ao_history = true;
-                log << "Reprojected ambient visibility changed " << changed << " race samples.\n" << std::flush;
             }
         }
         if (first_camera_blur)
