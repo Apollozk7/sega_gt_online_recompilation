@@ -775,6 +775,8 @@ class XboxGraphics
     uint64_t filtered_scene_frame = 0;
     unsigned filtered_scene_width = 0, filtered_scene_height = 0;
     bool filtered_scene_dof = false;
+    float filtered_scene_dof_near = 0.f, filtered_scene_dof_far = 0.f;
+    float filtered_scene_dof_near_scale = 1.f, filtered_scene_dof_radius_scale = 1.f;
     static bool is_course_scene(uint32_t scene) { return scene >= 3u && scene <= 5u; }
     std::map<std::array<uint32_t, 3>, SDL_GPUTexture*> feedback_copies;
     struct SceneFilter

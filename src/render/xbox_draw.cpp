@@ -394,6 +394,35 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         }
     }
     auto draw_raster = rasterizer;
+    const float guest_depth_bias_const = draw_raster.enable_depth_bias ? draw_raster.depth_bias_constant_factor : 0.f;
+    const bool linear_w_course_bias = !check_geometry && !paint && !showroom_floor_tile_pass && depth_target &&
+        fixed && perspective_depth && course_scene && !indexed_car && draw_raster.enable_depth_bias &&
+        guest_depth_bias_const < 0.f;
+    // Original Xbox races use linear W-buffering (D3DZB_USEW) with 0x181190 scaling polygon
+    // offsets by 100x; 1 NV2A W-buffer LSB equals zFar / depth_clip[1] meters at all distances.
+    float linear_w_bias_meters = 0.f;
+    if (linear_w_course_bias)
+    {
+        float z_far = 2000.f;
+        const uint32_t dev = cpu.rd32(0x214f88);
+        if (dev && depth_clip[1] > 0.f)
+        {
+            const uint32_t proj = dev + 0xca0;
+            const double m10 = std::abs(double(cpu.rdf32(proj + 40)));
+            const double m11 = std::abs(double(cpu.rdf32(proj + 44)));
+            const double m14 = std::abs(double(cpu.rdf32(proj + 56)));
+            const double m15 = double(cpu.rdf32(proj + 60));
+            if (m11 > 1e-6 && m15 == 0.0 && m10 > m11 + 1e-9 && std::isfinite(m10) && std::isfinite(m14))
+            {
+                const double derived_far = m14 / (m10 - m11);
+                if (std::isfinite(derived_far) && derived_far >= 50.0 && derived_far <= 20000.0)
+                    z_far = float(derived_far);
+            }
+        }
+        const float w_lsb = z_far / (std::max)(depth_clip[1], 16777215.f);
+        linear_w_bias_meters = (std::min)(-guest_depth_bias_const * w_lsb, 0.5f);
+    }
+    const uint32_t linear_w_bias_flag = linear_w_course_bias ? (rev_z ? 0x40000000u : 0x80000000u) : 0u;
     if (paint)
     {
         const bool reverse = draw_depth.compare_op == SDL_GPU_COMPAREOP_GREATER ||
@@ -481,11 +510,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             key[4] |= 1u << 23;
             if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
         }
-        if (draw_table_vs && vs_const_depth_bias)
+        if (linear_w_course_bias || (draw_table_vs && vs_const_depth_bias))
         {
-            key[4] &= ~(1u << 16);
             key[5] = 0;
-            key[6] = 0;
+            if ((draw_table_vs && vs_const_depth_bias) || draw_raster.depth_bias_slope_factor == 0.f)
+            {
+                key[4] &= ~(1u << 16);
+                key[6] = 0;
+            }
         }
         if (!color_input) key[4] &= ~(1u << 18);
         if (wheel_mask) key[4] |= 1u << 20;
@@ -647,6 +679,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
         }
         else if (points) p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        if (linear_w_course_bias)
+        {
+            p.rasterizer_state.depth_bias_constant_factor = 0.f;
+            if (p.rasterizer_state.depth_bias_slope_factor == 0.f)
+                p.rasterizer_state.enable_depth_bias = false;
+        }
         SDL_GPUColorTargetDescription targets[4]{};
         targets[0] = color;
         unsigned num_targets = 1;
@@ -1297,6 +1335,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 unlit_sun_radiance = {0.82f, 0.79f, 0.74f, 0.f};
             }
         }
+    }
+    if (linear_w_course_bias)
+    {
+        constants.uv_transform[3] = linear_w_bias_meters;
+        constants.lighting_options[0] |= linear_w_bias_flag;
     }
     constants.origin = {2.f * surface_clip.x / surface_clip.w, -2.f * surface_clip.y / surface_clip.h};
     constants.size_scale = {float(surface_clip.w), float(surface_clip.h)};
@@ -3388,8 +3431,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
-            if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
+            if (linear_w_course_bias) entry.uv_transform[3] = linear_w_bias_meters;
+            else if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
             entry.lighting_options = constants.lighting_options;
+            entry.lighting_options[0] |= linear_w_bias_flag;
             const int pbr_comb = int(fragment[0][3]);
             const bool unlit_pbr_combiner = refl_table
                 ? (int(fragment[9][2]) == 5)
@@ -3795,8 +3840,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             entry.array_enabled = constants.stream.enabled;
             entry.uv_transform = constants.uv_transform;
-            if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
+            if (linear_w_course_bias) entry.uv_transform[3] = linear_w_bias_meters;
+            else if (vs_const_depth_bias) entry.uv_transform[3] = draw_raster.depth_bias_constant_factor;
             entry.lighting_options = constants.lighting_options;
+            entry.lighting_options[0] |= linear_w_bias_flag;
             const int rec_pbr_comb = int(fragment[0][3]);
             const bool rec_unlit_pbr_combiner = rec_refl_table
                 ? (int(fragment[9][2]) == 5)

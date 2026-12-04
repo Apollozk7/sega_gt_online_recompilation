@@ -1685,8 +1685,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     // 3. Advance temporal upscaler Halton jitter once per presented sub-frame.
     bool apply_jitter = false;
     bool dlss_scene_active = false;
+    bool dlss_depth_rendered = false;
     SDL_GPUTexture* dlss_guest_color = nullptr;
     SDL_GPUTexture* dlss_guest_depth = nullptr;
+    unsigned dlss_guest_w = 0, dlss_guest_h = 0;
     unsigned dlss_full_w = 0, dlss_full_h = 0;
     unsigned dlss_rw = 0, dlss_rh = 0;
     if (have_cam && use_mirror && temporal_provider != "off")
@@ -1771,8 +1773,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             else
                 hdr_surfaces.erase(interp.dlss_scene_color);
             dlss_scene_active = true;
+            dlss_depth_rendered = true;
             dlss_guest_color = rec.filters[0].source;
             dlss_guest_depth = rec.filters[0].depth_texture;
+            dlss_guest_w = gw;
+            dlss_guest_h = gh;
             dlss_full_w = fw;
             dlss_full_h = fh;
             dlss_rw = rw;
@@ -3275,6 +3280,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
             std::array<SDL_GPUTextureSamplerBinding, 3> qs = op.samplers;
             const unsigned scount = op.focus ? 3u : 1u;
+            bool remapped_dlss_depth = false;
             for (unsigned s = 0; s < scount; ++s)
             {
                 if (s == 0 && op.scene_is_filtered && filtered_scene_output)
@@ -3284,6 +3290,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 else if (s == 2 && op.sharp_is_filtered && filtered_scene_output)
                 {
                     qs[s].texture = filtered_scene_output;
+                }
+                else if (op.focus && s == 0 && dlss_depth_rendered && interp.dlss_scene_depth &&
+                         qs[s].texture == dlss_guest_depth)
+                {
+                    qs[s].texture = interp.dlss_scene_depth;
+                    remapped_dlss_depth = true;
                 }
                 else
                 {
@@ -3307,7 +3319,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
             for (uint32_t q = 0; q < op.quad_count; ++q)
             {
-                const auto& qdata = rec.quads[op.quad_first + q];
+                auto qdata = rec.quads[op.quad_first + q];
+                if (remapped_dlss_depth && dlss_guest_w && dlss_guest_h)
+                {
+                    qdata.target[2] = 1.f / float(dlss_guest_w);
+                    qdata.target[3] = 1.f / float(dlss_guest_h);
+                }
                 SDL_PushGPUVertexUniformData(cmd, 0, &qdata, sizeof(qdata));
                 SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
             }

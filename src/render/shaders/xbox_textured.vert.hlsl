@@ -347,12 +347,37 @@ Output main(DrawVertex v
     o.position.xy -= rasterOrigin.xy * o.position.w;
     if (fixedTransform.x != 0)
         o.position.xy += motionJitter.xy * o.position.w;
-#ifdef XBOX_TEXTURE_TABLE
     if (uvTransform.w != 0.0)
     {
         float zNdc = o.position.z / max(abs(o.position.w), 1e-6);
-        o.position.z += uvTransform.w * (1.1920929e-7 * max(abs(zNdc), 1e-6)) * o.position.w;
-    }
+        if ((lightingOptions.x & 0x40000000u) != 0u)
+        {
+            if (o.position.w > 0.0 && fixedTransform.x == 1)
+            {
+                float eyeZ = abs(o.eyePos.z);
+                float denom = max(eyeZ - uvTransform.w, eyeZ * 0.5);
+                float dz = denom > 1e-4 ? max(o.position.z, 0.0) * (uvTransform.w / denom) : 0.0;
+                dz = min(max(dz, 0.0), max(0.0, (1.0 - zNdc) * 0.5) * o.position.w);
+                o.position.z += dz;
+            }
+        }
+        else if ((lightingOptions.x & 0x80000000u) != 0u)
+        {
+            if (o.position.w > 0.0 && fixedTransform.x == 1)
+            {
+                float eyeZ = abs(o.eyePos.z);
+                float denom = max(eyeZ - uvTransform.w, eyeZ * 0.5);
+                float dz = denom > 1e-4 ? max(o.position.w - o.position.z, 0.0) * (uvTransform.w / denom) : 0.0;
+                dz = min(max(dz, 0.0), max(0.0, zNdc * 0.5) * o.position.w);
+                o.position.z -= dz;
+            }
+        }
+#ifdef XBOX_TEXTURE_TABLE
+        else
+        {
+            o.position.z += uvTransform.w * (1.1920929e-7 * max(abs(zNdc), 1e-6)) * o.position.w;
+        }
 #endif
+    }
     return o;
 }

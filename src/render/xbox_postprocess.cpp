@@ -3997,7 +3997,19 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     {
         if (interp.current->recorded_filter_source == source &&
             interp.current->recorded_filter_rev == source_rev)
+        {
+            if (pending_dof.active && !interp.current->filters.empty() &&
+                interp.current->filters.back().source == source)
+            {
+                auto& prev = interp.current->filters.back();
+                prev.dof_active = true;
+                prev.dof_near_focus = pending_dof.near_focus;
+                prev.dof_far_focus = pending_dof.far_focus;
+                prev.dof_near_scale = pending_dof.near_scale;
+                prev.dof_radius_scale = pending_dof.radius_scale;
+            }
             return source;
+        }
         XboxInterpFilterOp fop{};
         fop.source = source;
         fop.width = width;
@@ -4030,10 +4042,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const DofState active_dof = (use_dof && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture)
         ? resolve_scene_dof(source, depth_image_probe->second.parked) : DofState{};
     const bool do_dof = active_dof.active;
+    const bool same_dof = filtered_scene_dof == do_dof &&
+        (!do_dof || (filtered_scene_dof_near == active_dof.near_focus &&
+                     filtered_scene_dof_far == active_dof.far_focus &&
+                     filtered_scene_dof_near_scale == active_dof.near_scale &&
+                     filtered_scene_dof_radius_scale == active_dof.radius_scale));
     if (filtered_scene_output && filtered_scene_source == source &&
         filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
         filtered_scene_width == width && filtered_scene_height == height &&
-        filtered_scene_dof == do_dof)
+        same_dof)
     {
         modern_dof_applied = filtered_scene_dof;
         return filtered_scene_output;
@@ -5972,6 +5989,10 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     filtered_scene_width = orig_w;
     filtered_scene_height = orig_h;
     filtered_scene_dof = modern_dof_applied;
+    filtered_scene_dof_near = active_dof.near_focus;
+    filtered_scene_dof_far = active_dof.far_focus;
+    filtered_scene_dof_near_scale = active_dof.near_scale;
+    filtered_scene_dof_radius_scale = active_dof.radius_scale;
     return input;
 }
 
