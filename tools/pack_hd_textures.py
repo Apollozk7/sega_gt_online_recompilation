@@ -38,6 +38,24 @@ STARTER_SOURCES = {
     "10_car_tire_shared12__0480001c": ("afs/hon_civic01.afs", "tireptn01a.dds"),
 }
 
+# Exact-art cross-course / cross-car mip0 hash aliases (primary_hash -> [alias_hashes]).
+# One packed HD PBR DDS set automatically upgrades all listed hashes in index.txt.
+PBR_HASH_ALIASES: dict[str, list[str]] = {
+    "4d9139e1845e92fc": ["77ff1633d793764e"],  # tdc_zebra0_m: course12/12r -> course10/10r/11/11r
+    "a9a5746e8521e441": ["a9efe36a831d7cb9"],  # 190e_tire (23 cars) -> gtr_tire (9 more cars = 32 cars)
+    "03323506e7dcb929": ["a0669c3c6c80f4b5"],  # road_04_m: course04-06r -> course06
+    "dd201a8ebd171536": ["1048dc79af3bd279"],  # hodou_top01_m: course06/06r -> course04/04r/05
+    "94451f3c219a2767": ["0a7dcb8042b3be56"],  # nur_romen00_m: course18 -> course07
+    "282ca9ded6af42f1": ["5f6d9569f6337e45"],  # nur_romen01_m: course08 -> course09/09r
+    "75f73db9bcabc7ee": ["e1e59b1e8f0fdddf"],  # c14r_romen00_m: course14/15 -> course14r/15r
+    "ca2e29a838222246": ["c3519646a0a948b5"],  # cs16_rd03a_m: course16 -> course16r
+    "65befac1db23bbba": ["f5872cdfc21bc3aa"],  # cs16_rd05a_m: course16 -> course16r
+    "2f1d46e96716f9bc": ["50a43039cd49fffa"],  # c10_rokata07_m: course10/11 -> course12/12r
+    "83f62a1650509614": ["95c9a256a5cba13e"],  # c08_dote10_m: course08/18 -> course07/07r
+    "0410bce917c5b9f2": ["569222d58f6c4837"],  # c08_siba12_m: course08/18 -> course07/07r
+    "fe49e1fe4d4c4d74": ["ff26d1dd2d08fa4e"],  # cs16_rdsd03a_m: course16 -> course16r
+}
+
 
 def fnv64(data: bytes) -> int:
     h = 0xCBF29CE484222325
@@ -223,6 +241,30 @@ STITCHED_TITLE_BACKGROUNDS = {
         ("spr_titleback03X8_u", "dd0d2b0eab9aa296", (0, 256, 128, 512)),
         ("spr_titleback04X8_u", "2ba6f56e35a629fb", (128, 256, 640, 512)),
     ],
+    "career_hub_background_640x480": [
+        ("new_segt_back1", "db80ff7d3ddfc3ee", (0, 0, 128, 256)),
+        ("new_segt_back2", "b01abfbd724214b2", (128, 0, 640, 256)),
+        ("new_segt_back3", "4325e4b203e85bf6", (0, 256, 128, 512)),
+        ("new_segt_back4", "daebd1288469ea8f", (128, 256, 640, 512)),
+    ],
+    "career_hub_background": [
+        ("new_segt_back1", "db80ff7d3ddfc3ee", (0, 0, 128, 256)),
+        ("new_segt_back2", "b01abfbd724214b2", (128, 0, 640, 256)),
+        ("new_segt_back3", "4325e4b203e85bf6", (0, 256, 128, 512)),
+        ("new_segt_back4", "daebd1288469ea8f", (128, 256, 640, 512)),
+    ],
+    "quick_battle_background_640x480": [
+        ("new_qui_back1", "73199a3d1e9010a7", (0, 0, 128, 256)),
+        ("new_qui_back2", "fb5dfe5b2b0b6122", (128, 0, 640, 256)),
+        ("new_qui_back3", "21edbfbe6c5ccee3", (0, 256, 128, 512)),
+        ("new_qui_back4", "25ef634ddc89041e", (128, 256, 640, 512)),
+    ],
+    "quick_battle_background": [
+        ("new_qui_back1", "73199a3d1e9010a7", (0, 0, 128, 256)),
+        ("new_qui_back2", "fb5dfe5b2b0b6122", (128, 0, 640, 256)),
+        ("new_qui_back3", "21edbfbe6c5ccee3", (0, 256, 128, 512)),
+        ("new_qui_back4", "25ef634ddc89041e", (128, 256, 640, 512)),
+    ],
 }
 
 
@@ -248,7 +290,7 @@ def pack_normal(src_png: Path, dst_dds: Path) -> tuple[int, int, int]:
     return w, h, len(mips)
 
 
-def pack_orm(rough_png: Path, metal_png: Path, normal_png: Path, dst_dds: Path, max_dim: int = 1024) -> tuple[int, int, int]:
+def pack_orm(rough_png: Path, metal_png: Path, normal_png: Path, dst_dds: Path, max_dim: int = 2048) -> tuple[int, int, int]:
     r_im = Image.open(rough_png).convert("L")
     m_im = Image.open(metal_png).convert("L")
     n_im = Image.open(normal_png).convert("RGB")
@@ -406,8 +448,24 @@ def main() -> int:
     packed_pbr = 0
     packed_ui = 0
 
+    pbr_hash_re = re.compile(r"^(.+)__([0-9a-fA-F]{16})_albedo$")
+    pbr_jobs: list[tuple[str, str]] = []
+    seen_pbr_stems: set[str] = set()
     for stem in sorted(STARTER_SOURCES.keys()):
-        h = hashes[stem]
+        pbr_jobs.append((stem, f"{hashes[stem]:016x}"))
+        seen_pbr_stems.add(stem)
+    if pbr_dir.is_dir():
+        for alb_png in sorted(pbr_dir.glob("*_albedo.png")):
+            m = pbr_hash_re.match(alb_png.stem)
+            if not m:
+                continue
+            stem = f"{m.group(1)}__{m.group(2).lower()}"
+            if stem in seen_pbr_stems:
+                continue
+            seen_pbr_stems.add(stem)
+            pbr_jobs.append((stem, m.group(2).lower()))
+
+    for stem, hex_h in pbr_jobs:
         alb_src = pbr_dir / f"{stem}_albedo.png"
         nrm_src = pbr_dir / f"{stem}_normal.png"
         rgh_src = pbr_dir / f"{stem}_roughness.png"
@@ -419,22 +477,28 @@ def main() -> int:
         nrm_dst = out_dir / f"{stem}_normal.dds"
         orm_dst = out_dir / f"{stem}_orm.dds"
 
-        if needs_repack(alb_dst, alb_src, force=args.force, expected_dxgi=expected_albedo_dxgi):
-            aw, ah, am = pack_albedo(alb_src, alb_dst)
-            compress_dds_bc(alb_dst, "BC7_UNORM", texconv)
-            print(f"Packed PBR albedo {stem}: {aw}x{ah} ({am} mips){' [BC7]' if use_bc else ''}")
-        if nrm_src.is_file() and needs_repack(nrm_dst, nrm_src, force=args.force, expected_dxgi=expected_normal_dxgi):
-            nw, nh, nm = pack_normal(nrm_src, nrm_dst)
-            compress_dds_bc(nrm_dst, "BC5_UNORM", texconv)
-            print(f"Packed PBR normal {stem}: {nw}x{nh} ({nm} mips){' [BC5]' if use_bc else ''}")
-        if rgh_src.is_file() and met_src.is_file() and nrm_src.is_file() and needs_repack(orm_dst, rgh_src, met_src, nrm_src, force=args.force, expected_dxgi=expected_albedo_dxgi):
-            ow, oh, om = pack_orm(rgh_src, met_src, nrm_src, orm_dst)
-            compress_dds_bc(orm_dst, "BC7_UNORM", texconv)
-            print(f"Packed PBR ORM    {stem}: {ow}x{oh} ({om} mips){' [BC7]' if use_bc else ''}")
+        try:
+            if needs_repack(alb_dst, alb_src, force=args.force, expected_dxgi=expected_albedo_dxgi):
+                aw, ah, am = pack_albedo(alb_src, alb_dst)
+                compress_dds_bc(alb_dst, "BC7_UNORM", texconv)
+                print(f"Packed PBR albedo {stem}: {aw}x{ah} ({am} mips){' [BC7]' if use_bc else ''}")
+            if nrm_src.is_file() and needs_repack(nrm_dst, nrm_src, force=args.force, expected_dxgi=expected_normal_dxgi):
+                nw, nh, nm = pack_normal(nrm_src, nrm_dst)
+                compress_dds_bc(nrm_dst, "BC5_UNORM", texconv)
+                print(f"Packed PBR normal {stem}: {nw}x{nh} ({nm} mips){' [BC5]' if use_bc else ''}")
+            if rgh_src.is_file() and met_src.is_file() and nrm_src.is_file() and needs_repack(orm_dst, rgh_src, met_src, nrm_src, force=args.force, expected_dxgi=expected_albedo_dxgi):
+                ow, oh, om = pack_orm(rgh_src, met_src, nrm_src, orm_dst)
+                compress_dds_bc(orm_dst, "BC7_UNORM", texconv)
+                print(f"Packed PBR ORM    {stem}: {ow}x{oh} ({om} mips){' [BC7]' if use_bc else ''}")
+        except Exception as exc:
+            print(f"[skip] PBR {stem} (likely mid-write): {exc}")
+            continue
 
         sz = sum(p.stat().st_size for p in (alb_dst, nrm_dst, orm_dst) if p.is_file())
         total_bytes += sz
-        lines.append(f"{h:016x} {stem}")
+        lines.append(f"{hex_h} {stem}")
+        for alias_h in PBR_HASH_ALIASES.get(hex_h, []):
+            lines.append(f"{alias_h} {stem}")
         indexed_stems.append(stem)
         packed_pbr += 1
 
@@ -451,7 +515,14 @@ def main() -> int:
 
     hash_re = re.compile(r"^(.+)__([0-9a-fA-F]{16})(__up)?$")
     seen_hashes: set[str] = set()
-    for png in sorted(ui_hd_dir.rglob("*.png")):
+    # Process single-sprite PNGs and stitched 640x480 backgrounds BEFORE legacy sprite sheets
+    # so newly recreated individual HD PNGs always override older sheet entries.
+    all_ui_pngs = sorted(ui_hd_dir.rglob("*.png"))
+    ordered_ui_pngs = (
+        [p for p in all_ui_pngs if p.stem.lower() not in sheet_manifests]
+        + [p for p in all_ui_pngs if p.stem.lower() in sheet_manifests]
+    )
+    for png in ordered_ui_pngs:
         if png.stem.lower() in sheet_manifests:
             meta = sheet_manifests[png.stem.lower()]
             cw, ch = meta["canvas"]
@@ -491,8 +562,6 @@ def main() -> int:
         if png.stem.lower() in STITCHED_TITLE_BACKGROUNDS:
             tiles = STITCHED_TITLE_BACKGROUNDS[png.stem.lower()]
             scale = 4
-            canvas_w, canvas_h = 640 * scale, 512 * scale
-            visible_h = 480 * scale
             canvas = None
             for tile_name, hex_hash, (x0, y0, x1, y1) in tiles:
                 if hex_hash in seen_hashes:
@@ -503,9 +572,13 @@ def main() -> int:
                 if needs_repack(alb_dst, png, force=args.force, expected_dxgi=expected_albedo_dxgi):
                     if canvas is None:
                         src_im = Image.open(png).convert("RGBA")
+                        scale = 8 if src_im.width >= 3840 else 4
+                        canvas_w, canvas_h = 640 * scale, 512 * scale
+                        visible_h = 480 * scale
                         if src_im.size != (canvas_w, visible_h):
                             src_im = src_im.resize((canvas_w, visible_h), Image.Resampling.LANCZOS)
-                        canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 255))
+                        pad_alpha = 0 if "career_hub" in png.stem.lower() else 255
+                        canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, pad_alpha))
                         canvas.paste(src_im, (0, 0))
                     tile_im = canvas.crop((x0 * scale, y0 * scale, x1 * scale, y1 * scale))
                     tile_im = tile_im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
@@ -527,12 +600,16 @@ def main() -> int:
         stem = f"ui_{base_name}__{hex_hash}"
         alb_dst = out_dir / f"{stem}_albedo.dds"
         if needs_repack(alb_dst, png, force=args.force, expected_dxgi=expected_albedo_dxgi):
-            im = Image.open(png)
-            if is_upright:
-                im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-            aw, ah, am = pack_albedo_image(im, alb_dst)
-            compress_dds_bc(alb_dst, "BC7_UNORM", texconv)
-            print(f"Packed UI  albedo {stem}: {aw}x{ah} ({am} mips){' [flipped]' if is_upright else ''}{' [BC7]' if use_bc else ''}")
+            try:
+                im = Image.open(png)
+                if is_upright:
+                    im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                aw, ah, am = pack_albedo_image(im, alb_dst)
+                compress_dds_bc(alb_dst, "BC7_UNORM", texconv)
+                print(f"Packed UI  albedo {stem}: {aw}x{ah} ({am} mips){' [flipped]' if is_upright else ''}{' [BC7]' if use_bc else ''}")
+            except Exception as exc:
+                print(f"[skip] UI  {png.name} (likely mid-write): {exc}")
+                continue
         total_bytes += alb_dst.stat().st_size
         lines.append(f"{hex_hash} {stem}")
         indexed_stems.append(stem)
