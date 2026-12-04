@@ -4,7 +4,7 @@
 
 A complete, standalone native **Windows & Linux** recompilation of **Sega GT Online** (Original Xbox).
 
-> **[Download Latest Release (Windows & Linux x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
+> **[Download Latest Release (Windows & Linux x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Optional HD Texture Pack (112 MB)](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
 
 ---
 
@@ -150,7 +150,7 @@ Alongside visual and quality-of-life improvements, this recompilation patches bu
    - **Windows:** place `sega_gt_online_windows.exe` in any writable folder and run it.
    - **Linux:** place `sega_gt_online_linux` in any writable folder, run `chmod +x sega_gt_online_linux`, and launch `./sega_gt_online_linux`.
 2. **Select your own legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
-3. **Optional HD texture pack**: download `sega_gt_online_hd_textures.zip` from GitHub Releases and extract its `textures/` folder next to the executable. The launcher automatically detects the pack and unlocks **Graphics → HD textures** (otherwise the option stays greyed out).
+3. **Optional HD texture pack**: download **[sega_gt_online_hd_textures.zip (112 MB)](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)** and extract its `textures/` folder next to the executable. The launcher automatically detects the pack and unlocks **Graphics → HD textures** (otherwise the option stays greyed out).
 4. **Automatic updates**: on every launch, the app checks GitHub Releases — if a new version is out, click **Update Now** to download, SHA-256 verify, update the binary in place, and relaunch.
 5. **Built-in crash reporter**: if the game ever crashes, it saves a crash report in `crashdumps/` and opens a dialog to inspect the crash folder and report it on GitHub. Attach those files when opening an issue.
 6. **Bugs & feature requests**: open an issue anytime on **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
