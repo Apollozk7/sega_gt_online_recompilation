@@ -69,7 +69,7 @@ Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
 ![Toyota Celica 1600GT in motion with curved radial wheel motion blur](docs/media/radial-wheel-motion-blur.png)
 
 #### Handpick Single Race Opponents
-*Optional Gameplay toggle turning Quick Battle Single Race into a 6-car grid picker — choose every AI car, paint color, Light Tuned setup, or Career Garage build.*
+*Optional `Mods` toggle turning Quick Battle Single Race into a 6-car grid picker — choose every AI car, paint color, Light Tuned setup, or Career Garage build.*
 
 ![6-car grid picker in Quick Battle Single Race](docs/media/handpick-opponents.png)
 
@@ -127,7 +127,7 @@ Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
 | :--- | :--- |
 | **Every mode** | Full SEGA GT 2002 career, Quick Battle (1–4P split-screen & Watch), Chronicle, Gathering, Time Attack, and Replay Studio |
 | **Restored Xbox Live content** | All 9 Xbox Live prize cars and 7 online upgrade parts integrated into Career by default (both toggleable) |
-| **Extra toggles** | 11 cut disc cars (*Unreleased & Unfinished* maker) and Quick Battle 6-car opponent picker |
+| **Mods (optional, default off)** | Extra race laps (`+1` to `+20` for offline circuit races with 2-digit HUD support), Quick Battle 6-car opponent picker, 11 cut disc cars (*Unreleased & Unfinished* maker), and race cheats |
 | **Cameras & showroom** | Hood camera, 360° right-stick orbit, showroom inspect/zoom/hide-UI, 360° parts preview, garage sorting & favourites |
 | **QoL & multiplayer** | Live `km/h` ↔ `MPH` toggle, quick retry, AI difficulty, Skip Intro, rotating save backups, Sega GT 2002 save import, UDP System Link (up to 6 PCs, port `37680`), and 7 languages (6 original + Greek) |
 

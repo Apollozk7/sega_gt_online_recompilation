@@ -653,8 +653,8 @@ uint32_t run_page(const std::vector<PageFunction>& pages, Cpu& cpu)
 
 void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::atomic_bool& quit,
               XboxEntry entry, bool widescreen, XboxGraphics* graphics, XboxInput* input, bool skip_intro,
-              const std::atomic_int* race_difficulty, std::atomic<RaceCheat>* race_cheat, const std::string& system_link_peer,
-              unsigned console_language)
+              const std::atomic_int* race_difficulty, const std::atomic_int* race_extra_laps,
+              std::atomic<RaceCheat>* race_cheat, const std::string& system_link_peer, unsigned console_language)
 {
     XboxDisc disc(iso);
     const auto xbe = disc.executable();
@@ -2746,6 +2746,9 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             log << "My Garage drew saved photograph " << album_row << ".\n" << std::flush;
         }
     };
+    uint32_t lap_override_parent = 0;
+    uint32_t lap_override_base_laps = 0;
+    bool lap_override_eligible = false;
     const auto observe_title_dispatch = [&]()
     {
         if (!entered_game && c.eip == 0x16c600)
@@ -2836,6 +2839,45 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
                 c.wr32(skill, uint32_t(selected));
                 if (trace_title)
                     log << "Race setup difficulty override " << authored << " -> " << c.rd32(skill) << ".\n" << std::flush;
+            }
+        }
+        // Extra race laps mod: capture the authored lap count once per Offline_race_parent
+        // construction (0x127760) and apply the offset before race init (0x121020) and on Retry
+        // (0x1252b0 phase 0) without double-adding. Excludes Time Attack, Drag, License, Free Run,
+        // Gathering, Online/System Link, Replays and Attract demos.
+        if (c.eip == 0x127760u)
+        {
+            const uint32_t flags = c.rd32(0x4e4300u);
+            const uint32_t course = c.rd32(0x5235ccu);
+            const uint32_t authored = c.rd32(0x523278u);
+            const bool attract = c.rd8(0x59cf81u) != 0;
+            const bool circuit_mode = flags == 0x01u || flags == 0x02u || flags == 0x08u || flags == 0x10u;
+            const bool straight_strip = course >= 0x25u && course <= 0x27u;
+            lap_override_parent = c.r[1];
+            lap_override_base_laps = authored;
+            lap_override_eligible = !attract && circuit_mode && !straight_strip && authored >= 1u && authored <= 99u;
+            if (race_extra_laps && lap_override_eligible)
+            {
+                const int extra = std::clamp(race_extra_laps->load(std::memory_order_relaxed), 0, 20);
+                const uint32_t target = (std::min)(lap_override_base_laps + uint32_t(extra), 99u);
+                if (target != authored)
+                {
+                    c.wr32(0x523278u, target);
+                    if (trace_title)
+                        log << "Race setup lap count override " << authored << " -> " << target << ".\n" << std::flush;
+                }
+            }
+        }
+        if (race_extra_laps && c.eip == 0x1252b0u && c.rd32(c.r[1] + 4u) == 0u &&
+            c.r[1] == lap_override_parent && lap_override_eligible)
+        {
+            const int extra = std::clamp(race_extra_laps->load(std::memory_order_relaxed), 0, 20);
+            const uint32_t target = (std::min)(lap_override_base_laps + uint32_t(extra), 99u);
+            if (c.rd32(0x523278u) != target)
+            {
+                c.wr32(0x523278u, target);
+                if (trace_title)
+                    log << "Race setup lap count override " << lap_override_base_laps << " -> " << target << ".\n" << std::flush;
             }
         }
         // The timing and driving fixtures let the original Quick Battle controller select the
@@ -3493,6 +3535,55 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         if (input && (c.eip == 0x34140 || c.eip == 0x343ea)) input->driving_controls(c);
         if (input && (c.eip == 0x35f00 || c.eip == 0x39f8f)) input->drivetrain(c);
         if (input && c.eip == 0x3be60) input->player_feedback(c);
+        // Original race_text_hud_draw (0x000b2f00) only draws single-digit laps outside
+        // Time Attack, indexing past the 0..9 digit sprites when laps >= 10. Route 2-digit
+        // current lap through the Time Attack 2-digit path (0x000b33d3), shift the lap '/'
+        // sprite (14701 right after type 1) and total laps right by the same 26px advance so
+        // 2-digit current laps never collide with the 'LAP' label, and route 2-digit total
+        // laps through the 2-digit car-count path (0x000b37a8).
+        if (c.eip == 0x000b3322u)
+        {
+            const bool time_attack = c.rd32(0x5235bcu) == 10u || (c.rd32(0x4e4300u) & 0x2000u) != 0u;
+            if (!time_attack && c.r[7] == 14701u && c.rd8(c.r[6] - 0x08u) == 1u &&
+                c.rd32(c.r[3] + c.r[5] * 4u + 0x20u) >= 9u)
+                c.wrf32(c.r[4] + 0x2cu, c.rdf32(c.r[4] + 0x2cu) + c.rdf32(0x2b442cu));
+        }
+        else if (c.eip == 0x000b336cu || c.eip == 0x000b33a8u)
+        {
+            const bool time_attack = c.rd32(0x5235bcu) == 10u || (c.rd32(0x4e4300u) & 0x2000u) != 0u;
+            const uint32_t lap_zero_based = c.rd32(c.r[3] + c.r[5] * 4u + 0x20u);
+            if (!time_attack && lap_zero_based >= 9u)
+            {
+                if (c.eip == 0x000b33a8u)
+                {
+                    const double v = double(c.rdf32(c.r[4] + 0x58u));
+                    c.st(0) = c.fround(c.st(0) * v);
+                    c.r[4] += 4u;
+                    c.wrf32(c.r[4] + 0x54u, float(c.st(0)));
+                    c.fpop();
+                    c.eip = 0x000b33d3u;
+                    return;
+                }
+                if (c.rd32(c.r[3] + c.r[5] * 4u + 0x104u) == 0u)
+                {
+                    c.eip = 0x000b33d3u;
+                    return;
+                }
+            }
+        }
+        else if (c.eip == 0x000b354du)
+        {
+            const bool time_attack = c.rd32(0x5235bcu) == 10u || (c.rd32(0x4e4300u) & 0x2000u) != 0u;
+            if (!time_attack && c.rd32(c.r[3] + c.r[5] * 4u + 0x20u) >= 9u)
+                c.wrf32(c.r[4] + 0x2cu, c.rdf32(c.r[4] + 0x2cu) + c.rdf32(0x2b442cu));
+            const uint32_t total_laps = c.rd32(c.r[3] + c.r[5] * 4u + 0x30u);
+            if (total_laps >= 10u)
+            {
+                c.r[0] = (std::min)(total_laps, 99u);
+                c.eip = 0x000b37a8u;
+                return;
+            }
+        }
         if (c.eip == 0x11f40cu)
         {
             // Original Xbox bug fix: 0x11f280 stores finish_tick (0x5234b8) as an integer 60 Hz frame
@@ -3651,8 +3742,8 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         0x1461au, 0x15655u, 0x17657u, 0x2cf90u, 0x2fa90u, 0x2fe10u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x376c0u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x880b8u, 0x895ddu, 0x8b5d1u, 0x8b631u, 0x8b6c6u, 0x8cd60u, 0x8d120u, 0x8d4c5u, 0x8d6ebu, 0x8e6fau, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
-        0xa46c0u, 0xa9c60u, 0xb10f0u, 0xb2f00u, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
-        0x1151b0u, 0x116ba0u, 0x117e66u, 0x11f40cu, 0x1252b0u, 0x128e40u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
+        0xa46c0u, 0xa9c60u, 0xb10f0u, 0xb2f00u, 0xb3322u, 0xb336cu, 0xb33a8u, 0xb354du, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u,
+        0x1151b0u, 0x116ba0u, 0x117e66u, 0x11f40cu, 0x1252b0u, 0x127760u, 0x128e40u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||
         check_mirror || check_career_storage || check_career_reload || check_legacy_import || check_local_owned ||

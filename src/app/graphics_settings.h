@@ -55,6 +55,7 @@ struct GameplaySettings
 
 
     int ai_difficulty = -1; // -1 follows event progression; 0..4 are authored skill tiers.
+    int race_extra_laps = 0; // 0..20 extra laps added to offline circuit races.
     bool goods_preview_360_rotation = true;
     bool driving_camera_orbit = true;
     bool hood_camera = true;

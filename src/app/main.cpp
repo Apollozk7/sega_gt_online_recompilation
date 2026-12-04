@@ -227,12 +227,13 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
     xbox_graphics.qol = &xbox_qol;
     std::atomic_bool quit{false};
     std::atomic_int difficulty{graphics.gameplay.ai_difficulty};
+    std::atomic_int extra_laps{graphics.gameplay.race_extra_laps};
     std::atomic<RaceCheat> race_cheat{RaceCheat::inactive};
     auto game = std::async(std::launch::async, [&] {
         try
         {
             run_xbox(settings.iso, log, quit, XboxEntry::startup, graphics.widescreen || graphics.ultrawide,
-                    &xbox_graphics, &xbox_input, settings.skip_intro, &difficulty,
+                    &xbox_graphics, &xbox_input, settings.skip_intro, &difficulty, &extra_laps,
                     settings.developer_cheats ? &race_cheat : nullptr, settings.system_link_peer, settings.console_language);
             xbox_graphics.submit_draws();
         }
@@ -296,8 +297,9 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
         if (now >= next_wheel_poll)
         {
             // A binding or deadzone can change while the physical pedal stays still.
-            difficulty.store(int(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer.get()),
-                                                       "sgt.ai_difficulty", -1)), std::memory_order_relaxed);
+            const auto props = SDL_GetRendererProperties(renderer.get());
+            difficulty.store(int(SDL_GetNumberProperty(props, "sgt.ai_difficulty", -1)), std::memory_order_relaxed);
+            extra_laps.store(int(SDL_GetNumberProperty(props, "sgt.race_extra_laps", 0)), std::memory_order_relaxed);
             input.refresh_wheel(edges);
             xbox_input.sample();
             if (verify_camera && probe.rumble && probe.pedals && !feedback_seen)

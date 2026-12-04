@@ -626,6 +626,12 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: opponent difficulty updated.");
         }
+        if (next.gameplay.race_extra_laps != previous.gameplay.race_extra_laps)
+        {
+            if (!SDL_SetNumberProperty(props, "sgt.race_extra_laps", next.gameplay.race_extra_laps))
+                throw std::runtime_error(SDL_GetError());
+            std::puts("Settings: extra race laps updated.");
+        }
         if (next.gameplay.goods_preview_360_rotation !=
                 previous.gameplay.goods_preview_360_rotation ||
             next.gameplay.driving_camera_orbit != previous.gameplay.driving_camera_orbit ||
@@ -1021,6 +1027,18 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                     fail("ai_difficulty must be auto or an integer from 1 to 5");
                 continue;
             }
+            if (section == "game" && key == "race_extra_laps")
+            {
+                if (!seen_flags.insert("game.race_extra_laps").second)
+                    fail("Duplicate race_extra_laps");
+                const bool digits = !value.empty() && std::all_of(value.begin(), value.end(),
+                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
+                unsigned parsed_laps = 0;
+                if (!digits || value.size() > 2 || (parsed_laps = unsigned(std::stoi(value))) > 20u)
+                    fail("race_extra_laps must be an integer from 0 to 20");
+                result.graphics.gameplay.race_extra_laps = int(parsed_laps);
+                continue;
+            }
             if (section == "game" && key == "extra_rival_braking")
             {
                 if (!seen_flags.insert("game.extra_rival_braking").second)
@@ -1336,6 +1354,8 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
     if (!apply_qol(SDL_GetRendererProperties(renderer), gameplay) ||
         !SDL_SetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.ai_difficulty",
                                gameplay.ai_difficulty) ||
+        !SDL_SetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.race_extra_laps",
+                               gameplay.race_extra_laps) ||
         !SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer),
                                 "sgt.goods_preview_360_rotation",
                                 gameplay.goods_preview_360_rotation) ||

@@ -99,6 +99,7 @@ enum Section
     display_section,
     graphics_section,
     gameplay_section,
+    mods_section,
     interface_section,
     online_section,
     wheel_section,
@@ -106,17 +107,18 @@ enum Section
     section_count
 };
 
-const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Gameplay",   L"Interface",
-                                            L"Online",  L"Wheel",    L"Maintenance"};
+const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Gameplay",    L"Mods",
+                                            L"Interface", L"Online", L"Wheel",       L"Maintenance"};
 const wchar_t* section_notes[section_count]{L"Display mode, resolution, frame rate and upscaling",
                                             L"Visual enhancements",
                                             L"Driving, rivals and quality of life",
+                                            L"Optional rule changes that alter original Xbox gameplay",
                                             L"Language, fonts and menus",
                                             L"LAN and multiplayer",
                                             L"Steering wheel, pedals and shifter",
                                             L"Package cleanup"};
-const wchar_t* section_icons[section_count]{L"\xE7F4", L"\xE790", L"\xE7FC", L"\xE771",
-                                            L"\xE774", L"\xE804", L"\xE90F"};
+const wchar_t* section_icons[section_count]{L"\xE7F4", L"\xE790", L"\xE7FC", L"\xEA86",
+                                            L"\xE771", L"\xE774", L"\xE804", L"\xE90F"};
 
 const wchar_t* wheel_setup_hint = L"Wheel > Calibrate controls";
 
@@ -160,18 +162,19 @@ const Presentation presentation[]{
     {"graphics", "fidelityfx_cas", graphics_section, L"Sharpening", "Contrast-adaptive sharpening (CAS)"},
     {"graphics", "anisotropic_filtering", graphics_section, L"Texture filtering", "16x anisotropic 3D and smooth UI"},
     {"game", "skip_intro", gameplay_section, L"Skip intro", "Jump straight to the title screen"},
-    {"game", "developer_cheats", gameplay_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
     {"game", "ai_difficulty", gameplay_section, L"AI difficulty", "Auto per event, or 1 (easy) to 5 (hard)"},
-    {"game", "enable_unused_cars", gameplay_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "enable_online_prize_cars", gameplay_section, L"Online prize cars", "Unlock 9 Xbox Live prize cars in their retail shops"},
     {"game", "enable_online_upgrade_parts", gameplay_section, L"Online upgrade parts", "Rebalance 7 Xbox Live parts into Career Races with clearer names and descriptions"},
     {"game", "quick_race_retry", gameplay_section, L"Quick retry", "Retry offline races from results"},
-    {"game", "custom_single_race_opponents", gameplay_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "driving_camera_orbit", gameplay_section, L"Camera orbit", "Look around with the right stick"},
     {"game", "hood_camera", gameplay_section, L"Hood camera", "Add hood view to camera cycle"},
     {"game", "modern_controls", gameplay_section, L"Modern controls", "GT7 gamepad layout (RT gas, LT brake/reverse)"},
     {"game", "ps5_controller", gameplay_section, L"DualSense support", "Adaptive triggers, haptics and PS5 glass icons"},
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
+    {"game", "race_extra_laps", mods_section, L"Extra race laps", "Add extra laps to offline circuit races (Quick Battle, Chronicle, Career)"},
+    {"game", "custom_single_race_opponents", mods_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
+    {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
+    {"game", "developer_cheats", mods_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
     {"game", "speedometer_mph", interface_section, L"MPH speedometer", "Display speed in MPH instead of km/h"},
@@ -298,8 +301,15 @@ void present(Field& f, int index)
     else if (!f.choices.empty())
         f.kind = Kind::choice;
     else if (f.key == "steering_deadzone" || f.key == "steering_linearity" ||
-             f.key == "feedback_gain")
+             f.key == "feedback_gain" || f.key == "race_extra_laps")
         f.kind = Kind::slider;
+    if (f.key == "race_extra_laps")
+    {
+        f.minimum = 0;
+        f.maximum = 20;
+        f.step = 1;
+        f.whole = true;
+    }
     if (f.key == "steering_deadzone")
         f.maximum = .25f;
     if (f.key == "steering_linearity")
@@ -554,7 +564,14 @@ std::wstring slider_text(const Field& f)
 {
     float v = float(std::atof(f.value.c_str()));
     wchar_t buffer[32];
-    if (f.key == "feedback_gain")
+    if (f.key == "race_extra_laps")
+    {
+        const int n = int(std::lround(v));
+        if (n <= 0)
+            return L"Off";
+        swprintf(buffer, 32, L"+%d", n);
+    }
+    else if (f.key == "feedback_gain")
         swprintf(buffer, 32, L"%d%%", int(std::lround(v * 100)));
     else
         swprintf(buffer, 32, L"%.2f", v);
@@ -747,6 +764,8 @@ int verify_launcher()
             field.value = "ultra_performance";
         else if (field.key == "frame_generation")
             field.value = "true";
+        else if (field.key == "race_extra_laps")
+            field.value = "5";
     // Exercise the same command line the launcher passes to CreateProcessW.
     // The adapter only checks that the chosen disc exists before launch.
     const auto test_disc = test_directory / "disc with spaces.iso";
@@ -758,7 +777,8 @@ int verify_launcher()
         else if (field.kind == Kind::toggle) field.value = field.initial == "true" ? "false" : "true";
         else if (field.kind == Kind::choice)
             field.value = field.initial == field.choices.back() ? field.choices.front() : field.choices.back();
-        else if (field.kind == Kind::slider) field.value = std::to_string(field.maximum);
+        else if (field.kind == Kind::slider)
+            field.value = field.whole ? std::to_string(int(std::lround(field.maximum))) : std::to_string(field.maximum);
         else if (field.kind == Kind::binding) field.value = field.key + "/control/1/-32768/32767";
         else if (field.key == "system_link_peer") field.value = "127.0.0.1:37681, 127.0.0.1:37682";
         else if (field.key == "online_name") field.value = "Test Driver";
@@ -794,6 +814,7 @@ int verify_launcher()
     const auto parsed = launch_settings(overrides);
     if (parsed.console_language != 7) throw std::runtime_error("Launcher lost the selected game language");
     if (!parsed.graphics.gameplay.speedometer_mph) throw std::runtime_error("Launcher lost the MPH speedometer setting");
+    if (parsed.graphics.gameplay.race_extra_laps != 20) throw std::runtime_error("Launcher lost the extra race laps setting");
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
     for (const auto& field : profile)
     {
@@ -823,7 +844,8 @@ int verify_launcher()
     if (saved.online_name != "Panos" || !saved.graphics.ultrawide ||
         saved.graphics.mirror_resolution_multiplier != 8 || saved.graphics.race_frame_limit != 143 ||
         !saved.graphics.vsync || saved.graphics.window_mode != "borderless" ||
-        saved.graphics.upscaler_mode != "ultra_performance" || !saved.graphics.frame_generation || saved.graphics.fxaa)
+        saved.graphics.upscaler_mode != "ultra_performance" || !saved.graphics.frame_generation ||
+        saved.graphics.gameplay.race_extra_laps != 5 || saved.graphics.fxaa)
         throw std::runtime_error("Launcher persistence failed");
     for (const auto& field : profile)
     {
@@ -885,6 +907,11 @@ int verify_launcher()
                                                {"graphics.mirror_resolution_multiplier=2", "graphics.mirror_resolution_multiplier=4"},
                                                {"files.iso=a\nb"},
                                                {"unknown.key=1"},
+                                               {"game.race_extra_laps=-1"},
+                                               {"game.race_extra_laps=21"},
+                                               {"game.race_extra_laps=3.5"},
+                                               {"game.race_extra_laps=2laps"},
+                                               {"game.race_extra_laps=2", "game.race_extra_laps=3"},
                                                {"game.skip_intro=true", "game.skip_intro=false"}})
     {
         bool rejected = false;

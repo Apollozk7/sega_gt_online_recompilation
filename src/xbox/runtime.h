@@ -18,5 +18,5 @@ class XboxInput;
 void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::atomic_bool& quit,
               XboxEntry entry, bool widescreen, XboxGraphics* graphics = nullptr, XboxInput* input = nullptr,
               bool skip_intro = false, const std::atomic_int* race_difficulty = nullptr,
-              std::atomic<RaceCheat>* race_cheat = nullptr, const std::string& system_link_peer = {},
-              unsigned console_language = 1);
+              const std::atomic_int* race_extra_laps = nullptr, std::atomic<RaceCheat>* race_cheat = nullptr,
+              const std::string& system_link_peer = {}, unsigned console_language = 1);
