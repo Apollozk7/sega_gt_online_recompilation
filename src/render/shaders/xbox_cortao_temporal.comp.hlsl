@@ -46,28 +46,23 @@ float3 safe_normal(float3 n)
 
 float geom_view_depth(float4 g)
 {
-    if (g.w >= 0.999999f || dot(g.xyz, g.xyz) < 0.5f)
+    if (g.w >= 0.996f || dot(g.xyz, g.xyz) < 0.5f)
     {
         return g_ssao_sky_depth;
     }
-    float z = 1.0f / max(1.0f - g.w, 1e-7f);
-    if (z > 250.0f)
-    {
-        return g_ssao_sky_depth;
-    }
-    return min(z, g_ssao_max_geo_depth);
+    return 1.0f / (1.0f - g.w);
 }
 
 float3 current_world_normal(float3 n_view)
 {
     float3 n = safe_normal(n_view);
-    return safe_normal(cam_right.xyz * n.x + cam_up.xyz * n.y + cam_forward.xyz * n.z);
+    return cam_right.xyz * n.x + cam_up.xyz * n.y + cam_forward.xyz * n.z;
 }
 
 float3 previous_world_normal(int2 pixel)
 {
     float3 n = safe_normal(texOldGeom.Load(int3(pixel, 0)).xyz);
-    return safe_normal(old_right.xyz * n.x + old_up.xyz * n.y + old_forward.xyz * n.z);
+    return old_right.xyz * n.x + old_up.xyz * n.y + old_forward.xyz * n.z;
 }
 
 float4 unproject_terms()
@@ -110,15 +105,26 @@ float4 velocity_buffer_sample(int2 pixel, float2 uv, float view_z, uint2 vel_siz
     return float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
+static const float2 k_mover_dirs[16] =
+{
+    float2( 1.0000000f,  0.0000000f), float2( 0.7071068f,  0.7071068f),
+    float2( 0.0000000f,  1.0000000f), float2(-0.7071068f,  0.7071068f),
+    float2(-1.0000000f,  0.0000000f), float2(-0.7071068f, -0.7071068f),
+    float2( 0.0000000f, -1.0000000f), float2( 0.7071068f, -0.7071068f),
+    float2( 0.9238795f,  0.3826834f), float2( 0.3826834f,  0.9238795f),
+    float2(-0.3826834f,  0.9238795f), float2(-0.9238795f,  0.3826834f),
+    float2(-0.9238795f, -0.3826834f), float2(-0.3826834f, -0.9238795f),
+    float2( 0.3826834f, -0.9238795f), float2( 0.9238795f, -0.3826834f),
+};
+
 // 16 taps (2 rings of 8) spread around the tile center to detect moving occluders (cars, wheels)
 // within reach of the AO kernel so departing occluders do not drag dark trails across static roads.
 float4 moving_occluder_tap(int2 center, uint index, int2 out_size, float view_depth, float4 unproj, uint2 vel_size)
 {
     const float radius_px = min(options.x * projection.x * float(out_size.x) / max(view_depth, 1e-4f), 0.25f * float(out_size.y));
     const uint  ring      = index >> 3u;
-    const float angle     = float(index & 7u) * (g_pi / 4.0f) + float(ring) * (g_pi / 8.0f);
     const float dist      = radius_px * (ring == 0u ? 0.70f : 1.55f) + 4.0f;
-    const int2  tap       = clamp(center + int2(round(float2(cos(angle), sin(angle)) * dist)), int2(0, 0), out_size - 1);
+    const int2  tap       = clamp(center + int2(round(k_mover_dirs[index] * dist)), int2(0, 0), out_size - 1);
     const float tap_z     = geom_view_depth(texGeom.Load(int3(tap, 0)));
     if (tap_z >= g_ssao_sky_threshold)
     {
@@ -138,7 +144,7 @@ struct history_tap
     float  m2;
     float  age;
     float  accept;
-    int2   base;
+    float2 gather_uv;
     float4 weights;
 };
 
@@ -215,11 +221,11 @@ history_tap fetch_history(
     h.accept = smoothstep(0.15f, 0.65f, weight_sum);
     if (h.accept > 0.0f)
     {
-        h.weights = w4 / weight_sum;
-        h.vis     = dot(ph4,   h.weights);
-        h.m2      = dot(pm2_4, h.weights);
-        h.age     = dot(pa4,   h.weights) * g_history_max_frames;
-        h.base    = prev_base;
+        h.weights   = w4 / weight_sum;
+        h.vis       = dot(ph4,   h.weights);
+        h.m2        = dot(pm2_4, h.weights);
+        h.age       = dot(pa4,   h.weights) * g_history_max_frames;
+        h.gather_uv = gather_uv;
     }
     return h;
 }
@@ -472,14 +478,13 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Grou
             hist_vis = clamped;
             hist_m2  = history.m2;
 
-            float3 previous_bent = 0.0f;
-            const int2 max_prev  = out_size - 1;
-            [unroll]
-            for (uint tap = 0u; tap < 4u; ++tap)
-            {
-                int2 p = clamp(history.base + int2(tap & 1u, tap >> 1u), int2(0, 0), max_prev);
-                previous_bent += texHistRead.Load(int3(p, 0)).xyz * history.weights[tap];
-            }
+            const float4 br_g = texHistRead.GatherRed(sHistRead, history.gather_uv);
+            const float4 bg_g = texHistRead.GatherGreen(sHistRead, history.gather_uv);
+            const float4 bb_g = texHistRead.GatherBlue(sHistRead, history.gather_uv);
+            const float3 previous_bent = float3(
+                dot(float4(br_g.w, br_g.z, br_g.x, br_g.y), history.weights),
+                dot(float4(bg_g.w, bg_g.z, bg_g.x, bg_g.y), history.weights),
+                dot(float4(bb_g.w, bb_g.z, bb_g.x, bb_g.y), history.weights));
             const float bent_margin = lerp(0.18f, 0.05f, aabb_strength);
             hist_bent = clamp(previous_bent, bent_min - bent_margin, bent_max + bent_margin);
 

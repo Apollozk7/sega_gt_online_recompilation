@@ -334,10 +334,12 @@ void XboxGraphics::meter_scene(SDL_GPUTexture* source, unsigned width, unsigned 
         {
             const SDL_GPUTextureSamplerBinding input{source, point_sampler()};
             SDL_BindGPUComputeSamplers(pass, 0, &input, 1);
-            const float size[]{float(width), float(height), 0, float(extended_srgb)};
+            // 4x4 stride at >=1600px (576K samples at 3200x2880) gives identical 128-bin percentiles at 4x speed.
+            const unsigned stride = (width >= 1600u || height >= 1600u) ? 4u : 2u;
+            const float size[]{float(width), float(height), float(stride), float(extended_srgb)};
             SDL_PushGPUComputeUniformData(cmd, 0, size, sizeof(size));
-            // 2x2 strided luminance histogram: 4x faster with identical percentile distribution.
-            SDL_DispatchGPUCompute(pass, ((width + 1) / 2 + 15) / 16, ((height + 1) / 2 + 15) / 16, 1);
+            SDL_DispatchGPUCompute(pass, ((width + stride - 1u) / stride + 15u) / 16u,
+                                   ((height + stride - 1u) / stride + 15u) / 16u, 1);
         }
         SDL_EndGPUComputePass(pass);
     }
@@ -367,11 +369,22 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
     ensure_pipeline(bloom_filter, "bloom_filter", 2);
 
     std::array<std::array<unsigned, 2>, 6> sizes{};
-    unsigned w = width, h = height;
-    for (size_t i = 0; i < sizes.size(); ++i)
+    // Cap bloom pyramid base at <= 960px on the long edge (matching DoF's working cap) so
+    // 4K/5K outputs don't waste bandwidth running a 6-level Gaussian pyramid at 1600x1440+.
+    unsigned w = (std::max)(1u, (width + 1u) / 2u);
+    unsigned h = (std::max)(1u, (height + 1u) / 2u);
+    const unsigned long_edge = (std::max)(w, h);
+    if (long_edge > 960u)
     {
-        w = (std::max)(1u, (w + 1) / 2);
-        h = (std::max)(1u, (h + 1) / 2);
+        const double scale = 960.0 / double(long_edge);
+        w = (std::max)(1u, unsigned(std::lround(double(w) * scale)));
+        h = (std::max)(1u, unsigned(std::lround(double(h) * scale)));
+    }
+    sizes[0] = {w, h};
+    for (size_t i = 1; i < sizes.size(); ++i)
+    {
+        w = (std::max)(1u, (w + 1u) / 2u);
+        h = (std::max)(1u, (h + 1u) / 2u);
         sizes[i] = {w, h};
     }
     if (!bloom_down[0] || bloom_width != width || bloom_height != height)
@@ -435,7 +448,8 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
         SDL_EndGPURenderPass(pass);
     };
 
-    draw(bloom_extract.pipeline, bloom_down[0], source, exposure ? exposure : source, width, height, exposure ? 1.f : 0.f, 2);
+    draw(bloom_extract.pipeline, bloom_down[0], source, exposure ? exposure : source,
+         sizes[0][0] * 2u, sizes[0][1] * 2u, exposure ? 1.f : 0.f, 2);
     for (size_t i = 1; i < bloom_down.size(); ++i)
         draw(bloom_filter.pipeline, bloom_down[i], bloom_down[i - 1], bloom_down[i - 1],
              sizes[i - 1][0], sizes[i - 1][1], 0.f, 2);

@@ -41,7 +41,7 @@ struct CachedSsrPipelines
 std::mutex ssr_pipeline_cache_mutex;
 std::map<SDL_GPUDevice*, CachedSsrPipelines> ssr_pipeline_cache;
 
-SDL_GPUComputePipeline* create_ssr_compute(SDL_GPUDevice* device, const char* name, unsigned inputs, unsigned outputs)
+SDL_GPUComputePipeline* create_ssr_compute(SDL_GPUDevice* device, const char* name, unsigned inputs, unsigned outputs, unsigned tg = 8)
 {
     const bool dxil = (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_DXIL) != 0;
     auto code = read(std::filesystem::u8path(sgt::host::cache_utf8()) / "shaders" /
@@ -54,7 +54,7 @@ SDL_GPUComputePipeline* create_ssr_compute(SDL_GPUDevice* device, const char* na
     info.num_samplers = inputs;
     info.num_readwrite_storage_textures = outputs;
     info.num_uniform_buffers = 1;
-    info.threadcount_x = info.threadcount_y = 8;
+    info.threadcount_x = info.threadcount_y = tg;
     info.threadcount_z = 1;
     auto* p = SDL_CreateGPUComputePipeline(device, &info);
     check(p != nullptr);
@@ -99,14 +99,14 @@ SDL_GPUGraphicsPipeline* create_ssr_composite(SDL_GPUDevice* device, SDL_GPUText
 
 SDL_GPUComputePipeline* ensure_ssr_compute_cached(SDL_GPUDevice* device,
                                                   SDL_GPUComputePipeline* CachedSsrPipelines::*slot,
-                                                  const char* name, unsigned inputs, unsigned outputs)
+                                                  const char* name, unsigned inputs, unsigned outputs, unsigned tg = 8)
 {
     {
         std::lock_guard<std::mutex> lock(ssr_pipeline_cache_mutex);
         if (auto it = ssr_pipeline_cache.find(device); it != ssr_pipeline_cache.end() && it->second.*slot)
             return it->second.*slot;
     }
-    auto* created = create_ssr_compute(device, name, inputs, outputs);
+    auto* created = create_ssr_compute(device, name, inputs, outputs, tg);
     std::lock_guard<std::mutex> lock(ssr_pipeline_cache_mutex);
     auto& entry = ssr_pipeline_cache[device];
     if (entry.*slot)
@@ -167,10 +167,10 @@ struct ScreenSpaceReflections::Impl
     SDL_GPUTexture *hierarchy = nullptr, *noise = nullptr, *raw = nullptr, *reprojected = nullptr,
                    *variance = nullptr, *spatial = nullptr, *spatial_variance = nullptr,
                    *output = nullptr, *hit_confidence = nullptr;
-    std::vector<SDL_GPUTexture*> depth_scratch;
+    SDL_GPUTexture* hiz_scratch[3]{};
     SDL_GPUTexture *radiance_history[2]{}, *variance_history[2]{}, *samples_history[2]{},
         *average_history[2]{};
-    SDL_GPUTexture *current_depth = nullptr, *depth_history = nullptr, *normal_history = nullptr,
+    SDL_GPUTexture *depth_history = nullptr, *normal_history = nullptr,
                    *material_history = nullptr;
 
     Impl(SDL_GPUDevice* d, unsigned w, unsigned h) : device(d), width(w), height(h)
@@ -206,37 +206,57 @@ struct ScreenSpaceReflections::Impl
     }
 
     void dispatch(SDL_GPUCommandBuffer* c, SDL_GPUComputePipeline* p,
-                  const std::vector<SDL_GPUTexture*>& in, const std::vector<SDL_GPUTexture*>& out,
+                  std::initializer_list<SDL_GPUTexture*> in, std::initializer_list<SDL_GPUTexture*> out,
                   const Constants& constants, unsigned w, unsigned h)
     {
-        std::vector<SDL_GPUStorageTextureReadWriteBinding> targets;
+        SDL_GPUStorageTextureReadWriteBinding targets[8]{};
+        unsigned out_count = 0;
         for (auto* t : out)
-            targets.push_back({t, 0, 0, false});
-        auto* pass =
-            SDL_BeginGPUComputePass(c, targets.data(), unsigned(targets.size()), nullptr, 0);
+            targets[out_count++] = {t, 0, 0, false};
+        auto* pass = SDL_BeginGPUComputePass(c, targets, out_count, nullptr, 0);
         check(pass != nullptr);
         SDL_BindGPUComputePipeline(pass, p);
-        std::vector<SDL_GPUTextureSamplerBinding> inputs;
+        SDL_GPUTextureSamplerBinding inputs[16]{};
+        unsigned in_count = 0;
         for (auto* t : in)
-            inputs.push_back({t, linear});
-        SDL_BindGPUComputeSamplers(pass, 0, inputs.data(), unsigned(inputs.size()));
+            inputs[in_count++] = {t, linear};
+        SDL_BindGPUComputeSamplers(pass, 0, inputs, in_count);
         SDL_PushGPUComputeUniformData(c, 0, &constants, sizeof(constants));
         SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);
     }
 
-    void copy(SDL_GPUCommandBuffer* c, SDL_GPUTexture* src, SDL_GPUTexture* dst, unsigned w,
-              unsigned h, unsigned src_mip = 0, unsigned dst_mip = 0)
+    void dispatch_hiz(SDL_GPUCommandBuffer* c, SDL_GPUTexture* src, unsigned src_w, unsigned src_h,
+                      unsigned base_mip, unsigned mip_count, bool seed, SDL_GPUTexture* scratch_out)
     {
-        auto* pass = SDL_BeginGPUCopyPass(c);
-        SDL_GPUTextureLocation from{};
-        from.texture = src;
-        from.mip_level = src_mip;
-        SDL_GPUTextureLocation to{};
-        to.texture = dst;
-        to.mip_level = dst_mip;
-        SDL_CopyGPUTextureToTexture(pass, &from, &to, w, h, 1, false);
-        SDL_EndGPUCopyPass(pass);
+        Constants hc{};
+        hc.size = {src_w, src_h};
+        hc.inv_size = {1.f / float(src_w), 1.f / float(src_h)};
+        hc.source_mip = seed ? 0u : 1u;
+        hc.max_mip = mip_count;
+        hc.frame = scratch_out ? 1u : 0u;
+        const unsigned last_mip = base_mip + mip_count - 1u;
+        SDL_GPUStorageTextureReadWriteBinding targets[6]{};
+        for (unsigned i = 0; i < 5u; ++i)
+        {
+            targets[i].texture = hierarchy;
+            targets[i].mip_level = (i < mip_count) ? (base_mip + i) : last_mip;
+            targets[i].cycle = false;
+        }
+        targets[5].texture = scratch_out ? scratch_out : hiz_scratch[2];
+        targets[5].mip_level = 0;
+        targets[5].cycle = false;
+
+        auto* pass = SDL_BeginGPUComputePass(c, targets, 6, nullptr, 0);
+        check(pass != nullptr);
+        SDL_BindGPUComputePipeline(pass, reduce);
+        SDL_GPUTextureSamplerBinding in_binding{src, point};
+        SDL_BindGPUComputeSamplers(pass, 0, &in_binding, 1);
+        SDL_PushGPUComputeUniformData(c, 0, &hc, sizeof(hc));
+        const unsigned dst0_w = seed ? src_w : std::max(1u, src_w >> 1u);
+        const unsigned dst0_h = seed ? src_h : std::max(1u, src_h >> 1u);
+        SDL_DispatchGPUCompute(pass, (dst0_w + 15u) / 16u, (dst0_h + 15u) / 16u, 1u);
+        SDL_EndGPUComputePass(pass);
     }
 };
 
@@ -251,8 +271,9 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     const auto r_half = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
     const auto r_depth = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
     p.hierarchy = p.texture(w, h, r_depth, p.levels);
-    for (unsigned mip = 1; mip < p.levels; ++mip)
-        p.depth_scratch.push_back(p.texture(std::max(1u, w >> mip), std::max(1u, h >> mip), r_depth));
+    p.hiz_scratch[0] = p.texture(std::max(1u, w >> 4u), std::max(1u, h >> 4u), r_depth);
+    p.hiz_scratch[1] = p.texture(std::max(1u, w >> 9u), std::max(1u, h >> 9u), r_depth);
+    p.hiz_scratch[2] = p.texture(1, 1, r_depth);
     p.raw = p.texture(w, h, rgba);
     p.hit_confidence = p.texture(w, h, r_half);
     p.reprojected = p.texture(w, h, rgba);
@@ -261,7 +282,6 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     p.spatial_variance = p.texture(w, h, r_half);
     if (own_output)
         p.output = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, true);
-    p.current_depth = p.texture(w, h, r_depth);
     p.depth_history = p.texture(w, h, r_depth);
     p.normal_history = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     p.material_history = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
@@ -311,7 +331,7 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     SDL_EndGPUCopyPass(pass);
     check(SDL_SubmitGPUCommandBuffer(command));
     SDL_ReleaseGPUTransferBuffer(d, transfer);
-    p.reduce = ensure_ssr_compute_cached(d, &CachedSsrPipelines::reduce, "depth", 1, 1);
+    p.reduce = ensure_ssr_compute_cached(d, &CachedSsrPipelines::reduce, "depth", 1, 6, 16);
     p.intersect = ensure_ssr_compute_cached(d, &CachedSsrPipelines::intersect, "intersect", 6, 2);
     p.reproject = ensure_ssr_compute_cached(d, &CachedSsrPipelines::reproject, "reproject", 13, 4);
     p.prefilter = ensure_ssr_compute_cached(d, &CachedSsrPipelines::prefilter, "prefilter", 7, 2);
@@ -330,7 +350,7 @@ void ScreenSpaceReflections::prewarm_pipeline(SDL_GPUDevice* device, unsigned in
     case 1: ensure_ssr_compute_cached(device, &CachedSsrPipelines::reproject, "reproject", 13, 4); break;
     case 2: ensure_ssr_compute_cached(device, &CachedSsrPipelines::prefilter, "prefilter", 7, 2); break;
     case 3: ensure_ssr_compute_cached(device, &CachedSsrPipelines::temporal, "temporal", 7, 2); break;
-    case 4: ensure_ssr_compute_cached(device, &CachedSsrPipelines::reduce, "depth", 1, 1); break;
+    case 4: ensure_ssr_compute_cached(device, &CachedSsrPipelines::reduce, "depth", 1, 6, 16); break;
     case 5: ensure_ssr_composite_cached(device, output_format); break;
     default: break;
     }
@@ -396,15 +416,25 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     const bool live_xbox = camera.projection[3] > 1.5f;
     u.temporal_controls = {live_xbox ? 0.f : 1.f, camera.motion_z_scale,
                            camera.camera_static ? 1.f : 0.f, 0.f};
-    // Seed mip zero by reducing D32 into a color-format R32 resource (no format reinterpretation).
-    p.dispatch(c, p.reduce, {depth}, {p.current_depth}, u, p.width, p.height);
-    p.copy(c, p.current_depth, p.hierarchy, p.width, p.height);
-    for (unsigned mip = 1; mip < p.levels; ++mip)
+    // Build the full conservative Hi-Z pyramid in 2-3 multi-mip LDS passes (5 mips/pass, 0 copies).
     {
-        u.source_mip = mip - 1;
-        unsigned w = std::max(1u, p.width >> mip), h = std::max(1u, p.height >> mip);
-        p.dispatch(c, p.reduce, {p.hierarchy}, {p.depth_scratch[mip - 1]}, u, w, h);
-        p.copy(c, p.depth_scratch[mip - 1], p.hierarchy, w, h, 0, mip);
+        unsigned mip = 0;
+        unsigned src_w = p.width;
+        unsigned src_h = p.height;
+        SDL_GPUTexture* src = depth;
+        unsigned scratch_idx = 0;
+        while (mip < p.levels)
+        {
+            const unsigned count = std::min(5u, p.levels - mip);
+            const bool more = (mip + count) < p.levels;
+            SDL_GPUTexture* next_scratch = more ? p.hiz_scratch[scratch_idx++] : nullptr;
+            p.dispatch_hiz(c, src, src_w, src_h, mip, count, mip == 0, next_scratch);
+            const unsigned last_mip = mip + count - 1u;
+            src = next_scratch;
+            src_w = std::max(1u, p.width >> last_mip);
+            src_h = std::max(1u, p.height >> last_mip);
+            mip += count;
+        }
     }
     mark("ssr.depth_hiz");
     u.source_mip = 0;
@@ -415,10 +445,20 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     // On the first frame, initialize every history SRV before AMD's neighborhood reads.
     if (!p.history)
     {
-        p.copy(c, p.raw, p.radiance_history[p.index], p.width, p.height);
-        p.copy(c, normals, p.normal_history, p.width, p.height);
-        p.copy(c, material, p.material_history, p.width, p.height);
-        p.copy(c, p.current_depth, p.depth_history, p.width, p.height);
+        auto* copy_pass = SDL_BeginGPUCopyPass(c);
+        auto copy_full = [&](SDL_GPUTexture* s, SDL_GPUTexture* d)
+        {
+            SDL_GPUTextureLocation from{};
+            from.texture = s;
+            SDL_GPUTextureLocation to{};
+            to.texture = d;
+            SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, p.width, p.height, 1, false);
+        };
+        copy_full(p.raw, p.radiance_history[p.index]);
+        copy_full(normals, p.normal_history);
+        copy_full(material, p.material_history);
+        copy_full(p.hierarchy, p.depth_history);
+        SDL_EndGPUCopyPass(copy_pass);
         for (auto* t :
              {p.variance_history[p.index], p.samples_history[p.index], p.average_history[p.index]})
         {
@@ -450,9 +490,21 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
                 p.samples_history[next], p.hit_confidence},
                {p.radiance_history[next], p.variance_history[next]}, u, p.width, p.height);
     mark("ssr.temporal");
-    p.copy(c, p.hierarchy, p.depth_history, p.width, p.height);
-    p.copy(c, normals, p.normal_history, p.width, p.height);
-    p.copy(c, material, p.material_history, p.width, p.height);
+    {
+        auto* copy_pass = SDL_BeginGPUCopyPass(c);
+        auto copy_full = [&](SDL_GPUTexture* s, SDL_GPUTexture* d)
+        {
+            SDL_GPUTextureLocation from{};
+            from.texture = s;
+            SDL_GPUTextureLocation to{};
+            to.texture = d;
+            SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, p.width, p.height, 1, false);
+        };
+        copy_full(p.hierarchy, p.depth_history);
+        copy_full(normals, p.normal_history);
+        copy_full(material, p.material_history);
+        SDL_EndGPUCopyPass(copy_pass);
+    }
     mark("ssr.history_copies");
     SDL_GPUTexture* composite_out = external_output ? external_output : p.output;
     SDL_GPUGraphicsPipeline* composite_pipeline =

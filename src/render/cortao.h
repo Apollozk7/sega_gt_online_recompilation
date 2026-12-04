@@ -40,7 +40,7 @@ public:
     Cortao(SDL_GPUDevice* device, unsigned width, unsigned height);
     ~Cortao();
 
-    static constexpr unsigned prewarm_pipeline_count = 4;
+    static constexpr unsigned prewarm_pipeline_count = 5;
     static void prewarm_pipeline(SDL_GPUDevice* device, unsigned index);
     static void release_cached_pipelines(SDL_GPUDevice* device);
 
@@ -48,7 +48,7 @@ public:
     unsigned height() const;
     void reset();
 
-    // Runs Spartan CORTAO (prepass -> 32-sample LUT main pass -> plane-aware temporal -> 3-pass a-trous denoise).
+    // Runs Spartan CORTAO (prepass -> 16-sample LUT main pass -> plane-aware temporal -> 2-pass a-trous denoise).
     // Returns R16G16B16A16_FLOAT texture: .x = visibility (with Spartan g_ao_power applied), .yzw = view-space bent normal.
     SDL_GPUTexture* render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geometry,
                            SDL_GPUTexture* old_geometry, SDL_GPUTexture* velocity,

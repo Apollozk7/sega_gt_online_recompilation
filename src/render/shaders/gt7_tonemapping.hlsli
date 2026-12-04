@@ -72,7 +72,7 @@ float gt7_inverse_eotf(float v)
     const float c2  = 18.8515625f;
     const float c3  = 18.6875f;
 
-    float ym = pow(max(v * 0.01f, 0.0f), m1);
+    float ym = v > 0.0f ? exp2(m1 * log2(v * 0.01f)) : 0.0f;
     return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
 }
 
@@ -84,7 +84,7 @@ float2 gt7_inverse_eotf2(float2 v)
     const float c2  = 18.8515625f;
     const float c3  = 18.6875f;
 
-    float2 ym = pow(max(v * 0.01f, 0.0f), m1);
+    float2 ym = float2(v > 0.0f) * exp2(m1 * log2(max(v * 0.01f, 1e-30f)));
     return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
 }
 
@@ -96,7 +96,7 @@ float3 gt7_inverse_eotf3(float3 v)
     const float c2  = 18.8515625f;
     const float c3  = 18.6875f;
 
-    float3 ym = pow(max(v * 0.01f, 0.0f), m1);
+    float3 ym = float3(v > 0.0f) * exp2(m1 * log2(max(v * 0.01f, 1e-30f)));
     return exp2(m2 * log2((c1 + c2 * ym) / (1.0f + c3 * ym)));
 }
 
@@ -109,9 +109,10 @@ float3 gt7_eotf3(float3 n)
     const float c2     = 18.8515625f;
     const float c3     = 18.6875f;
 
-    float3 np = pow(saturate(n), inv_m2);
+    float3 ns = saturate(n);
+    float3 np = float3(ns > 0.0f) * exp2(inv_m2 * log2(max(ns, 1e-30f)));
     float3 l  = max(np - c1, 0.0f) / (c2 - c3 * np);
-    return pow(l, inv_m1) * 100.0f;
+    return float3(l > 0.0f) * exp2(inv_m1 * log2(max(l, 1e-30f))) * 100.0f;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -189,28 +190,24 @@ gt7_curve gt7_make_curve(float peak_intensity, float mid_point, float toe_streng
     return c;
 }
 
-float gt7_evaluate_curve(float x, gt7_curve c)
+float3 gt7_evaluate_curve3(float3 x, gt7_curve c)
 {
-    if (x < 0.0f)
+    float3 pos = max(x, 0.0f);
+    float3 res = pos;
+    if (any(pos < c.mid_point))
     {
-        return 0.0f;
+        float3 t = saturate(pos / c.mid_point);
+        float3 weight_linear = t * t * (3.0f - 2.0f * t);
+        float3 toe_mapped = c.mid_point * (float3(t > 0.0f) * exp2(c.toe_strength * log2(max(t, 1e-30f))));
+        float3 toe_res = lerp(toe_mapped, pos, weight_linear);
+        res = lerp(res, toe_res, float3(pos < c.mid_point));
     }
-
-    // shoulder for highlights
-    if (x >= c.shoulder_threshold)
+    if (any(pos >= c.shoulder_threshold))
     {
-        return c.ka + c.kb * exp(x * c.kc);
+        float3 shoulder_res = c.ka + c.kb * exp2(pos * (c.kc * 1.44269504f));
+        res = lerp(res, shoulder_res, float3(pos >= c.shoulder_threshold));
     }
-
-    // toe and linear blend for shadows and mids (skip pow completely in linear region)
-    if (x >= c.mid_point)
-    {
-        return x;
-    }
-    float weight_linear = gt7_smooth_step(x, 0.0f, c.mid_point);
-    float weight_toe    = 1.0f - weight_linear;
-    float toe_mapped    = c.mid_point * pow(max(x / c.mid_point, 0.0f), c.toe_strength);
-    return weight_toe * toe_mapped + weight_linear * x;
+    return res;
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -239,10 +236,7 @@ float3 gran_turismo_7(float3 rgb, float max_display_nits, bool is_hdr)
     gt7_rgb_to_ictcp(rgb_rec2020, ucs);
 
     // path 1, per-channel mapping, preserves saturation but can shift hue
-    float3 skewed_rgb = float3(
-        gt7_evaluate_curve(rgb_rec2020.x, curve),
-        gt7_evaluate_curve(rgb_rec2020.y, curve),
-        gt7_evaluate_curve(rgb_rec2020.z, curve));
+    float3 skewed_rgb = gt7_evaluate_curve3(rgb_rec2020, curve);
 
     // Only intensity I (0.5 * (lpq + mpq)) is needed for skewed_ucs.x; skip the unused S cone PQ.
     float2 skewed_lm = float2(

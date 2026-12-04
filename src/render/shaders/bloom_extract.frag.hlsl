@@ -1,12 +1,12 @@
+#include "srgb.hlsli"
 Texture2D<float4> scene : register(t0, space2);
 Texture2D<float> exposure : register(t1, space2);
 SamplerState sceneSampler : register(s0, space2);
 SamplerState exposureSampler : register(s1, space2);
 cbuffer Settings : register(b0, space3) { float4 settings; }
-float3 decode(float3 x) { x = max(x, 0); return lerp(x/12.92, pow((x+.055)/1.055,2.4), step(.04045,x)); }
 float3 extract(float3 color, float expScale)
 {
-    color = (settings.w != 0 ? max(color, 0) : decode(color)) * expScale;
+    color = (settings.w != 0 ? max(color, 0) : decodeSRGBFastHdr(color)) * expScale;
     // Soft knee above diffuse midtones so bright sunlit concrete and overcast skies
     // stay crisp while sun glints, headlights, tail lights and studio lamps bloom cleanly.
     float brightness = max(color.r, max(color.g, color.b));
@@ -20,6 +20,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 light = 0;
     [unroll] for (int y = -1; y <= 1; y += 2)
     [unroll] for (int x = -1; x <= 1; x += 2)
-        light += extract(scene.SampleLevel(sceneSampler, uv + float2(x,y)*settings.xy*.5, 0).rgb, expScale);
+        light += extract(scene.SampleLevel(sceneSampler, uv + float2(x, y) * settings.xy * .5, 0).rgb, expScale);
     return float4(light * .25, 1);
 }

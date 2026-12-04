@@ -38,6 +38,7 @@ struct CachedCortaoPipelines
     SDL_GPUComputePipeline* main_pass = nullptr;
     SDL_GPUComputePipeline* temporal = nullptr;
     SDL_GPUComputePipeline* denoise = nullptr;
+    SDL_GPUComputePipeline* denoise_final = nullptr;
 };
 
 std::mutex cortao_pipeline_cache_mutex;
@@ -134,6 +135,7 @@ struct Cortao::Impl
     SDL_GPUComputePipeline* main_pass = nullptr;
     SDL_GPUComputePipeline* temporal = nullptr;
     SDL_GPUComputePipeline* denoise = nullptr;
+    SDL_GPUComputePipeline* denoise_final = nullptr;
 
     SDL_GPUSampler* point_clamp = nullptr;
     SDL_GPUTexture* packed = nullptr;
@@ -244,6 +246,7 @@ Cortao::Cortao(SDL_GPUDevice* device, unsigned width, unsigned height)
     p.main_pass = ensure_cortao_pipeline(device, &CachedCortaoPipelines::main_pass, "xbox_cortao_main", 4, 1);
     p.temporal = ensure_cortao_pipeline(device, &CachedCortaoPipelines::temporal, "xbox_cortao_temporal", 6, 2);
     p.denoise = ensure_cortao_pipeline(device, &CachedCortaoPipelines::denoise, "xbox_cortao_denoise", 3, 1);
+    p.denoise_final = ensure_cortao_pipeline(device, &CachedCortaoPipelines::denoise_final, "xbox_cortao_denoise_final", 3, 1);
 }
 
 Cortao::~Cortao() = default;
@@ -260,6 +263,7 @@ void Cortao::prewarm_pipeline(SDL_GPUDevice* device, unsigned index)
     case 1: ensure_cortao_pipeline(device, &CachedCortaoPipelines::main_pass, "xbox_cortao_main", 4, 1); break;
     case 2: ensure_cortao_pipeline(device, &CachedCortaoPipelines::temporal, "xbox_cortao_temporal", 6, 2); break;
     case 3: ensure_cortao_pipeline(device, &CachedCortaoPipelines::denoise, "xbox_cortao_denoise", 3, 1); break;
+    case 4: ensure_cortao_pipeline(device, &CachedCortaoPipelines::denoise_final, "xbox_cortao_denoise_final", 3, 1); break;
     default: break;
     }
 }
@@ -277,7 +281,7 @@ void Cortao::release_cached_pipelines(SDL_GPUDevice* device)
         entry = it->second;
         cortao_pipeline_cache.erase(it);
     }
-    for (auto* pipeline : {entry.prepass, entry.main_pass, entry.temporal, entry.denoise})
+    for (auto* pipeline : {entry.prepass, entry.main_pass, entry.temporal, entry.denoise, entry.denoise_final})
     {
         if (pipeline)
         {
@@ -440,8 +444,9 @@ SDL_GPUTexture* Cortao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geomet
         mark("cortao_temporal");
     }
 
-    // 4. 3-pass variance-guided edge-stopping a-trous wavelet denoise (step 1 -> 2 -> 4).
-    // Ping-pongs through output and raw without modifying history[write_idx] for next frame.
+    // 4. 2-pass variance-guided edge-stopping a-trous wavelet denoise:
+    //    pass 1 (step 1, 3x3 LDS): history[write_idx] -> raw
+    //    pass 2 (0 LDS, fused axial +/-2 + diagonal +/-3 + bent resolve): raw -> output
     struct DenoiseUniforms
     {
         std::array<float, 4> projection;
@@ -451,7 +456,7 @@ SDL_GPUTexture* Cortao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geomet
         std::array<float, 4> cam_up;
         std::array<float, 4> cam_forward;
     };
-    const auto dispatch_denoise = [&](SDL_GPUTexture* src, SDL_GPUTexture* dst,
+    const auto dispatch_denoise = [&](SDL_GPUComputePipeline* pipeline, SDL_GPUTexture* src, SDL_GPUTexture* dst,
                                       uint32_t step, bool is_final, const char* label)
     {
         SDL_GPUStorageTextureReadWriteBinding out{};
@@ -459,7 +464,7 @@ SDL_GPUTexture* Cortao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geomet
         out.cycle = true;
 
         auto* pass = SDL_BeginGPUComputePass(cmd, &out, 1, nullptr, 0);
-        SDL_BindGPUComputePipeline(pass, p.denoise);
+        SDL_BindGPUComputePipeline(pass, pipeline);
         const SDL_GPUTextureSamplerBinding inputs[]{
             {src, p.point_clamp},
             {p.meta[write_idx], p.point_clamp},
@@ -481,9 +486,8 @@ SDL_GPUTexture* Cortao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geomet
         mark(label);
     };
 
-    dispatch_denoise(p.history[write_idx], p.output, 1u, false, "cortao_denoise_1");
-    dispatch_denoise(p.output, p.raw, 2u, false, "cortao_denoise_2");
-    dispatch_denoise(p.raw, p.output, 4u, true, "cortao_denoise_3");
+    dispatch_denoise(p.denoise, p.history[write_idx], p.raw, 1u, false, "cortao_denoise_1");
+    dispatch_denoise(p.denoise_final, p.raw, p.output, 2u, true, "cortao_denoise_2");
 
     p.history_index = write_idx;
     p.history_valid = true;

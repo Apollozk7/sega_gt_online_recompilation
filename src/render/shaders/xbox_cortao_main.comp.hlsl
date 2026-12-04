@@ -1,9 +1,9 @@
-// Spartan Engine CORTAO main pass (32 samples, 16 rays, occluder & bent-normal LUTs).
+// Spartan Engine CORTAO main pass (16 samples, 16 rays, occluder & bent-normal LUTs).
 // Output: float4(world-space bent normal offset * visibility, visibility).
 #define CORTAO_HLSL                     1
 #define CORTAO_PERSPECTIVE_PROJECTION   1
 #define CORTAO_PACKED_NORMAL_BITS       10
-#define CORTAO_SAMPLE_COUNT             32
+#define CORTAO_SAMPLE_COUNT             16
 #define CORTAO_RAY_COUNT                16
 #define CORTAO_OCCLUDER_LOOKUP_TABLE    1
 #define CORTAO_BENT_NORMAL_LOOKUP_TABLE 1
@@ -62,6 +62,8 @@ cortao_float4 cortao_customNoise(cortao_int2 pixelCoords)
         cortao_st_ign(pixel, frame, float2(29.0f, 53.0f)));
 }
 
+static float4 g_main_geom;
+
 cortao_uint cortao_samplePackedData(cortao_float2 texCoords, cortao_float mipmap)
 {
     if (any(texCoords < 0.0f) || any(texCoords >= 1.0f))
@@ -70,16 +72,15 @@ cortao_uint cortao_samplePackedData(cortao_float2 texCoords, cortao_float mipmap
     }
 
     uint2 size     = uint2(options.zw);
-    uint  max_mip  = min(1u, uint(firstbithigh(min(size.x, size.y))));
-    uint  mip      = uint(clamp(floor(mipmap + 0.5f), 0.0f, float(max_mip)));
-    uint2 mip_size = max(size >> mip, uint2(1u, 1u));
+    uint  mip      = (mipmap >= 0.5f && min(size.x, size.y) >= 2u) ? 1u : 0u;
+    uint2 mip_size = size >> mip;
     uint2 pixel    = min(uint2(texCoords * float2(size)) >> mip, mip_size - 1u);
     return asuint(packedData.Load(int3(pixel, mip)).r);
 }
 
 cortao_half3 cortao_loadNormal(cortao_int2 pixelCoords)
 {
-    float3 n = aoGeometry.Load(int3(pixelCoords, 0)).xyz;
+    float3 n = g_main_geom.xyz;
     float len2 = dot(n, n);
     n = len2 > 1e-8f ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, -1.0f);
     return float3(n.x, n.y, -n.z);
@@ -122,7 +123,8 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     }
 
     float4 g = aoGeometry.Load(int3(pos, 0));
-    if (g.w >= 0.999999f || dot(g.xyz, g.xyz) < 0.5f || (1.0f / max(1.0f - g.w, 1e-7f)) > 250.0f)
+    g_main_geom = g;
+    if (g.w >= 0.996f || dot(g.xyz, g.xyz) < 0.5f)
     {
         outRaw[pos] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return;

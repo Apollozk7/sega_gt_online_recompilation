@@ -16,15 +16,13 @@ cbuffer CortaoPrepassParams : register(b0, space2)
     uint4 resolution_seed; // x = width, y = height, z = frame_seed, w = mip_count
 };
 
+static float4 g_prepass_geom;
+
 cortao_float cortao_loadDepth(cortao_int2 pixelCoords)
 {
     float4 g = aoGeometry.Load(int3(pixelCoords, 0));
-    if (g.w >= 0.999999f || dot(g.xyz, g.xyz) < 0.5f)
-    {
-        return 1.0f;
-    }
-    float z = 1.0f / max(1.0f - g.w, 1e-7f);
-    if (z > 250.0f)
+    g_prepass_geom = g;
+    if (g.w >= 0.996f || dot(g.xyz, g.xyz) < 0.5f)
     {
         return 1.0f;
     }
@@ -33,7 +31,7 @@ cortao_float cortao_loadDepth(cortao_int2 pixelCoords)
 
 cortao_float3 cortao_loadNormal(cortao_int2 pixelCoords)
 {
-    float3 n = aoGeometry.Load(int3(pixelCoords, 0)).xyz;
+    float3 n = g_prepass_geom.xyz;
     float len2 = dot(n, n);
     n = len2 > 1e-8f ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, -1.0f);
     return float3(n.x, n.y, -n.z);
