@@ -87,6 +87,14 @@ Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
 
 ---
 
+## Videos
+
+| [![Sega GT Online PC Port 4K 120FPS — PC RECOMPS](https://img.youtube.com/vi/8ikKN8Wbc_0/maxresdefault.jpg)](https://www.youtube.com/watch?v=8ikKN8Wbc_0) |
+| :---: |
+| **[Sega GT Online PC Port 4K 120FPS](https://www.youtube.com/watch?v=8ikKN8Wbc_0)** — [PC RECOMPS](https://www.youtube.com/@PCRECOMPS) |
+
+---
+
 ## Features
 
 ### Graphics (All Optional — Toggle Live with `Ctrl+G`)
