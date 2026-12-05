@@ -139,6 +139,7 @@ struct Cortao::Impl
 
     SDL_GPUSampler* point_clamp = nullptr;
     SDL_GPUTexture* packed = nullptr;
+    SDL_GPUTexture* packed_dummy = nullptr;
     SDL_GPUTexture* raw = nullptr;
     SDL_GPUTexture* output = nullptr;
     SDL_GPUTexture* history[2]{};
@@ -206,6 +207,10 @@ Cortao::Cortao(SDL_GPUDevice* device, unsigned width, unsigned height)
     const SDL_GPUTextureUsageFlags rw_usage =
         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
     p.packed = p.create_2d(width, height, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, p.packed_mips, rw_usage);
+    if (p.packed_mips == 1u)
+    {
+        p.packed_dummy = p.create_2d(1u, 1u, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 1u, rw_usage);
+    }
     p.raw = p.create_2d(width, height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, rw_usage);
     p.output = p.create_2d(width, height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, rw_usage);
     for (unsigned i = 0; i < 2u; ++i)
@@ -332,7 +337,7 @@ SDL_GPUTexture* Cortao::render(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* geomet
         outputs[0].texture = p.packed;
         outputs[0].mip_level = 0;
         outputs[0].cycle = true;
-        outputs[1].texture = p.packed;
+        outputs[1].texture = p.packed_mips > 1u ? p.packed : p.packed_dummy;
         outputs[1].mip_level = p.packed_mips > 1u ? 1u : 0u;
         outputs[1].cycle = false;
 

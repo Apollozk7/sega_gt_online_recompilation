@@ -242,7 +242,12 @@ SDL_GPUTexture* upload_dds(SDL_GPUDevice* device, const fs::path& path)
         SDL_UploadToGPUTexture(copy, &from, &to, false);
     }
     SDL_EndGPUCopyPass(copy);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    if (!SDL_SubmitGPUCommandBuffer(cmd))
+    {
+        SDL_ReleaseGPUTransferBuffer(device, staging);
+        SDL_ReleaseGPUTexture(device, texture);
+        return nullptr;
+    }
     SDL_ReleaseGPUTransferBuffer(device, staging);
     return texture;
 }

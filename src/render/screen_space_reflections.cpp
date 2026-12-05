@@ -168,6 +168,7 @@ struct ScreenSpaceReflections::Impl
                    *variance = nullptr, *spatial = nullptr, *spatial_variance = nullptr,
                    *output = nullptr, *hit_confidence = nullptr;
     SDL_GPUTexture* hiz_scratch[3]{};
+    SDL_GPUTexture* hiz_dummy[4]{};
     SDL_GPUTexture *radiance_history[2]{}, *variance_history[2]{}, *samples_history[2]{},
         *average_history[2]{};
     SDL_GPUTexture *depth_history = nullptr, *normal_history = nullptr,
@@ -235,12 +236,19 @@ struct ScreenSpaceReflections::Impl
         hc.source_mip = seed ? 0u : 1u;
         hc.max_mip = mip_count;
         hc.frame = scratch_out ? 1u : 0u;
-        const unsigned last_mip = base_mip + mip_count - 1u;
         SDL_GPUStorageTextureReadWriteBinding targets[6]{};
         for (unsigned i = 0; i < 5u; ++i)
         {
-            targets[i].texture = hierarchy;
-            targets[i].mip_level = (i < mip_count) ? (base_mip + i) : last_mip;
+            if (i < mip_count)
+            {
+                targets[i].texture = hierarchy;
+                targets[i].mip_level = base_mip + i;
+            }
+            else
+            {
+                targets[i].texture = hiz_dummy[i - 1u];
+                targets[i].mip_level = 0;
+            }
             targets[i].cycle = false;
         }
         targets[5].texture = scratch_out ? scratch_out : hiz_scratch[2];
@@ -274,6 +282,10 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     p.hiz_scratch[0] = p.texture(std::max(1u, w >> 4u), std::max(1u, h >> 4u), r_depth);
     p.hiz_scratch[1] = p.texture(std::max(1u, w >> 9u), std::max(1u, h >> 9u), r_depth);
     p.hiz_scratch[2] = p.texture(1, 1, r_depth);
+    for (auto*& dummy : p.hiz_dummy)
+    {
+        dummy = p.texture(1, 1, r_depth);
+    }
     p.raw = p.texture(w, h, rgba);
     p.hit_confidence = p.texture(w, h, r_half);
     p.reprojected = p.texture(w, h, rgba);

@@ -1389,5 +1389,170 @@ if "// SGT D3D12 hardening v2" not in s:
         s = s.replace(old, new) if allow_multi else s.replace(old, new, 1)
     p.write_text("// SGT D3D12 hardening v2\n" + s)
 
+# Harden D3D12 v3:
+# Deduplicate identical subresource/buffer UAV transition barriers in
+# D3D12_BeginComputePass and D3D12_EndComputePass so repeated bindings never
+# emit invalid duplicate ResourceBarrier transitions (D3D12 ERROR #527).
+s = p.read_text()
+if "// SGT D3D12 hardening v3" not in s:
+    begin_tex_old = """    if (numStorageTextureBindings > 0) {
+        for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
+            D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextureBindings[i].texture;
+
+            D3D12TextureSubresource *subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
+                d3d12CommandBuffer,
+                container,
+                storageTextureBindings[i].layer,
+                storageTextureBindings[i].mip_level,
+                storageTextureBindings[i].cycle,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i] = subresource;
+            d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i] = subresource->uavHandle.cpuHandle;
+
+            D3D12_INTERNAL_TrackTexture(
+                d3d12CommandBuffer,
+                subresource->parent);
+        }
+    }"""
+    begin_tex_new = """    if (numStorageTextureBindings > 0) {
+        for (Uint32 i = 0; i < numStorageTextureBindings; i += 1) {
+            D3D12TextureContainer *container = (D3D12TextureContainer *)storageTextureBindings[i].texture;
+            D3D12TextureSubresource *subresource = NULL;
+            for (Uint32 j = 0; j < i; j += 1) {
+                if (storageTextureBindings[j].texture == storageTextureBindings[i].texture &&
+                    storageTextureBindings[j].mip_level == storageTextureBindings[i].mip_level &&
+                    (container->header.info.type == SDL_GPU_TEXTURETYPE_3D ||
+                     storageTextureBindings[j].layer == storageTextureBindings[i].layer)) {
+                    subresource = d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[j];
+                    break;
+                }
+            }
+            if (!subresource) {
+                subresource = D3D12_INTERNAL_PrepareTextureSubresourceForWrite(
+                    d3d12CommandBuffer,
+                    container,
+                    storageTextureBindings[i].layer,
+                    storageTextureBindings[i].mip_level,
+                    storageTextureBindings[i].cycle,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+
+            d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i] = subresource;
+            d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i] = subresource->uavHandle.cpuHandle;
+
+            D3D12_INTERNAL_TrackTexture(
+                d3d12CommandBuffer,
+                subresource->parent);
+        }
+    }"""
+    begin_buf_old = """    if (numStorageBufferBindings > 0) {
+        for (Uint32 i = 0; i < numStorageBufferBindings; i += 1) {
+            D3D12BufferContainer *container = (D3D12BufferContainer *)storageBufferBindings[i].buffer;
+
+            D3D12Buffer *buffer = D3D12_INTERNAL_PrepareBufferForWrite(
+                d3d12CommandBuffer,
+                container,
+                storageBufferBindings[i].cycle,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            d3d12CommandBuffer->computeReadWriteStorageBuffers[i] = buffer;
+            d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles[i] = buffer->uavDescriptor.cpuHandle;
+
+            D3D12_INTERNAL_TrackBuffer(
+                d3d12CommandBuffer,
+                buffer);
+        }
+    }"""
+    begin_buf_new = """    if (numStorageBufferBindings > 0) {
+        for (Uint32 i = 0; i < numStorageBufferBindings; i += 1) {
+            D3D12BufferContainer *container = (D3D12BufferContainer *)storageBufferBindings[i].buffer;
+            D3D12Buffer *buffer = NULL;
+            for (Uint32 j = 0; j < i; j += 1) {
+                if (storageBufferBindings[j].buffer == storageBufferBindings[i].buffer) {
+                    buffer = d3d12CommandBuffer->computeReadWriteStorageBuffers[j];
+                    break;
+                }
+            }
+            if (!buffer) {
+                buffer = D3D12_INTERNAL_PrepareBufferForWrite(
+                    d3d12CommandBuffer,
+                    container,
+                    storageBufferBindings[i].cycle,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+
+            d3d12CommandBuffer->computeReadWriteStorageBuffers[i] = buffer;
+            d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles[i] = buffer->uavDescriptor.cpuHandle;
+
+            D3D12_INTERNAL_TrackBuffer(
+                d3d12CommandBuffer,
+                buffer);
+        }
+    }"""
+    end_uav_old = """    for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount; i += 1) {
+        if (d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]) {
+            D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i]);
+
+            d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i] = NULL;
+        }
+    }
+    d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = 0;
+
+    for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageBufferCount; i += 1) {
+        if (d3d12CommandBuffer->computeReadWriteStorageBuffers[i]) {
+            D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                d3d12CommandBuffer->computeReadWriteStorageBuffers[i]);
+
+            d3d12CommandBuffer->computeReadWriteStorageBuffers[i] = NULL;
+        }
+    }"""
+    end_uav_new = """    for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount; i += 1) {
+        D3D12TextureSubresource *sub = d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[i];
+        if (sub) {
+            D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                sub);
+
+            for (Uint32 j = i; j < d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount; j += 1) {
+                if (d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[j] == sub) {
+                    d3d12CommandBuffer->computeReadWriteStorageTextureSubresources[j] = NULL;
+                }
+            }
+        }
+    }
+    d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount = 0;
+
+    for (Uint32 i = 0; i < d3d12CommandBuffer->computeReadWriteStorageBufferCount; i += 1) {
+        D3D12Buffer *buf = d3d12CommandBuffer->computeReadWriteStorageBuffers[i];
+        if (buf) {
+            D3D12_INTERNAL_BufferTransitionToDefaultUsage(
+                d3d12CommandBuffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                buf);
+
+            for (Uint32 j = i; j < d3d12CommandBuffer->computeReadWriteStorageBufferCount; j += 1) {
+                if (d3d12CommandBuffer->computeReadWriteStorageBuffers[j] == buf) {
+                    d3d12CommandBuffer->computeReadWriteStorageBuffers[j] = NULL;
+                }
+            }
+        }
+    }"""
+    for old, new in [
+        (begin_tex_old, begin_tex_new),
+        (begin_buf_old, begin_buf_new),
+        (end_uav_old, end_uav_new),
+    ]:
+        if s.count(old) != 1:
+            raise RuntimeError(f"Unexpected D3D12 hardening v3 anchor (count={s.count(old)}): {old[:70]!r}")
+        s = s.replace(old, new, 1)
+    p.write_text("// SGT D3D12 hardening v3\n" + s)
+
 
 
