@@ -1309,6 +1309,25 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         return;
     }
 
+    // 8b. My Garage Change Car class badge (0xc62d8): original Xbox code reads [esi + 0x130]
+    // (list row) directly into career_cars[row * 0x2a0] without resolving order[row] via 0xbd4b0,
+    // which mixes up the Class badge whenever Garage Sorting reorders the list at garage + 0x14c.
+    if (c.eip == 0xc62d8u)
+    {
+        const uint32_t garage = c.r[6];
+        const uint32_t count = c.rd16(0x4e4488u);
+        const uint32_t row = c.rd32(garage + 0x130u);
+        uint32_t slot = row;
+        if (count > 0u && count <= 351u && row < count)
+        {
+            const uint16_t mapped = c.rd16(garage + 0x14cu + row * 2u);
+            slot = (mapped < count) ? uint32_t(mapped) : 0u;
+        }
+        c.r[6] = slot;
+        c.eip = 0xc62deu;
+        return;
+    }
+
     // 9. Career Garage hub (0xc40f0): idle UI (car parked in 3D garage).
     if (c.eip == 0xc40f0)
     {

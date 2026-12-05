@@ -1104,6 +1104,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             const auto fill_alpha = [&](uint8_t a) -> uint8_t {
                 return static_cast<uint8_t>((unsigned(a) * ov_alpha) / 255u);
             };
+            float qol_hint_left = 1e9f;
             if (!caption.empty())
             {
                 const bool is_qol_hint = !g.draw_unused_catalog_name && g.backup_hint.empty();
@@ -1111,6 +1112,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
                 const float x = is_qol_hint ? (std::max)(float(safe.x) + 12.f, float(safe.x + safe.w) - w - 12.f)
                                             : float(safe.x) + 12.f;
                 const float y = is_qol_hint ? float(safe.y) + 15.f : float(safe.y + safe.h) - 28.f;
+                if (is_qol_hint) qol_hint_left = x;
                 SDL_FRect backing{x, y - 5.f, w, 20.f};
                 SDL_SetRenderDrawColor(g.renderer, 12, 16, 24, fill_alpha(215));
                 SDL_RenderFillRect(g.renderer, &backing);
@@ -1122,8 +1124,9 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             if (!qol_ov.garage_bar.empty())
             {
                 const float x = float(safe.x) + 12.f;
-                const float y = float(safe.y) + 12.f;
-                SDL_FRect bar{x, y, float(qol_ov.garage_bar.size() * 8 + 16), 22.f};
+                const float bar_w = float(qol_ov.garage_bar.size() * 8 + 16);
+                const float y = (x + bar_w + 8.f > qol_hint_left) ? (float(safe.y) + 36.f) : (float(safe.y) + 12.f);
+                SDL_FRect bar{x, y, bar_w, 22.f};
                 SDL_SetRenderDrawColor(g.renderer, 12, 16, 24, fill_alpha(220));
                 SDL_RenderFillRect(g.renderer, &bar);
                 if (qol_ov.garage_favourite)
