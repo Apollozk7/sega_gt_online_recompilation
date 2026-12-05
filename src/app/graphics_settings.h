@@ -59,6 +59,12 @@ struct GameplaySettings
     bool goods_preview_360_rotation = true;
     bool driving_camera_orbit = true;
     bool hood_camera = true;
+    int camera_fov = 56; // 40..85 vertical FOV degrees (56 = original Xbox).
+    int camera_speed_fov = 0; // 0..15 extra vertical FOV degrees at high speed.
+    float camera_chase_distance = 0.0f; // -2.0..+3.0 meters added to chase camera distance.
+    float camera_chase_height = 0.0f; // -0.4..+1.2 meters added to chase camera height.
+    int camera_chase_stiffness = 0; // 0 (original loose 0.04) .. 10 (rigid locked).
+    int camera_look_to_apex = 0; // 0..15 degrees max corner yaw anticipation.
     bool speedometer_mph = false;
     bool modern_controls = true;
     bool ps5_haptics = true;
@@ -180,6 +186,12 @@ bool renderer_temporal_gtao(SDL_Renderer*);
 unsigned renderer_ai_skill(SDL_Renderer*, unsigned event_skill);
 bool renderer_goods_preview_360_rotation(SDL_Renderer*);
 bool renderer_driving_camera_orbit(SDL_Renderer*);
+int renderer_camera_fov(SDL_Renderer*);
+int renderer_camera_speed_fov(SDL_Renderer*);
+float renderer_camera_chase_distance(SDL_Renderer*);
+float renderer_camera_chase_height(SDL_Renderer*);
+int renderer_camera_chase_stiffness(SDL_Renderer*);
+int renderer_camera_look_to_apex(SDL_Renderer*);
 bool renderer_ps5_haptics(SDL_Renderer*);
 bool renderer_car_shop_turntable(SDL_Renderer*);
 bool renderer_qol(SDL_Renderer*, const char* key);

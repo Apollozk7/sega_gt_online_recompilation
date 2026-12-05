@@ -289,6 +289,12 @@ void XboxInput::sample()
         online_prize_cars = sgt::host::renderer_enable_online_prize_cars(renderer);
         hood_enabled = sgt::host::renderer_qol(renderer, "hood_camera");
         orbit_enabled = sgt::host::renderer_driving_camera_orbit(renderer);
+        camera_fov = sgt::host::renderer_camera_fov(renderer);
+        camera_speed_fov = sgt::host::renderer_camera_speed_fov(renderer);
+        camera_chase_distance = sgt::host::renderer_camera_chase_distance(renderer);
+        camera_chase_height = sgt::host::renderer_camera_chase_height(renderer);
+        camera_chase_stiffness = sgt::host::renderer_camera_chase_stiffness(renderer);
+        camera_look_to_apex = sgt::host::renderer_camera_look_to_apex(renderer);
         modern_controls_enabled = sgt::host::renderer_qol(renderer, "modern_controls");
     }
     input.wheel().refresh_xbox_motors();
@@ -1618,12 +1624,62 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
     }
     if (!body || body != cpu.rd32(0x4e3f38u + expected_slot * 4u)) return;
     bool hood = false, orbit = false;
+    int fov = 56, speed_fov = 0, chase_stiffness = 0, look_to_apex = 0;
+    float chase_distance = 0.0f, chase_height = 0.0f;
     int16_t axes[2]{};
     {
         std::lock_guard guard(lock);
         hood = hood_enabled;
         orbit = orbit_enabled;
+        fov = camera_fov;
+        speed_fov = camera_speed_fov;
+        chase_distance = camera_chase_distance;
+        chase_height = camera_chase_height;
+        chase_stiffness = camera_chase_stiffness;
+        look_to_apex = camera_look_to_apex;
         std::memcpy(axes, ports[slot].report.data() + 14, sizeof(axes));
+    }
+    if (cpu.eip == 0x2260bu)
+    {
+        const auto mode = cpu.rd32(actor + 0x770u);
+        if (mode == 2u || mode == 3u)
+        {
+            const float orig_h = cpu.rdf32(0x2e33f8u + mode * 0x20u + 4u);
+            const float orig_d = cpu.rdf32(0x2e33f8u + mode * 0x20u + 8u);
+            if (std::isfinite(orig_h) && std::isfinite(orig_d))
+            {
+                const float tuned_h = std::abs(chase_height) > 0.0005f
+                    ? std::clamp(orig_h + chase_height, 0.1f, 3.0f)
+                    : orig_h;
+                const float tuned_d = std::abs(chase_distance) > 0.0005f
+                    ? std::clamp(orig_d + chase_distance, 2.5f, 12.0f)
+                    : orig_d;
+                cpu.wrf32(actor + 0x738u, tuned_h);
+                cpu.wrf32(actor + 0x73cu, tuned_d);
+            }
+        }
+        return;
+    }
+    if (cpu.eip == 0x22658u)
+    {
+        if (chase_stiffness > 0)
+        {
+            const auto mode = cpu.rd32(actor + 0x770u);
+            if (mode == 2u || mode == 3u)
+            {
+                // Original chase camera at 0x22666 advances yaw by delta * 0.04f.
+                // Pre-stepping current yaw by (alpha - 0.04) / 0.96 yields exact total step alpha.
+                const float alpha = std::clamp(0.04f * std::pow(25.0f, float(chase_stiffness) * 0.1f), 0.04f, 1.0f);
+                const float pre_step = (alpha - 0.04f) / 0.96f;
+                const int16_t target_yaw = int16_t(cpu.rd16(cpu.r[4] + 0x34u));
+                const int16_t curr_yaw = int16_t(cpu.rd16(actor + 0x120u));
+                const int16_t delta = int16_t(target_yaw - curr_yaw);
+                const int32_t next_curr = int32_t(cpu.rd32(actor + 0x120u)) +
+                                          int32_t(std::lround(float(delta) * pre_step));
+                cpu.wr32(actor + 0x120u, uint32_t(next_curr));
+            }
+        }
+        return;
     }
     if (cpu.eip == 0x15655)
     {
@@ -1739,6 +1795,12 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
                 cpu.wrf32(actor + 0x2cu + 4u * i, 0.f);
                 cpu.wr32(actor + 0x38u + 4u * i, 0u);
             }
+            if (cpu.eip == 0x2fe10u && std::abs(apex_angle[slot]) > 0.00001f)
+            {
+                constexpr float tau = 6.28318530718f;
+                cpu.wr32(actor + 0x20u,
+                         cpu.rd32(actor + 0x20u) + int(std::lround(apex_angle[slot] * 65536.f / tau)));
+            }
             if (verify_camera && !hood_reported)
             {
                 log << "Fourth camera locked rigidly to car chassis at y=" << mount.y
@@ -1748,32 +1810,112 @@ void XboxInput::camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log)
         }
     }
     if (cpu.eip == 0x2fe10u) return;
+
+    constexpr float tau = 6.28318530718f;
+    const float hz = float((std::max)(1u, cpu.rd32(0x4e4320u)));
+    const float dt = 1.f / hz;
+    const bool forward_driving_mode = mode == 1u || mode == 2u || mode == 3u;
+    const bool driving_mode = forward_driving_mode || mode == 0x21u || mode == 0x22u;
+    if (tuning_actor[slot] != actor)
+    {
+        tuning_actor[slot] = actor;
+        speed_fov_smooth[slot] = 0.f;
+        apex_angle[slot] = 0.f;
+        has_prev_car_yaw[slot] = false;
+    }
+
+    const float forward_mps = (std::max)(0.f, cpu.rdf32(body + 0x424u)) * hz;
+    if (driving_mode)
+    {
+        float target_boost = 0.f;
+        if (speed_fov > 0 && forward_driving_mode)
+        {
+            const float t = std::clamp((forward_mps - 15.f) / 60.f, 0.f, 1.f);
+            const float smooth_t = t * t * (3.f - 2.f * t);
+            target_boost = float(speed_fov) * smooth_t;
+        }
+        speed_fov_smooth[slot] += (target_boost - speed_fov_smooth[slot]) * (1.f - std::exp(-6.f * dt));
+        if (speed_fov_smooth[slot] < 0.001f)
+            speed_fov_smooth[slot] = 0.f;
+
+        if (fov != 56 || speed_fov_smooth[slot] > 0.f)
+        {
+            const float base_fov = cpu.rdf32(actor + 0x28u);
+            if (std::isfinite(base_fov) && base_fov > 5.f && base_fov < 140.f)
+            {
+                const float fov_scale = float(std::clamp(fov, 40, 85)) / 56.f;
+                const float split_scale = split == 1u ? 0.5f : 1.f;
+                const float min_fov = split == 1u ? 18.f : 35.f;
+                const float max_fov = split == 1u ? 52.f : 95.f;
+                const float tuned_fov = std::clamp(
+                    base_fov * fov_scale + speed_fov_smooth[slot] * split_scale, min_fov, max_fov);
+                cpu.wrf32(actor + 0x28u, tuned_fov);
+            }
+        }
+    }
+    else
+    {
+        speed_fov_smooth[slot] = 0.f;
+    }
+
     if (!orbit || orbit_actor[slot] != actor || (mode != 2 && mode != 3)) orbit_angle[slot] = 0;
     orbit_actor[slot] = actor;
-    if (!orbit || (mode != 2 && mode != 3)) return;
-    const float x = axes[0] / 32767.f, y = axes[1] / 32767.f;
-    const float weight = std::clamp((std::hypot(x, y) - .15f) / .85f, 0.f, 1.f);
-    constexpr float tau = 6.28318530718f;
-    const float target = weight ? -std::atan2(x, y) * weight : 0;
-    const float dt = 1.f / std::max(1u, cpu.rd32(0x4e4320));
-    orbit_angle[slot] = std::remainder(orbit_angle[slot] + std::remainder(target - orbit_angle[slot], tau) *
-                                       (1.f - std::exp(-18.f * dt)), tau);
-    if (std::abs(orbit_angle[slot]) < .00001f)
+    if (orbit && (mode == 2 || mode == 3))
     {
-        orbit_angle[slot] = 0;
-        return;
+        const float x = axes[0] / 32767.f, y = axes[1] / 32767.f;
+        const float weight = std::clamp((std::hypot(x, y) - .15f) / .85f, 0.f, 1.f);
+        const float target = weight ? -std::atan2(x, y) * weight : 0;
+        orbit_angle[slot] = std::remainder(orbit_angle[slot] + std::remainder(target - orbit_angle[slot], tau) *
+                                           (1.f - std::exp(-18.f * dt)), tau);
+        if (std::abs(orbit_angle[slot]) < .00001f)
+        {
+            orbit_angle[slot] = 0;
+        }
+        else
+        {
+            if (verify_camera && !orbit_reported && std::abs(orbit_angle[slot]) > .1f)
+            {
+                log << "Right stick rotated the exterior camera by " << orbit_angle[slot] << " radians.\n" << std::flush;
+                orbit_reported = true;
+            }
+            const float cx = cpu.rdf32(body + 0x2c0), cz = cpu.rdf32(body + 0x2c8);
+            const float dx = cpu.rdf32(actor + 0x10) - cx, dz = cpu.rdf32(actor + 0x18) - cz;
+            const float sine = std::sin(orbit_angle[slot]), cosine = std::cos(orbit_angle[slot]);
+            cpu.wrf32(actor + 0x10, cx + cosine * dx + sine * dz);
+            cpu.wrf32(actor + 0x18, cz - sine * dx + cosine * dz);
+            cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle[slot] * 65536.f / tau)));
+        }
     }
-    if (verify_camera && !orbit_reported && std::abs(orbit_angle[slot]) > .1f)
+
+    const float car_yaw = cpu.rdf32(body + 0x2d0u);
+    float dyaw = 0.f;
+    if (std::isfinite(car_yaw))
     {
-        log << "Right stick rotated the exterior camera by " << orbit_angle[slot] << " radians.\n" << std::flush;
-        orbit_reported = true;
+        if (has_prev_car_yaw[slot])
+        {
+            dyaw = std::remainder(car_yaw - prev_car_yaw[slot], tau);
+            if (std::abs(dyaw) > 0.35f)
+                dyaw = 0.f;
+        }
+        prev_car_yaw[slot] = car_yaw;
+        has_prev_car_yaw[slot] = true;
     }
-    const float cx = cpu.rdf32(body + 0x2c0), cz = cpu.rdf32(body + 0x2c8);
-    const float dx = cpu.rdf32(actor + 0x10) - cx, dz = cpu.rdf32(actor + 0x18) - cz;
-    const float sine = std::sin(orbit_angle[slot]), cosine = std::cos(orbit_angle[slot]);
-    cpu.wrf32(actor + 0x10, cx + cosine * dx + sine * dz);
-    cpu.wrf32(actor + 0x18, cz - sine * dx + cosine * dz);
-    cpu.wr32(actor + 0x20, cpu.rd32(actor + 0x20) + int(std::lround(orbit_angle[slot] * 65536.f / tau)));
+    float target_apex = 0.f;
+    if (look_to_apex > 0 && forward_driving_mode && std::abs(orbit_angle[slot]) <= 0.02f)
+    {
+        const float speed_gate = std::clamp((forward_mps - 4.f) / 14.f, 0.f, 1.f);
+        const float turn_norm = std::clamp((dyaw * hz) / 0.9f, -1.f, 1.f);
+        const float max_rad = float(std::clamp(look_to_apex, 0, 15)) * (3.14159265358979323846f / 180.f);
+        target_apex = turn_norm * speed_gate * max_rad;
+    }
+    apex_angle[slot] += (target_apex - apex_angle[slot]) * (1.f - std::exp(-7.f * dt));
+    if (std::abs(apex_angle[slot]) < 0.00001f)
+        apex_angle[slot] = 0.f;
+    if (apex_angle[slot] != 0.f && forward_driving_mode)
+    {
+        cpu.wr32(actor + 0x20u,
+                 cpu.rd32(actor + 0x20u) + int(std::lround(apex_angle[slot] * 65536.f / tau)));
+    }
 }
 
 void XboxInput::car_visibility(Cpu& cpu, std::ostream&)
@@ -2369,6 +2511,96 @@ void verify_xbox_input(std::ostream& log)
 
             log << "Rigid mesh-derived hood camera lock verified at local y=" << local_y
                 << " z=" << local_z << ".\n";
+
+            // 5) Verify adjustable FOV, dynamic speed FOV, chase distance/height, stiffness, and look-to-apex.
+            pump_pads(0, 0);
+            ccpu.wr32(0x4e42e8u, 0u);
+            ccpu.wr32(0x523270u, 1u);
+            ccpu.wr32(0x52326cu, 1u);
+            ccpu.wr32(0x4e4320u, 60u);
+            ccpu.wr32(actor0 + 0x1e8u, body0);
+            ccpu.wr32(actor0 + 0x770u, 2u); // chase far
+            ccpu.wr32(actor0 + 0x774u, 0u);
+            ccpu.wrf32(0x2e33f8u + 2u * 0x20u + 4u, 0.7f);
+            ccpu.wrf32(0x2e33f8u + 2u * 0x20u + 8u, 7.25f);
+            ccpu.wrf32(actor0 + 0x738u, 0.7f);
+            ccpu.wrf32(actor0 + 0x73cu, 7.25f);
+            ccpu.r[6] = actor0;
+
+            // Default settings must preserve original values verbatim.
+            cam_input.set_camera_tuning(56, 0, 0.f, 0.f, 0, 0);
+            ccpu.eip = 0x17657u;
+            ccpu.wrf32(actor0 + 0x28u, 56.f);
+            ccpu.wrf32(body0 + 0x424u, 1.2f);
+            cam_input.camera(ccpu, cam_mem, log);
+            if (ccpu.rdf32(actor0 + 0x28u) != 56.f)
+                throw std::runtime_error("Default camera tuning altered original FOV");
+
+            // Custom FOV + dynamic speed FOV ramp (single-screen & split-screen).
+            cam_input.set_camera_tuning(70, 10, 1.5f, 0.5f, 10, 12);
+            for (int f = 0; f < 60; ++f)
+            {
+                ccpu.eip = 0x17657u;
+                ccpu.wrf32(actor0 + 0x28u, 56.f);
+                ccpu.wrf32(body0 + 0x424u, 1.3f); // 78 m/s (~280 km/h) -> full speed FOV boost
+                cam_input.camera(ccpu, cam_mem, log);
+            }
+            if (std::abs(ccpu.rdf32(actor0 + 0x28u) - 80.f) > 0.3f)
+                throw std::runtime_error("FOV + dynamic speed FOV mismatch");
+
+            // Split-screen scales FOV proportionally (0.5x vertical).
+            ccpu.wr32(0x4e42e8u, 1u);
+            ccpu.eip = 0x17657u;
+            ccpu.wrf32(actor0 + 0x28u, 28.f);
+            cam_input.camera(ccpu, cam_mem, log);
+            if (std::abs(ccpu.rdf32(actor0 + 0x28u) - 40.f) > 0.3f)
+                throw std::runtime_error("Split-screen FOV scaling mismatch");
+            ccpu.wr32(0x4e42e8u, 0u);
+
+            // Chase distance & height at 0x2260b.
+            ccpu.eip = 0x2260bu;
+            cam_input.camera(ccpu, cam_mem, log);
+            if (std::abs(ccpu.rdf32(actor0 + 0x738u) - 1.2f) > 1e-3f ||
+                std::abs(ccpu.rdf32(actor0 + 0x73cu) - 8.75f) > 1e-3f)
+                throw std::runtime_error("Chase height/distance tuning mismatch at 0x2260b");
+
+            // Chase yaw stiffness (10 = rigid lock) at 0x22658.
+            ccpu.r[4] = 0x105000u;
+            ccpu.wr16(ccpu.r[4] + 0x34u, 0x2000u);
+            ccpu.wr32(actor0 + 0x120u, 0x1000u);
+            ccpu.eip = 0x22658u;
+            cam_input.camera(ccpu, cam_mem, log);
+            if (int16_t(ccpu.rd16(actor0 + 0x120u)) != int16_t(0x2000u))
+                throw std::runtime_error("Rigid chase stiffness did not snap yaw to target at 0x22658");
+
+            // Look-to-apex rotates camera yaw smoothly in the car's turn direction at speed.
+            ccpu.wrf32(body0 + 0x2d0u, 0.f);
+            ccpu.wrf32(body0 + 0x424u, 0.5f); // 30 m/s
+            ccpu.eip = 0x17657u;
+            for (int f = 1; f <= 30; ++f)
+            {
+                ccpu.wrf32(body0 + 0x2d0u, float(f) * 0.015f); // +0.9 rad/s left turn
+                ccpu.wr32(actor0 + 0x20u, 0u);
+                ccpu.wrf32(actor0 + 0x28u, 56.f);
+                cam_input.camera(ccpu, cam_mem, log);
+            }
+            const int32_t apex_units = int32_t(ccpu.rd32(actor0 + 0x20u));
+            if (apex_units < 1200 || apex_units > 2500)
+                throw std::runtime_error("Look-to-apex yaw lead out of expected range");
+
+            // Look-to-apex must stay silent at standstill (speed-gated).
+            for (int f = 1; f <= 60; ++f)
+            {
+                ccpu.wrf32(body0 + 0x2d0u, float(30 + f) * 0.015f);
+                ccpu.wrf32(body0 + 0x424u, 0.01f); // 0.6 m/s (below 4 m/s gate)
+                ccpu.wr32(actor0 + 0x20u, 0u);
+                ccpu.wrf32(actor0 + 0x28u, 56.f);
+                cam_input.camera(ccpu, cam_mem, log);
+            }
+            if (std::abs(int32_t(ccpu.rd32(actor0 + 0x20u))) > 50)
+                throw std::runtime_error("Look-to-apex did not decay at standstill");
+
+            log << "Adjustable FOV, chase distance/height/stiffness, and look-to-apex verified.\n";
         }
     }
 }

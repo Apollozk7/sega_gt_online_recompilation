@@ -57,6 +57,16 @@ bool apply_qol(SDL_PropertiesID props, const GameplaySettings& game)
     return true;
 }
 
+bool apply_camera_tuning(SDL_PropertiesID props, const GameplaySettings& game)
+{
+    return SDL_SetNumberProperty(props, "sgt.camera_fov", game.camera_fov) &&
+           SDL_SetNumberProperty(props, "sgt.camera_speed_fov", game.camera_speed_fov) &&
+           SDL_SetFloatProperty(props, "sgt.camera_chase_distance", game.camera_chase_distance) &&
+           SDL_SetFloatProperty(props, "sgt.camera_chase_height", game.camera_chase_height) &&
+           SDL_SetNumberProperty(props, "sgt.camera_chase_stiffness", game.camera_chase_stiffness) &&
+           SDL_SetNumberProperty(props, "sgt.camera_look_to_apex", game.camera_look_to_apex);
+}
+
 std::string trim(std::string s)
 {
     const auto first = s.find_first_not_of(" \t\r\n");
@@ -632,6 +642,17 @@ void poll_graphics_settings(SDL_Renderer* renderer)
                 throw std::runtime_error(SDL_GetError());
             std::puts("Settings: extra race laps updated.");
         }
+        if (next.gameplay.camera_fov != previous.gameplay.camera_fov ||
+            next.gameplay.camera_speed_fov != previous.gameplay.camera_speed_fov ||
+            next.gameplay.camera_chase_distance != previous.gameplay.camera_chase_distance ||
+            next.gameplay.camera_chase_height != previous.gameplay.camera_chase_height ||
+            next.gameplay.camera_chase_stiffness != previous.gameplay.camera_chase_stiffness ||
+            next.gameplay.camera_look_to_apex != previous.gameplay.camera_look_to_apex)
+        {
+            if (!apply_camera_tuning(props, next.gameplay))
+                throw std::runtime_error(SDL_GetError());
+            std::puts("Settings: camera tuning updated.");
+        }
         if (next.gameplay.goods_preview_360_rotation !=
                 previous.gameplay.goods_preview_360_rotation ||
             next.gameplay.driving_camera_orbit != previous.gameplay.driving_camera_orbit ||
@@ -1039,6 +1060,58 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                 result.graphics.gameplay.race_extra_laps = int(parsed_laps);
                 continue;
             }
+            if (section == "game" && (key == "camera_fov" || key == "camera_speed_fov" ||
+                                      key == "camera_chase_stiffness" || key == "camera_look_to_apex"))
+            {
+                if (!seen_flags.insert("game." + key).second)
+                    fail("Duplicate " + key);
+                const bool digits = !value.empty() && std::all_of(value.begin(), value.end(),
+                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
+                const int min_val = key == "camera_fov" ? 40 : 0;
+                const int max_val = key == "camera_fov" ? 85
+                                    : key == "camera_chase_stiffness" ? 10
+                                                                      : 15;
+                int parsed = -1;
+                if (!digits || value.size() > 3 || (parsed = std::stoi(value)) < min_val || parsed > max_val)
+                    fail(key + " must be an integer from " + std::to_string(min_val) + " to " + std::to_string(max_val));
+                if (key == "camera_fov")
+                    result.graphics.gameplay.camera_fov = parsed;
+                else if (key == "camera_speed_fov")
+                    result.graphics.gameplay.camera_speed_fov = parsed;
+                else if (key == "camera_chase_stiffness")
+                    result.graphics.gameplay.camera_chase_stiffness = parsed;
+                else
+                    result.graphics.gameplay.camera_look_to_apex = parsed;
+                continue;
+            }
+            if (section == "game" && (key == "camera_chase_distance" || key == "camera_chase_height"))
+            {
+                if (!seen_flags.insert("game." + key).second)
+                    fail("Duplicate " + key);
+                const float min_val = key == "camera_chase_distance" ? -2.0f : -0.4f;
+                const float max_val = key == "camera_chase_distance" ? 3.0f : 1.2f;
+                float parsed = 0.f;
+                size_t end = 0;
+                try
+                {
+                    parsed = std::stof(value, &end);
+                }
+                catch (...)
+                {
+                    fail("Invalid " + key);
+                }
+                if (end != value.size() || !std::isfinite(parsed) ||
+                    parsed < min_val - 0.001f || parsed > max_val + 0.001f)
+                    fail(key + " out of range");
+                parsed = std::clamp(parsed, min_val, max_val);
+                if (std::abs(parsed) < 0.0005f)
+                    parsed = 0.f;
+                if (key == "camera_chase_distance")
+                    result.graphics.gameplay.camera_chase_distance = parsed;
+                else
+                    result.graphics.gameplay.camera_chase_height = parsed;
+                continue;
+            }
             if (section == "game" && key == "extra_rival_braking")
             {
                 if (!seen_flags.insert("game.extra_rival_braking").second)
@@ -1352,6 +1425,7 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
         throw std::runtime_error("Cannot set renderer settings: " + message);
     }
     if (!apply_qol(SDL_GetRendererProperties(renderer), gameplay) ||
+        !apply_camera_tuning(SDL_GetRendererProperties(renderer), gameplay) ||
         !SDL_SetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.ai_difficulty",
                                gameplay.ai_difficulty) ||
         !SDL_SetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.race_extra_laps",
@@ -1658,6 +1732,42 @@ bool renderer_driving_camera_orbit(SDL_Renderer* renderer)
 {
     return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.driving_camera_orbit",
                                   true);
+}
+
+int renderer_camera_fov(SDL_Renderer* renderer)
+{
+    return int(std::clamp(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.camera_fov", 56),
+                          Sint64(40), Sint64(85)));
+}
+
+int renderer_camera_speed_fov(SDL_Renderer* renderer)
+{
+    return int(std::clamp(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.camera_speed_fov", 0),
+                          Sint64(0), Sint64(15)));
+}
+
+float renderer_camera_chase_distance(SDL_Renderer* renderer)
+{
+    return std::clamp(SDL_GetFloatProperty(SDL_GetRendererProperties(renderer), "sgt.camera_chase_distance", 0.0f),
+                      -2.0f, 3.0f);
+}
+
+float renderer_camera_chase_height(SDL_Renderer* renderer)
+{
+    return std::clamp(SDL_GetFloatProperty(SDL_GetRendererProperties(renderer), "sgt.camera_chase_height", 0.0f),
+                      -0.4f, 1.2f);
+}
+
+int renderer_camera_chase_stiffness(SDL_Renderer* renderer)
+{
+    return int(std::clamp(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.camera_chase_stiffness", 0),
+                          Sint64(0), Sint64(10)));
+}
+
+int renderer_camera_look_to_apex(SDL_Renderer* renderer)
+{
+    return int(std::clamp(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), "sgt.camera_look_to_apex", 0),
+                          Sint64(0), Sint64(15)));
 }
 
 bool renderer_ps5_haptics(SDL_Renderer* renderer)

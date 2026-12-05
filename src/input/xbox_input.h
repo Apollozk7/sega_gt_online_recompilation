@@ -58,8 +58,19 @@ class XboxInput
     };
     std::map<uint64_t, HoodMount> hood_mount_cache;
     bool verify_camera = false, hood_reported = false, orbit_reported = false;
+    int camera_fov = 56;
+    int camera_speed_fov = 0;
+    float camera_chase_distance = 0.0f;
+    float camera_chase_height = 0.0f;
+    int camera_chase_stiffness = 0;
+    int camera_look_to_apex = 0;
     std::array<float, 4> orbit_angle{};
     std::array<uint32_t, 4> orbit_actor{};
+    std::array<float, 4> speed_fov_smooth{};
+    std::array<float, 4> apex_angle{};
+    std::array<float, 4> prev_car_yaw{};
+    std::array<bool, 4> has_prev_car_yaw{};
+    std::array<uint32_t, 4> tuning_actor{};
     std::mutex lock;
     std::array<Pad, 4> ports{};
     std::map<uint32_t, unsigned> handles;
@@ -79,6 +90,17 @@ public:
     {
         std::lock_guard guard(lock);
         hood_enabled = enabled;
+    }
+    void set_camera_tuning(int fov, int speed_fov, float chase_distance, float chase_height,
+                           int chase_stiffness, int look_to_apex)
+    {
+        std::lock_guard guard(lock);
+        camera_fov = fov;
+        camera_speed_fov = speed_fov;
+        camera_chase_distance = chase_distance;
+        camera_chase_height = chase_height;
+        camera_chase_stiffness = chase_stiffness;
+        camera_look_to_apex = look_to_apex;
     }
     void camera(Cpu& cpu, XboxVirtualMemory& memory, std::ostream& log);
     void car_visibility(Cpu& cpu, std::ostream& log);

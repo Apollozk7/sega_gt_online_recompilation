@@ -98,6 +98,7 @@ enum Section
 {
     display_section,
     graphics_section,
+    camera_section,
     gameplay_section,
     mods_section,
     interface_section,
@@ -107,17 +108,18 @@ enum Section
     section_count
 };
 
-const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Gameplay",    L"Mods",
-                                            L"Interface", L"Online", L"Wheel",       L"Maintenance"};
+const wchar_t* section_names[section_count]{L"Display", L"Graphics", L"Camera",   L"Gameplay", L"Mods",
+                                            L"Interface", L"Online", L"Wheel",    L"Maintenance"};
 const wchar_t* section_notes[section_count]{L"Display mode, resolution, frame rate and upscaling",
                                             L"Visual enhancements",
+                                            L"Field of view, chase camera and driving views",
                                             L"Driving, rivals and quality of life",
                                             L"Optional rule changes that alter original Xbox gameplay",
                                             L"Language, fonts and menus",
                                             L"LAN and multiplayer",
                                             L"Steering wheel, pedals and shifter",
                                             L"Package cleanup"};
-const wchar_t* section_icons[section_count]{L"\xE7F4", L"\xE790", L"\xE7FC", L"\xEA86",
+const wchar_t* section_icons[section_count]{L"\xE7F4", L"\xE790", L"\xE722", L"\xE7FC", L"\xEA86",
                                             L"\xE771", L"\xE774", L"\xE804", L"\xE90F"};
 
 const wchar_t* wheel_setup_hint = L"Wheel > Calibrate controls";
@@ -301,12 +303,48 @@ void present(Field& f, int index)
     else if (!f.choices.empty())
         f.kind = Kind::choice;
     else if (f.key == "steering_deadzone" || f.key == "steering_linearity" ||
-             f.key == "feedback_gain" || f.key == "race_extra_laps")
+             f.key == "feedback_gain" || f.key == "race_extra_laps" ||
+             f.key == "camera_fov" || f.key == "camera_speed_fov" ||
+             f.key == "camera_chase_distance" || f.key == "camera_chase_height" ||
+             f.key == "camera_chase_stiffness" || f.key == "camera_look_to_apex")
         f.kind = Kind::slider;
     if (f.key == "race_extra_laps")
     {
         f.minimum = 0;
         f.maximum = 20;
+        f.step = 1;
+        f.whole = true;
+    }
+    if (f.key == "camera_fov")
+    {
+        f.minimum = 40;
+        f.maximum = 85;
+        f.step = 1;
+        f.whole = true;
+    }
+    if (f.key == "camera_speed_fov" || f.key == "camera_look_to_apex")
+    {
+        f.minimum = 0;
+        f.maximum = 15;
+        f.step = 1;
+        f.whole = true;
+    }
+    if (f.key == "camera_chase_distance")
+    {
+        f.minimum = -2.0f;
+        f.maximum = 3.0f;
+        f.step = 0.25f;
+    }
+    if (f.key == "camera_chase_height")
+    {
+        f.minimum = -0.4f;
+        f.maximum = 1.2f;
+        f.step = 0.1f;
+    }
+    if (f.key == "camera_chase_stiffness")
+    {
+        f.minimum = 0;
+        f.maximum = 10;
         f.step = 1;
         f.whole = true;
     }
@@ -571,6 +609,48 @@ std::wstring slider_text(const Field& f)
             return L"Off";
         swprintf(buffer, 32, L"+%d", n);
     }
+    else if (f.key == "camera_fov")
+    {
+        const int n = int(std::lround(v));
+        if (n == 56)
+            return L"56\u00B0 (Original)";
+        swprintf(buffer, 32, L"%d\u00B0", n);
+    }
+    else if (f.key == "camera_speed_fov")
+    {
+        const int n = int(std::lround(v));
+        if (n <= 0)
+            return L"Off";
+        swprintf(buffer, 32, L"+%d\u00B0", n);
+    }
+    else if (f.key == "camera_chase_distance")
+    {
+        if (std::abs(v) < 0.005f)
+            return L"Default";
+        swprintf(buffer, 32, L"%+.2f m", v);
+    }
+    else if (f.key == "camera_chase_height")
+    {
+        if (std::abs(v) < 0.005f)
+            return L"Default";
+        swprintf(buffer, 32, L"%+.1f m", v);
+    }
+    else if (f.key == "camera_chase_stiffness")
+    {
+        const int n = int(std::lround(v));
+        if (n <= 0)
+            return L"Original";
+        if (n >= 10)
+            return L"Rigid";
+        swprintf(buffer, 32, L"%d", n);
+    }
+    else if (f.key == "camera_look_to_apex")
+    {
+        const int n = int(std::lround(v));
+        if (n <= 0)
+            return L"Off";
+        swprintf(buffer, 32, L"%d\u00B0", n);
+    }
     else if (f.key == "feedback_gain")
         swprintf(buffer, 32, L"%d%%", int(std::lround(v * 100)));
     else
@@ -766,6 +846,18 @@ int verify_launcher()
             field.value = "true";
         else if (field.key == "race_extra_laps")
             field.value = "5";
+        else if (field.key == "camera_fov")
+            field.value = "72";
+        else if (field.key == "camera_speed_fov")
+            field.value = "8";
+        else if (field.key == "camera_chase_distance")
+            field.value = "1.25";
+        else if (field.key == "camera_chase_height")
+            field.value = "0.4";
+        else if (field.key == "camera_chase_stiffness")
+            field.value = "6";
+        else if (field.key == "camera_look_to_apex")
+            field.value = "9";
     // Exercise the same command line the launcher passes to CreateProcessW.
     // The adapter only checks that the chosen disc exists before launch.
     const auto test_disc = test_directory / "disc with spaces.iso";
@@ -815,6 +907,12 @@ int verify_launcher()
     if (parsed.console_language != 7) throw std::runtime_error("Launcher lost the selected game language");
     if (!parsed.graphics.gameplay.speedometer_mph) throw std::runtime_error("Launcher lost the MPH speedometer setting");
     if (parsed.graphics.gameplay.race_extra_laps != 20) throw std::runtime_error("Launcher lost the extra race laps setting");
+    if (parsed.graphics.gameplay.camera_fov != 85 || parsed.graphics.gameplay.camera_speed_fov != 15 ||
+        std::abs(parsed.graphics.gameplay.camera_chase_distance - 3.0f) > 0.01f ||
+        std::abs(parsed.graphics.gameplay.camera_chase_height - 1.2f) > 0.01f ||
+        parsed.graphics.gameplay.camera_chase_stiffness != 10 ||
+        parsed.graphics.gameplay.camera_look_to_apex != 15)
+        throw std::runtime_error("Launcher lost the camera tuning settings");
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
     for (const auto& field : profile)
     {
@@ -845,7 +943,12 @@ int verify_launcher()
         saved.graphics.mirror_resolution_multiplier != 8 || saved.graphics.race_frame_limit != 143 ||
         !saved.graphics.vsync || saved.graphics.window_mode != "borderless" ||
         saved.graphics.upscaler_mode != "ultra_performance" || !saved.graphics.frame_generation ||
-        saved.graphics.gameplay.race_extra_laps != 5 || saved.graphics.fxaa)
+        saved.graphics.gameplay.race_extra_laps != 5 || saved.graphics.fxaa ||
+        saved.graphics.gameplay.camera_fov != 72 || saved.graphics.gameplay.camera_speed_fov != 8 ||
+        std::abs(saved.graphics.gameplay.camera_chase_distance - 1.25f) > 0.01f ||
+        std::abs(saved.graphics.gameplay.camera_chase_height - 0.4f) > 0.01f ||
+        saved.graphics.gameplay.camera_chase_stiffness != 6 ||
+        saved.graphics.gameplay.camera_look_to_apex != 9)
         throw std::runtime_error("Launcher persistence failed");
     for (const auto& field : profile)
     {
