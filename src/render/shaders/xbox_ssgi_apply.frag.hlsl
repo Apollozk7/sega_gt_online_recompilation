@@ -34,7 +34,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float d = depth.SampleLevel(depthSampler, uv, 0);
     if (d <= 0 || d >= 1) return color;
     float z = abs((clipZW.z - d * clipZW.w) / (d * clipZW.y - clipZW.x));
-    float farFade = 1.0 - smoothstep(28.0, 58.0, z);
+    uint giFlags = uint(sunLight.w + 0.5);
+    bool rtgiActive = (giFlags & 2u) != 0u;
+    float farFade = rtgiActive ? (1.0 - smoothstep(420.0, 650.0, z)) : (1.0 - smoothstep(28.0, 58.0, z));
     if (farFade <= 0.001) return color;
 
     float3 p = float3((uv * float2(2, -2) + float2(-1, 1) - focal.zw) * z / focal.xy, z);
@@ -106,7 +108,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     float3 linColor = decodeSRGBFastHdr(max(color.rgb, 0));
     float3 preAoLin = decodeSRGBFastHdr(max(preAoScene.SampleLevel(preAoSampler, uv, 0).rgb, 0));
-    bool hasSpecBuf = sunLight.w > 0.5;
+    bool hasSpecBuf = (giFlags & 1u) != 0u;
     float4 specBuf = hasSpecBuf ? pbrSpec.SampleLevel(specSampler, uv, 0) : float4(0, 0, 0, 0);
     float rough = specBuf.a;
 
@@ -125,10 +127,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         sunTerm = sunShare * saturate(dot(N, L)) * 0.55;
     }
     float estIrr = max(hemi + sunTerm, 0.26);
-    float3 estAlbedo = clamp(diffuseLit / estIrr, 0.0, 0.85);
+    float3 estAlbedo = clamp(diffuseLit / (rtgiActive ? max(estIrr * 0.85, 0.20) : estIrr), 0.0, rtgiActive ? 0.95 : 0.85);
     // Preserve hue in dark crevices without inventing color on pure-black tires/voids.
     float diffLum = dot(diffuseLit, float3(0.2126, 0.7152, 0.0722));
-    float darkGate = smoothstep(0.003, 0.025, diffLum);
+    float darkGate = smoothstep(rtgiActive ? 0.0015 : 0.003, rtgiActive ? 0.014 : 0.025, diffLum);
     estAlbedo *= darkGate;
 
     // Attenuate diffuse bounce on smooth mirror-like / chrome pixels.
@@ -137,15 +139,23 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     {
         float specLum = dot(specIbl, float3(0.2126, 0.7152, 0.0722));
         float specFrac = specLum / max(specLum + diffLum, 1e-4);
-        diffuseShare = lerp(1.0, 0.25, saturate(specFrac * 1.15)) * smoothstep(0.05, 0.25, rough);
+        diffuseShare = rtgiActive
+            ? (lerp(1.0, 0.48, saturate(specFrac)) * smoothstep(0.02, 0.14, rough))
+            : (lerp(1.0, 0.25, saturate(specFrac * 1.15)) * smoothstep(0.05, 0.25, rough));
     }
 
     // Soft highlight shoulder prevents blowing out already-bright sunlit surfaces while
     // letting bounce light cleanly warm and lift shadowed undersides, walls, and curbs.
     float linLum = dot(linColor, float3(0.2126, 0.7152, 0.0722));
-    float shoulder = 1.0 / (1.0 + linLum * 0.55);
+    float shoulder = 1.0 / (1.0 + linLum * (rtgiActive ? 0.42 : 0.55));
 
-    float3 diffuseBounce = estAlbedo * indirectIrr * (grid.w * diffuseShare * shoulder);
+    float3 giLight = indirectIrr;
+    if (rtgiActive)
+    {
+        float giLuma = dot(giLight, float3(0.2126, 0.7152, 0.0722));
+        giLight = max(lerp(float3(giLuma, giLuma, giLuma), giLight, 1.22), 0.0);
+    }
+    float3 diffuseBounce = estAlbedo * giLight * (grid.w * diffuseShare * shoulder);
     float3 finalLin = max(linColor + max(diffuseBounce, 0), linColor);
     color.rgb = max(encodeSRGBFastHdr(finalLin), color.rgb);
     return color;

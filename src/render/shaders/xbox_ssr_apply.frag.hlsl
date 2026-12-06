@@ -9,21 +9,23 @@ Texture2D<float4> pbrSpec : register(t2, space2);
 Texture2D<float4> ssrSurface : register(t3, space2);
 Texture2D<float4> baseline : register(t4, space2);
 Texture2D<float4> geometry : register(t5, space2);
+Texture2D<float4> rtRefl : register(t6, space2);
 SamplerState linearClamp : register(s0, space2);
 SamplerState depthPoint : register(s1, space2);
 SamplerState specPoint : register(s2, space2);
 SamplerState surfacePoint : register(s3, space2);
 SamplerState baselinePoint : register(s4, space2);
 SamplerState geomPoint : register(s5, space2);
+SamplerState rtReflLinear : register(s6, space2);
 
 cbuffer Settings : register(b0, space3)
 {
     float4 clipZW;
     float4 focalOffset;
-    float4 viewSignFlags; // xyz = sign(m[0], m[5], m[11]), w = flags (1=ssrSurface, 2=baseline, 4=hdr, 8=parked)
+    float4 viewSignFlags; // xyz = sign(m[0], m[5], m[11]), w = flags (1=ssrSurface, 2=baseline, 4=hdr, 8=parked, 16=rtRefl)
     float4 frameInfo;     // width, height, invW, invH
     float4 mirrorRect;    // normalized UV rect (x0, y0, x1, y1) of rear-view mirror
-    float4 extra;         // frameIndex, 0, 0, 0
+    float4 extra;         // frameIndex, rtReflInvW, rtReflInvH, 0
 };
 
 float linearDepth(float rawDepth)
@@ -73,6 +75,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool hasBaseline = (flags & 2u) != 0u;
     bool hdrOutput = (flags & 4u) != 0u;
     bool parked = (flags & 8u) != 0u;
+    bool hasRtRefl = (flags & 16u) != 0u;
 
     float rawDepth = sceneDepth.Load(int3(pixel, 0));
     float z = linearDepth(rawDepth);
@@ -121,8 +124,64 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     }
 
     // Rough matte surfaces rely on cubemap/IBL; skip tracing cleanly.
-    float roughFade = 1.0 - smoothstep(0.32, 0.62, ssrRough);
+    float roughFade = 1.0 - smoothstep(0.32, 0.58, ssrRough);
     if (roughFade <= 0.002) return color;
+
+    // Fast DXR 1.1 Hardware Ray-Traced Reflection composite (360-degree world reflections,
+    // including off-screen cars, barriers, buildings, bridges & showroom interiors!).
+    if (hasRtRefl && usePbrPath)
+    {
+        float rtRoughFade = 1.0 - smoothstep(0.26, 0.42, ssrRough);
+        float rtDistFade = parked ? 1.0 : (1.0 - smoothstep(95.0, 160.0, z));
+        if (rtRoughFade <= 0.002 || rtDistFade <= 0.002) return color;
+
+        float4 centerRt = rtRefl.SampleLevel(rtReflLinear, uv, 0);
+        float3 rtSum = centerRt.rgb * (2.0 * centerRt.a);
+        float alphaSum = centerRt.a * 2.0;
+        float wSum = 2.0;
+
+        // Roughness-aware bilateral smoothing on satin paint/floors; mirror-sharp on chrome/clearcoat.
+        float blurRad = clamp((ssrRough - 0.04) * 5.0, 0.0, 2.2);
+        if (blurRad > 0.15)
+        {
+            float2 rtStep = max(extra.yz, frameInfo.zw) * blurRad;
+            static const float2 kCross[4] = {
+                float2( 1.0,  0.0), float2(-1.0,  0.0),
+                float2( 0.0,  1.0), float2( 0.0, -1.0)
+            };
+            float zTol = max(0.35, z * 0.05);
+            [unroll] for (int ti = 0; ti < 4; ++ti)
+            {
+                float2 tapUV = clamp(uv + kCross[ti] * rtStep, 0.001, 0.999);
+                if (inMirror(tapUV)) continue;
+                float tapZ = linearDepth(sceneDepth.SampleLevel(depthPoint, tapUV, 0));
+                if (tapZ > 0.0 && abs(tapZ - z) < zTol)
+                {
+                    float4 tapRt = rtRefl.SampleLevel(rtReflLinear, tapUV, 0);
+                    rtSum += tapRt.rgb * tapRt.a;
+                    alphaSum += tapRt.a;
+                    wSum += 1.0;
+                }
+            }
+        }
+
+        float rtAlpha = saturate(alphaSum / wSum);
+        float confidence = saturate(rtAlpha * rtRoughFade * rtDistFade);
+        if (confidence <= 0.002) return color;
+
+        float3 hitLin = max(rtSum / max(alphaSum, 1e-4), 0.0);
+        if (!hdrOutput)
+        {
+            float hitLuma = dot(hitLin, float3(0.2126, 0.7152, 0.0722));
+            float hot = smoothstep(0.60, 1.0, hitLuma);
+            hitLin *= 1.0 + 0.55 * hot * hot;
+        }
+        float3 sceneLin = decodeSRGB(max(color.rgb, 0.0));
+        float3 clampedFallback = min(fallbackRefl, sceneLin);
+        float3 rtRadiance = hitLin * ssrWeight;
+        float3 finalLin = max(sceneLin + confidence * (rtRadiance - clampedFallback), 0.0);
+        return float4(encodeSRGB(finalLin), color.a);
+    }
 
     // Distance fade so distant low-res horizon geometry stays on cubemap.
     float distFade = parked ? 1.0 : (1.0 - smoothstep(45.0, 95.0, z));

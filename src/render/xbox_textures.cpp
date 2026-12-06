@@ -979,6 +979,94 @@ SDL_GPUTexture* XboxGraphics::upload_guest_texture(Cpu& cpu, const TextureUnit& 
         else if (texel_bytes == 2) unpack_texture_level<2>(output, pitch, source + offset, w, h, depth);
         else unpack_texture_level<4>(output, pitch, source + offset, w, h, depth);
     }
+    // Cache average linear RGB albedo once per texture upload for Path-Traced GI bounce.
+    {
+        auto srgb_to_lin = [](float c) -> float {
+            c = std::clamp(c, 0.0f, 1.0f);
+            return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        auto rgb565_lin = [&](uint16_t c) -> std::array<float, 3> {
+            return {
+                srgb_to_lin(float((c >> 11) & 31u) * (1.0f / 31.0f)),
+                srgb_to_lin(float((c >> 5) & 63u) * (1.0f / 63.0f)),
+                srgb_to_lin(float(c & 31u) * (1.0f / 31.0f))
+            };
+        };
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        unsigned samples = 0;
+        const auto [w0, h0, off0] = layout[0];
+        if (compressed && (block_bytes == 8 || block_bytes == 16))
+        {
+            const unsigned bx_n = (std::max)(1u, (w0 + 3u) / 4u);
+            const unsigned by_n = (std::max)(1u, (h0 + 3u) / 4u);
+            const unsigned step_x = (std::max)(1u, bx_n / 8u);
+            const unsigned step_y = (std::max)(1u, by_n / 8u);
+            const size_t c_off = (block_bytes == 16) ? 8u : 0u;
+            for (unsigned by = 0; by < by_n; by += step_y)
+            {
+                for (unsigned bx = 0; bx < bx_n; bx += step_x)
+                {
+                    const size_t boff = size_t(off0) + (size_t(by) * bx_n + bx) * block_bytes;
+                    if (boff + block_bytes > bytes) continue;
+                    uint16_t c0 = 0, c1 = 0;
+                    std::memcpy(&c0, source + boff + c_off, 2);
+                    std::memcpy(&c1, source + boff + c_off + 2, 2);
+                    const auto a0 = rgb565_lin(c0);
+                    const auto a1 = rgb565_lin(c1);
+                    sr += 0.5 * (a0[0] + a1[0]);
+                    sg += 0.5 * (a0[1] + a1[1]);
+                    sb += 0.5 * (a0[2] + a1[2]);
+                    ++samples;
+                }
+            }
+        }
+        else if (!compressed && (texel_bytes == 4 || texel_bytes == 2))
+        {
+            const unsigned step_x = (std::max)(1u, w0 / 8u);
+            const unsigned step_y = (std::max)(1u, h0 / 8u);
+            const auto* mip0 = pixels + (align_rows ? footprints[0].offset : off0);
+            const unsigned row_pitch = align_rows
+                ? footprints[0].pixels_per_row * texel_bytes
+                : (pitched ? unit.pitch : w0 * texel_bytes);
+            for (unsigned py = 0; py < h0; py += step_y)
+            {
+                for (unsigned px = 0; px < w0; px += step_x)
+                {
+                    const size_t toff = size_t(py) * row_pitch + size_t(px) * texel_bytes;
+                    if (toff + texel_bytes > upload_bytes) continue;
+                    if (texel_bytes == 4)
+                    {
+                        const uint8_t* p = mip0 + toff;
+                        sr += srgb_to_lin(float(p[2]) * (1.0f / 255.0f));
+                        sg += srgb_to_lin(float(p[1]) * (1.0f / 255.0f));
+                        sb += srgb_to_lin(float(p[0]) * (1.0f / 255.0f));
+                        ++samples;
+                    }
+                    else
+                    {
+                        uint16_t v16 = 0;
+                        std::memcpy(&v16, mip0 + toff, 2);
+                        const auto a = rgb565_lin(v16);
+                        sr += a[0];
+                        sg += a[1];
+                        sb += a[2];
+                        ++samples;
+                    }
+                }
+            }
+        }
+        if (samples > 0)
+        {
+            const float inv_n = 1.0f / float(samples);
+            image.avg_linear_rgb = {
+                std::clamp(float(sr) * inv_n, 0.02f, 0.95f),
+                std::clamp(float(sg) * inv_n, 0.02f, 0.95f),
+                std::clamp(float(sb) * inv_n, 0.02f, 0.95f)
+            };
+            image.avg_linear_valid = true;
+            if (image.texture) texture_avg_albedo[image.texture] = image.avg_linear_rgb;
+        }
+    }
     SDL_UnmapGPUTransferBuffer(device, texture_upload);
     // Record the update between the preceding and following draws on the same queue.
     auto* commands = draw_commands();
@@ -1202,7 +1290,7 @@ void XboxGraphics::begin_indexed_material(Cpu& cpu, bool car, const XboxCarMesh&
 {
     car_submission_count += car;
     indexed_material = 0;
-    if (live_reflections && !garage_capture && !use_shadows && !use_shafts && !use_ssgi && !use_gtao && !showroom_ao_probe && !use_track_lighting && !use_pbr && !check_pbr && !check_geometry && !use_road_paint && !check_road_paint && !use_motion_blur && temporal_provider == "off") return;
+    if (live_reflections && !garage_capture && !use_shadows && !use_shafts && !use_ssgi && !use_rtgi && !use_gtao && !showroom_ao_probe && !use_track_lighting && !use_pbr && !check_pbr && !check_geometry && !use_road_paint && !check_road_paint && !use_motion_blur && temporal_provider == "off") return;
     const auto caller = cpu.rd32(cpu.r[4]);
     if (caller == 0x171ad9 || caller == 0x171c8d || caller == 0x171d91)
     {

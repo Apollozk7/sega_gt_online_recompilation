@@ -149,6 +149,7 @@ constexpr GraphicsFlag graphics_flags[]{
     {"shadows", &GraphicsSettings::shadows},
     {"ssr", &GraphicsSettings::ssr},
     {"ssgi", &GraphicsSettings::ssgi},
+    {"path_traced_gi", &GraphicsSettings::path_traced_gi},
     {"volumetric_lighting", &GraphicsSettings::volumetric_lighting},
     {"bloom", &GraphicsSettings::bloom},
     {"gran_turismo_7_tonemapping", &GraphicsSettings::gran_turismo_7_tonemapping},
@@ -279,6 +280,7 @@ bool apply_lighting_switches(SDL_Renderer* renderer, const GraphicsSettings& set
            SDL_SetBooleanProperty(properties, "sgt.gtao", settings.gtao) &&
            SDL_SetBooleanProperty(properties, "sgt.ssr", settings.ssr) &&
            SDL_SetBooleanProperty(properties, "sgt.ssgi", settings.ssgi) &&
+           SDL_SetBooleanProperty(properties, "sgt.path_traced_gi", settings.path_traced_gi) &&
            SDL_SetBooleanProperty(properties, "sgt.volumetric_lighting",
                                   settings.volumetric_lighting) &&
            SDL_SetBooleanProperty(properties, "sgt.bloom", settings.bloom) &&
@@ -617,6 +619,7 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             next.dynamic_reflections != previous.dynamic_reflections ||
             next.auto_exposure != previous.auto_exposure ||
             next.fidelityfx_cas != previous.fidelityfx_cas || next.ssgi != previous.ssgi ||
+            next.path_traced_gi != previous.path_traced_gi ||
             next.bloom != previous.bloom ||
             next.volumetric_lighting != previous.volumetric_lighting)
         {
@@ -1660,6 +1663,12 @@ bool renderer_ssgi(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.ssgi", true);
+}
+
+bool renderer_path_traced_gi(SDL_Renderer* renderer)
+{
+    return renderer_ssgi(renderer) &&
+           SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.path_traced_gi", false);
 }
 
 bool renderer_widescreen(SDL_Renderer* renderer)

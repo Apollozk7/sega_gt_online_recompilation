@@ -70,6 +70,7 @@ add_executable(sega_gt_online
     src/render/xbox_interpolation.cpp
     src/render/contact_shadows.cpp
     src/render/cortao.cpp
+    src/render/rtgi.cpp
     src/render/screen_space_reflections.cpp
     src/render/dlss.cpp
     src/render/temporal_upscaler.cpp
@@ -375,6 +376,39 @@ compile_shader(ssr_intersect            comp "${SHADER_SRC_DIR}/ssr_intersect.co
 compile_shader(ssr_reproject            comp "${SHADER_SRC_DIR}/ssr_reproject.comp.hlsl"            PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=rgba16f u2=r16f u3=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
 compile_shader(ssr_prefilter            comp "${SHADER_SRC_DIR}/ssr_prefilter.comp.hlsl"            PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
 compile_shader(ssr_temporal             comp "${SHADER_SRC_DIR}/ssr_temporal.comp.hlsl"             PROFILE cs_6_0 DXC_EXTRA -HV 2018 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=r16f DEPENDS "${SHADER_SRC_DIR}/ssr_common.hlsli" ${SSSR_HEADERS})
+
+# DXR 1.1 / VK_KHR_ray_query Path-Traced Global Illumination compute shaders (SM 6.5 / SPIR-V 1.6)
+function(compile_rt_compute_shader OUTPUT_NAME SOURCE_FILE)
+    cmake_parse_arguments(ARG "" "" "DEPENDS" ${ARGN})
+    set(OUT_BASE "${SHADER_OUT_DIR}/${OUTPUT_NAME}.comp")
+    if(WIN32)
+        add_custom_command(
+            OUTPUT "${OUT_BASE}.dxil" "${OUT_BASE}.spv"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
+            COMMAND "${DXC_EXECUTABLE}" -T cs_6_5 -E main -O3 -Fo "${OUT_BASE}.dxil" "${SOURCE_FILE}"
+            COMMAND "${DXC_EXECUTABLE}" -spirv -fspv-target-env=vulkan1.2 -T cs_6_5 -E main -O3 -Fo "${OUT_BASE}.spv" "${SOURCE_FILE}"
+            DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS}
+            VERBATIM
+        )
+        set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.dxil" "${OUT_BASE}.spv" PARENT_SCOPE)
+    else()
+        add_custom_command(
+            OUTPUT "${OUT_BASE}.spv"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
+            COMMAND "${GLSLANG_EXECUTABLE}" -D -V --target-env vulkan1.2 -S comp -e main --hlsl-iomap --auto-sampled-textures -o "${OUT_BASE}.spv" "${SOURCE_FILE}"
+            DEPENDS "${SOURCE_FILE}" ${ARG_DEPENDS}
+            VERBATIM
+        )
+        set(COMPILED_SHADERS ${COMPILED_SHADERS} "${OUT_BASE}.spv" PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(RTGI_DEPS "${SHADER_SRC_DIR}/rtgi_common.hlsli" "${SHADER_SRC_DIR}/srgb.hlsli")
+compile_rt_compute_shader(rtgi_trace           "${SHADER_SRC_DIR}/rtgi_trace.comp.hlsl"           DEPENDS ${RTGI_DEPS})
+compile_rt_compute_shader(rtgi_restir_temporal "${SHADER_SRC_DIR}/rtgi_restir_temporal.comp.hlsl" DEPENDS ${RTGI_DEPS})
+compile_rt_compute_shader(rtgi_restir_spatial  "${SHADER_SRC_DIR}/rtgi_restir_spatial.comp.hlsl"  DEPENDS ${RTGI_DEPS})
+compile_rt_compute_shader(rtgi_resolve         "${SHADER_SRC_DIR}/rtgi_resolve.comp.hlsl"         DEPENDS ${RTGI_DEPS})
+compile_rt_compute_shader(rtgi_reflect         "${SHADER_SRC_DIR}/rtgi_reflect.comp.hlsl"         DEPENDS ${RTGI_DEPS})
 # Screen-space reflections & UI upscaler removed; remaining compute shaders:
 
 add_custom_target(compiled_shaders DEPENDS ${COMPILED_SHADERS})

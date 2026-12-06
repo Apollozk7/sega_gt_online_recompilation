@@ -7,6 +7,7 @@
 #include "render/frame_generation.h"
 #include "render/contact_shadows.h"
 #include "render/cortao.h"
+#include "render/rtgi.h"
 #include "render/screen_space_reflections.h"
 #include "render/hd_textures.h"
 #include "render/xbox_interpolation.h"
@@ -606,6 +607,8 @@ class XboxGraphics
         std::array<float, 3> pos_min{}, pos_max{};
         bool pos_varies = false;
         bool has_bounds = false;
+        const std::vector<std::array<float, 3>>* rt_positions = nullptr;
+        const std::vector<uint32_t>* rt_indices = nullptr;
     };
     struct StaticDrawEntry
     {
@@ -625,6 +628,8 @@ class XboxGraphics
         std::array<float, 3> pos_min{}, pos_max{};
         std::array<float, 4> last_pos{}, last_attr1{}, last_attr2{}, last_uv{};
         std::vector<uint16_t> ib_shadow;
+        std::vector<std::array<float, 3>> rt_positions;
+        std::vector<uint32_t> rt_indices;
     };
     __forceinline void latch_static_entry(const StaticDrawEntry& e)
     {
@@ -668,6 +673,8 @@ class XboxGraphics
         float uv_min_x = 0, uv_max_x = 0, uv_min_y = 0, uv_max_y = 0;
         Vertex last_vertex{};
         std::vector<uint16_t> ib_shadow;
+        std::vector<std::array<float, 3>> rt_positions;
+        std::vector<uint32_t> rt_indices;
     };
     uint32_t static_packed_capacity = 2097152;   // 64 MiB of unified 32B StaticVertex (24 MiB on <=4 GB VRAM)
     uint32_t static_expanded_capacity = 48u * 1024u * 1024u; // 48 MiB of packed DrawVertex (16 MiB on <=4 GB VRAM)
@@ -733,6 +740,8 @@ class XboxGraphics
         bool hd_pbr_resolved = false;
         uint32_t hd_sprite_gen = 0;
         unsigned hd_sprite_lookup = 0;
+        std::array<float, 3> avg_linear_rgb{0.42f, 0.42f, 0.42f};
+        bool avg_linear_valid = false;
     };
     static constexpr uint32_t phys_base = 0x80000000u;
     static constexpr uint32_t phys_pages = 16384; // 64 MiB Xbox physical RAM / 4 KiB
@@ -755,6 +764,7 @@ class XboxGraphics
     uint32_t texture_upload_capacity = 0;
     uint64_t profile_texture_uploads = 0, profile_texture_buffer_creates = 0;
     std::map<std::array<uint32_t, 5>, SampledTexture> sampled_textures;
+    std::unordered_map<SDL_GPUTexture*, std::array<float, 3>> texture_avg_albedo;
     std::array<decltype(sampled_textures)::value_type*, 2048> recent_textures{};
     uint64_t profile_texture_lookup_hits = 0;
     uint64_t reflection_frame = 0;
@@ -911,6 +921,16 @@ class XboxGraphics
     SceneFilter ssgi_trace, ssgi_resolve, ssgi_temporal, old_ssgi_temporal, ssgi_apply, shafts_trace, shafts_apply;
     SceneFilter old_ao_geometry;
     std::unique_ptr<sgt::host::Cortao> cortao;
+    std::unique_ptr<sgt::host::RtgiSystem> rtgi;
+    bool rtgi_logged_status = false;
+    uint64_t rtgi_uploaded_course_revision = 0;
+    uint64_t rtgi_course_revision_seq = 0;
+    uint32_t rtgi_last_scene_id = UINT32_MAX;
+    uint32_t rtgi_last_course_id = UINT32_MAX;
+    uint64_t rtgi_frame = 0;
+    bool rtgi_history_valid = false;
+    sgt::host::RtDynamicMesh rt_dynamic_mesh;
+    SDL_GPUTexture* rt_dynamic_target = nullptr;
     SceneFilter visible_reflection, ssr_apply;
     SDL_GPUTexture* race_baseline = nullptr;
     SDL_GPUTexture* baseline_source = nullptr;
@@ -982,7 +1002,7 @@ class XboxGraphics
     float previous_ao_radius = 0;
     bool ao_history_valid = false, ssgi_history_valid = false, camera_continuous = false;
     bool verified_ao_history = false, verified_ao_cut = false, verified_ao_bypass = false;
-    bool use_shafts = false, use_ssgi = false, use_gtao = false, use_shadows = false;
+    bool use_shafts = false, use_ssgi = false, use_rtgi = false, use_gtao = false, use_shadows = false;
     bool ao_bent_normals = true;
     sgt::host::OcclusionSettings shadow_settings;
     Uint64 next_shadow_settings = 0;
@@ -1136,6 +1156,8 @@ class XboxGraphics
         std::unordered_set<uint32_t> baked_materials;
         std::vector<uint32_t> baked_material_table;
         uint32_t baked_material_mask = 0;
+        sgt::host::RtStaticCourseMesh rt_mesh;
+        uint64_t rt_revision = 0;
         bool has_baked_material(uint32_t addr) const
         {
             if (!addr || !baked_material_mask) return false;

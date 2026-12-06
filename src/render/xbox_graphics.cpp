@@ -1119,6 +1119,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool& dof;
         bool& ssr;
         bool& ssgi;
+        bool& rtgi;
         bool& shafts;
         bool& gtao;
         bool& ao_bent_normals;
@@ -1137,7 +1138,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         bool presented = false;
         std::string error;
     } frame{renderer, scanout_blanked ? nullptr : display_textures[slot], frame_stats, sgt::host::FrameStats::cpu_time(),
-            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_hd_textures, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_dof, use_ssr, use_ssgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
+            next_present, previous_frame_limit, observed_vsync, log, anisotropic_filtering, use_mirror, use_road_paint, use_pbr, use_hd_textures, use_projector, live_reflections, use_track_lighting, use_fxaa, use_tonemap, use_cas, use_bloom, use_exposure, use_motion_blur, use_dof, use_ssr, use_ssgi, use_rtgi, use_shafts, use_gtao, ao_bent_normals, ao_radius, ao_intensity, use_shadows, shadow_settings, next_shadow_settings, *this, race_capture_frame == 1 ? hdr_capture : nullptr};
     if (!scanout_blanked && surfaces[slot] &&
         (presented_frame_count == 60 || presented_frame_count == 180 || presented_frame_count == 360))
     {
@@ -1193,6 +1194,12 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             }
             f.ssr = sgt::host::renderer_ssr(f.renderer);
             f.ssgi = sgt::host::renderer_ssgi(f.renderer);
+            {
+                bool rtgi_on = sgt::host::renderer_path_traced_gi(f.renderer);
+                if (const char* env_rtgi = SDL_getenv("SGT_PATH_TRACED_GI"); env_rtgi && *env_rtgi)
+                    rtgi_on = env_rtgi[0] != '0';
+                f.rtgi = rtgi_on;
+            }
             f.shafts = sgt::host::renderer_volumetric_lighting(f.renderer);
             f.gtao = sgt::host::renderer_gtao(f.renderer);
             f.shadows = sgt::host::renderer_shadows(f.renderer);
@@ -1566,10 +1573,16 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         ao_frame = 0;
         ao_apply.verified = verified_parked_ao = false;
     }
-    if (!use_ssgi)
+    if (!use_ssgi && !use_rtgi)
     {
         ssgi_frame = 0;
+        rtgi_frame = 0;
         ssgi_apply.verified = false;
+    }
+    if (!use_rtgi)
+    {
+        rtgi_frame = 0;
+        rtgi_history_valid = false;
     }
     if (!use_ssr)
     {
@@ -1588,6 +1601,10 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     filtered_scene_output = nullptr;
     shadow_casters.clear();
     shadow_casters_target = nullptr;
+    rt_dynamic_mesh.positions.clear();
+    rt_dynamic_mesh.indices.clear();
+    rt_dynamic_mesh.tri_attrs.clear();
+    rt_dynamic_target = nullptr;
     split_shadow_viewports.clear();
     last_split_stage_slot = 0;
     // Wrap dynamic vertex/index ring buffers cleanly between frames before they cross
@@ -1849,6 +1866,7 @@ XboxGraphics::~XboxGraphics()
     sgt::host::Dlss::shutdown_device(device);
     xbox_ssr.reset();
     cortao.reset();
+    rtgi.reset();
     if (ssr_prepare_pipeline) SDL_ReleaseGPUComputePipeline(device, ssr_prepare_pipeline);
     for (auto* texture : {ssr_prep_depth, ssr_prep_normals[0], ssr_prep_normals[1], ssr_prep_material[0], ssr_prep_material[1], ssr_prep_baseline, ssr_zero_velocity})
         if (texture) SDL_ReleaseGPUTexture(device, texture);
@@ -1935,6 +1953,7 @@ void XboxGraphics::release_enhanced_resources()
     temporal.reset();
     xbox_ssr.reset();
     cortao.reset();
+    rtgi.reset();
     xbox_ssr_width = xbox_ssr_height = 0;
     ssr_history_frame = 0;
     for (auto** tex : {&ssr_prep_depth, &ssr_prep_normals[0], &ssr_prep_normals[1], &ssr_prep_material[0], &ssr_prep_material[1], &ssr_prep_baseline, &ssr_zero_velocity})
@@ -4001,6 +4020,8 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
                 out.pos_max = candidate.pos_max;
                 out.pos_varies = candidate.pos_varies;
                 out.has_bounds = candidate.has_bounds;
+                out.rt_positions = &candidate.rt_positions;
+                out.rt_indices = &candidate.rt_indices;
                 return true;
             }
             victim = &candidate;
@@ -4082,6 +4103,23 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
             }
         }
         upload_static_buffer(static_ib, static_ib_cursor * 2, rebased.data(), ib_words * 2);
+        entry.rt_positions.resize(upload_verts);
+        for (uint32_t i = 0; i < upload_verts; ++i)
+            entry.rt_positions[i] = converted[i].position;
+        entry.rt_indices.clear();
+        if (count >= 3)
+        {
+            entry.rt_indices.reserve((count - 2u) * 3u);
+            for (unsigned t = 0; t + 2u < count; ++t)
+            {
+                uint32_t i0 = rebased[t], i1 = rebased[t + 1u], i2 = rebased[t + 2u];
+                if (t & 1u) std::swap(i0, i1);
+                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                entry.rt_indices.push_back(i0);
+                entry.rt_indices.push_back(i1);
+                entry.rt_indices.push_back(i2);
+            }
+        }
     }
     else
     {
@@ -4103,6 +4141,22 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
             }
         }
         upload_static_buffer(static_packed_vb, vb_first * sizeof(StaticVertex), converted.data(), count * sizeof(StaticVertex));
+        entry.rt_positions.resize(count);
+        for (unsigned i = 0; i < count; ++i)
+            entry.rt_positions[i] = converted[i].position;
+        entry.rt_indices.clear();
+        if (count >= 3)
+        {
+            entry.rt_indices.reserve((count - 2u) * 3u);
+            for (unsigned t = 0; t + 2u < count; ++t)
+            {
+                uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
+                if (t & 1u) std::swap(i0, i1);
+                entry.rt_indices.push_back(i0);
+                entry.rt_indices.push_back(i1);
+                entry.rt_indices.push_back(i2);
+            }
+        }
     }
     const uint32_t ib_first = static_ib_cursor;
     static_packed_cursor += upload_verts;
@@ -4180,6 +4234,8 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
     out.pos_max = pos_max;
     out.pos_varies = pos_varies;
     out.has_bounds = count > 0;
+    out.rt_positions = &entry.rt_positions;
+    out.rt_indices = &entry.rt_indices;
     return true;
 }
 
@@ -4256,6 +4312,8 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
                 out.pos_max = candidate.pos_max;
                 out.pos_varies = candidate.pos_varies;
                 out.has_bounds = candidate.has_bounds;
+                out.rt_positions = &candidate.rt_positions;
+                out.rt_indices = &candidate.rt_indices;
                 return true;
             }
             victim = &candidate;
@@ -4312,6 +4370,22 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
     }
     upload_static_buffer(static_packed_vb, vb_first * sizeof(StaticVertex), converted.data(), count * sizeof(StaticVertex));
     static_packed_cursor += count;
+    entry.rt_positions.resize(count);
+    for (unsigned i = 0; i < count; ++i)
+        entry.rt_positions[i] = converted[i].position;
+    entry.rt_indices.clear();
+    if (count >= 3)
+    {
+        entry.rt_indices.reserve((count - 2u) * 3u);
+        for (unsigned t = 0; t + 2u < count; ++t)
+        {
+            uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
+            if (t & 1u) std::swap(i0, i1);
+            entry.rt_indices.push_back(i0);
+            entry.rt_indices.push_back(i1);
+            entry.rt_indices.push_back(i2);
+        }
+    }
 
     entry.generation = static_cache_generation;
     entry.source = key_src;
@@ -4376,6 +4450,8 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
     out.pos_max = pos_max;
     out.pos_varies = pos_varies;
     out.has_bounds = count > 0;
+    out.rt_positions = &entry.rt_positions;
+    out.rt_indices = &entry.rt_indices;
     return true;
 }
 

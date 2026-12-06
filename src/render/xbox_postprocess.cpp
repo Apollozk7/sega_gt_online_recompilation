@@ -1135,7 +1135,7 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
         if (race) exposure_cut_pending = true;
         return;
     }
-    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_ssr && !check_geometry && temporal_provider == "off" && !sgt::host::frame_generation::active() && !interp_recording_active()) return;
+    if (!use_motion_blur && !use_gtao && !use_ssgi && !use_rtgi && !use_ssr && !check_geometry && temporal_provider == "off" && !sgt::host::frame_generation::active() && !interp_recording_active()) return;
     const auto transform = XMMatrixInverse(nullptr, projection) * view_to_old * proj_for_depth(old.projection);
     if (XMMatrixIsNaN(transform) || XMMatrixIsInfinite(transform)) return;
     XMFLOAT4X4 values;
@@ -1959,12 +1959,14 @@ void XboxGraphics::release_course_shadow_cache()
     if (course_shadow_cache.alpha_vb) SDL_ReleaseGPUBuffer(device, course_shadow_cache.alpha_vb);
     if (course_shadow_cache.alpha_ib) SDL_ReleaseGPUBuffer(device, course_shadow_cache.alpha_ib);
     course_shadow_cache = {};
+    rtgi_uploaded_course_revision = 0;
+    if (rtgi) rtgi->set_static_course(nullptr);
 }
 
 void XboxGraphics::observe_course_draw(Cpu& cpu)
 {
     course_renderer_entered = true;
-    if ((!use_shadows && !use_shafts) || !guest_memory) return;
+    if ((!use_shadows && !use_shafts && !use_rtgi) || !guest_memory) return;
     if (cpu.rd32(0x5230d0u) != 3u) return;
     build_course_shadow_cache(cpu);
 }
@@ -2177,6 +2179,178 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
 
     const float yaw_scale = cpu.rdf32(0x29ac8cu);
     std::unordered_map<uint64_t, std::pair<SDL_GPUTexture*, SDL_GPUSampler*>> resolved_alpha_tex;
+    std::unordered_map<uint32_t, std::array<float, 3>> resolved_tex_avg_rgb;
+    std::unordered_map<uint32_t, uint32_t> resolved_mat_rt_albedo;
+    sgt::host::RtStaticCourseMesh rt_mesh;
+    rt_mesh.positions.reserve(131072);
+    rt_mesh.indices.reserve(262144);
+    rt_mesh.tri_attrs.reserve(98304);
+
+    const auto resolve_mat_rt_albedo = [&](uint32_t mat) -> uint32_t
+    {
+        if (const auto it = resolved_mat_rt_albedo.find(mat); it != resolved_mat_rt_albedo.end())
+            return it->second;
+        auto srgb_lin = [](float c) -> float {
+            c = std::clamp(c, 0.0f, 1.0f);
+            return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        auto rgb565_lin = [&](uint16_t c) -> std::array<float, 3> {
+            return {
+                srgb_lin(float((c >> 11) & 31u) * (1.0f / 31.0f)),
+                srgb_lin(float((c >> 5) & 63u) * (1.0f / 63.0f)),
+                srgb_lin(float(c & 31u) * (1.0f / 31.0f))
+            };
+        };
+        float mr = 1.0f, mg = 1.0f, mb = 1.0f, em = 0.0f;
+        if (readable(mat + 0x34u, 0x30u))
+        {
+            const float dr = cpu.rdf32(mat + 0x34u);
+            const float dg = cpu.rdf32(mat + 0x38u);
+            const float db = cpu.rdf32(mat + 0x3cu);
+            if (std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db) &&
+                (dr > 0.02f || dg > 0.02f || db > 0.02f))
+            {
+                mr = srgb_lin(dr);
+                mg = srgb_lin(dg);
+                mb = srgb_lin(db);
+            }
+            const float er = cpu.rdf32(mat + 0x54u);
+            const float eg = cpu.rdf32(mat + 0x58u);
+            const float eb = cpu.rdf32(mat + 0x5cu);
+            if (std::isfinite(er) && std::isfinite(eg) && std::isfinite(eb))
+                em = std::clamp((std::max)({er, eg, eb}) * 0.5f, 0.0f, 1.0f);
+        }
+        std::array<float, 3> tex_rgb{0.38f, 0.38f, 0.38f};
+        bool got_tex = false;
+        if (readable(mat + 0xa0u, 4u))
+        {
+            const uint32_t tex_wrapper = cpu.rd32(mat + 0xa0u);
+            if (tex_wrapper && readable(tex_wrapper, 0x3cu))
+            {
+                const bool mipmapped = (cpu.rd8(tex_wrapper + 12u) & 3u) == 1u;
+                const uint32_t handle_off = mipmapped ? 0x114u : 0x38u;
+                if (readable(tex_wrapper, handle_off + 4u))
+                {
+                    const uint32_t tex_obj = cpu.rd32(tex_wrapper + handle_off);
+                    if (tex_obj && readable(tex_obj, 20u))
+                    {
+                        if (const auto tit = resolved_tex_avg_rgb.find(tex_obj); tit != resolved_tex_avg_rgb.end())
+                        {
+                            tex_rgb = tit->second;
+                            got_tex = true;
+                        }
+                        else
+                        {
+                            const uint32_t offset = cpu.rd32(tex_obj + 4u);
+                            const uint32_t format = cpu.rd32(tex_obj + 12u);
+                            const uint32_t extent = cpu.rd32(tex_obj + 16u);
+                            const unsigned fmt_code = (format >> 8) & 255u;
+                            const bool cube = ((format >> 2) & 1u) != 0u;
+                            const bool volume = ((format >> 4) & 15u) == 3u;
+                            const bool pitched = (fmt_code == 0x11u || fmt_code == 0x12u || fmt_code == 0x1eu);
+                            const unsigned tw = pitched ? ((extent & 4095u) + 1u) : (1u << ((format >> 20) & 15u));
+                            const unsigned th = pitched ? (((extent >> 12) & 4095u) + 1u) : (1u << ((format >> 24) & 15u));
+                            if (offset && !cube && !volume && tw >= 4u && th >= 4u && tw <= 2048u && th <= 2048u)
+                            {
+                                double sr = 0.0, sg = 0.0, sb = 0.0;
+                                unsigned samples = 0;
+                                if (fmt_code == 0x0cu || fmt_code == 0x0eu || fmt_code == 0x0fu) // BC1 / BC2 / BC3
+                                {
+                                    const unsigned blk = (fmt_code == 0x0cu) ? 8u : 16u;
+                                    const unsigned coff = (fmt_code == 0x0cu) ? 0u : 8u;
+                                    const unsigned bx_n = (std::max)(1u, (tw + 3u) / 4u);
+                                    const unsigned by_n = (std::max)(1u, (th + 3u) / 4u);
+                                    const uint32_t mip0_bytes = bx_n * by_n * blk;
+                                    uint32_t guest_addr = 0;
+                                    if (guest_memory->try_dma_address(offset, mip0_bytes, guest_addr) && readable(guest_addr, mip0_bytes))
+                                    {
+                                        const uint8_t* src = cpu.host(guest_addr);
+                                        const unsigned sx = (std::max)(1u, bx_n / 8u);
+                                        const unsigned sy = (std::max)(1u, by_n / 8u);
+                                        for (unsigned by = 0; by < by_n; by += sy)
+                                        {
+                                            for (unsigned bx = 0; bx < bx_n; bx += sx)
+                                            {
+                                                const size_t boff = (size_t(by) * bx_n + bx) * blk + coff;
+                                                uint16_t c0 = 0, c1 = 0;
+                                                std::memcpy(&c0, src + boff, 2);
+                                                std::memcpy(&c1, src + boff + 2, 2);
+                                                const auto a0 = rgb565_lin(c0);
+                                                const auto a1 = rgb565_lin(c1);
+                                                sr += 0.5 * (a0[0] + a1[0]);
+                                                sg += 0.5 * (a0[1] + a1[1]);
+                                                sb += 0.5 * (a0[2] + a1[2]);
+                                                ++samples;
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (fmt_code == 0x06u || fmt_code == 0x07u || fmt_code == 0x12u || fmt_code == 0x1eu) // 32-bit BGRA
+                                {
+                                    const uint32_t mip0_bytes = tw * th * 4u;
+                                    uint32_t guest_addr = 0;
+                                    if (guest_memory->try_dma_address(offset, mip0_bytes, guest_addr) && readable(guest_addr, mip0_bytes))
+                                    {
+                                        const uint8_t* src = cpu.host(guest_addr);
+                                        const unsigned total_px = tw * th;
+                                        const unsigned step = (std::max)(1u, total_px / 64u);
+                                        for (unsigned pi = 0; pi < total_px; pi += step)
+                                        {
+                                            const uint8_t* p = src + size_t(pi) * 4u;
+                                            sr += srgb_lin(float(p[2]) * (1.0f / 255.0f));
+                                            sg += srgb_lin(float(p[1]) * (1.0f / 255.0f));
+                                            sb += srgb_lin(float(p[0]) * (1.0f / 255.0f));
+                                            ++samples;
+                                        }
+                                    }
+                                }
+                                else if (fmt_code == 0x05u || fmt_code == 0x11u) // 16-bit RGB565
+                                {
+                                    const uint32_t mip0_bytes = tw * th * 2u;
+                                    uint32_t guest_addr = 0;
+                                    if (guest_memory->try_dma_address(offset, mip0_bytes, guest_addr) && readable(guest_addr, mip0_bytes))
+                                    {
+                                        const uint8_t* src = cpu.host(guest_addr);
+                                        const unsigned total_px = tw * th;
+                                        const unsigned step = (std::max)(1u, total_px / 64u);
+                                        for (unsigned pi = 0; pi < total_px; pi += step)
+                                        {
+                                            uint16_t v16 = 0;
+                                            std::memcpy(&v16, src + size_t(pi) * 2u, 2);
+                                            const auto a = rgb565_lin(v16);
+                                            sr += a[0]; sg += a[1]; sb += a[2];
+                                            ++samples;
+                                        }
+                                    }
+                                }
+                                if (samples > 0)
+                                {
+                                    const float inv_n = 1.0f / float(samples);
+                                    tex_rgb = {
+                                        std::clamp(float(sr) * inv_n, 0.02f, 0.95f),
+                                        std::clamp(float(sg) * inv_n, 0.02f, 0.95f),
+                                        std::clamp(float(sb) * inv_n, 0.02f, 0.95f)
+                                    };
+                                    got_tex = true;
+                                }
+                            }
+                            resolved_tex_avg_rgb.emplace(tex_obj, tex_rgb);
+                        }
+                    }
+                }
+            }
+        }
+        const float r = std::clamp(got_tex ? (tex_rgb[0] * mr) : (mr * 0.45f), 0.02f, 0.95f);
+        const float g = std::clamp(got_tex ? (tex_rgb[1] * mg) : (mg * 0.45f), 0.02f, 0.95f);
+        const float b = std::clamp(got_tex ? (tex_rgb[2] * mb) : (mb * 0.45f), 0.02f, 0.95f);
+        const uint32_t packed =
+            uint32_t(r * 255.0f + 0.5f) |
+            (uint32_t(g * 255.0f + 0.5f) << 8u) |
+            (uint32_t(b * 255.0f + 0.5f) << 16u) |
+            (uint32_t(em * 255.0f + 0.5f) << 24u);
+        resolved_mat_rt_albedo.emplace(mat, packed);
+        return packed;
+    };
 
     const auto resolve_alpha_texture = [&](uint32_t mat) -> std::pair<SDL_GPUTexture*, SDL_GPUSampler*>
     {
@@ -2324,6 +2498,7 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
             const int32_t mesh_count = static_cast<int32_t>(cpu.rd32(mat + 0x78u));
             const uint32_t mesh_array = cpu.rd32(mat + 0x7cu);
             if (mesh_count <= 0 || mesh_count > 256 || !mesh_array || !readable(mesh_array, uint32_t(mesh_count) * 0x48u)) continue;
+            const uint32_t mat_rt_albedo = resolve_mat_rt_albedo(mat);
 
             bool emitted_any = false;
 
@@ -2429,11 +2604,13 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
 
                 // Remap referenced vertices densely into the unified world-space VB and bin triangles into 64m XZ tiles.
                 std::vector<uint32_t> remap(max_v + 1u, UINT32_MAX);
+                std::vector<uint32_t> rt_remap(max_v + 1u, UINT32_MAX);
                 const auto emit_tri = [&](uint16_t i0, uint16_t i1, uint16_t i2)
                 {
                     if (i0 == i1 || i1 == i2 || i2 == i0) return;
                     const uint16_t tri[3]{i0, i1, i2};
                     uint32_t mapped_tri[3]{};
+                    uint32_t rt_tri[3]{};
                     float tri_x[3]{}, tri_y[3]{}, tri_z[3]{};
                     for (int ti = 0; ti < 3; ++ti)
                     {
@@ -2463,8 +2640,11 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                                 mapped = uint32_t(opaque_verts.size());
                                 opaque_verts.push_back({wx, wy, wz});
                             }
+                            rt_remap[vi] = uint32_t(rt_mesh.positions.size());
+                            rt_mesh.positions.push_back({wx, wy, wz});
                         }
                         mapped_tri[ti] = mapped;
+                        rt_tri[ti] = rt_remap[vi];
                         if (alpha_tested)
                         {
                             const auto& v = alpha_verts[mapped];
@@ -2474,6 +2654,23 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
                         {
                             const auto& v = opaque_verts[mapped];
                             tri_x[ti] = v.x; tri_y[ti] = v.y; tri_z[ti] = v.z;
+                        }
+                    }
+                    // Emit triangle + world geometric normal + linear albedo into static course RT BLAS mesh.
+                    {
+                        const float e1x = tri_x[1] - tri_x[0], e1y = tri_y[1] - tri_y[0], e1z = tri_z[1] - tri_z[0];
+                        const float e2x = tri_x[2] - tri_x[0], e2y = tri_y[2] - tri_y[0], e2z = tri_z[2] - tri_z[0];
+                        float nx = e1y * e2z - e1z * e2y;
+                        float ny = e1z * e2x - e1x * e2z;
+                        float nz = e1x * e2y - e1y * e2x;
+                        const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        if (nlen > 1e-6f)
+                        {
+                            const float inv_n = 1.0f / nlen;
+                            rt_mesh.indices.push_back(rt_tri[0]);
+                            rt_mesh.indices.push_back(rt_tri[1]);
+                            rt_mesh.indices.push_back(rt_tri[2]);
+                            rt_mesh.tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, mat_rt_albedo});
                         }
                     }
                     const int tile_x = int(std::floor(((tri_x[0] + tri_x[1] + tri_x[2]) * (1.f / 3.f)) * inv_shadow_tile));
@@ -2652,6 +2849,9 @@ void XboxGraphics::build_course_shadow_cache(Cpu& cpu)
     course_shadow_cache.pvs_lists = pvs_lists;
     course_shadow_cache.sample_slots = sampled_slots;
     course_shadow_cache.sample_count = sampled_count;
+    course_shadow_cache.rt_mesh = std::move(rt_mesh);
+    course_shadow_cache.rt_revision = ++rtgi_course_revision_seq;
+    course_shadow_cache.rt_mesh.revision = course_shadow_cache.rt_revision;
     course_shadow_cache.rebuild_baked_material_table();
     course_shadow_cache.valid = (course_shadow_cache.opaque_vb != nullptr || course_shadow_cache.alpha_vb != nullptr);
 }
@@ -4194,11 +4394,22 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         camera_blur.verified = true;
         log << "Moving race camera bypassed motion blur.\n" << std::flush;
     }
-    const bool indirect = use_ssgi && depth_image != scene_depths.end() && current_camera.valid &&
+    const bool raw_indirect = (use_ssgi || use_rtgi) && depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
+    if (raw_indirect && use_rtgi && !rtgi)
+    {
+        rtgi = std::make_unique<sgt::host::RtgiSystem>(device);
+        if (!rtgi_logged_status)
+        {
+            log << rtgi->status_message() << "\n" << std::flush;
+            rtgi_logged_status = true;
+        }
+    }
+    const bool rtgi_active = raw_indirect && use_rtgi && rtgi && rtgi->supported();
+    const bool indirect = rtgi_active || (use_ssgi && raw_indirect);
     const bool ao = use_gtao && ao_intensity > 0 && depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5];
-    if (!use_ssgi && race_depth && check_geometry && ssgi_apply.verified)
+    if (!use_ssgi && !use_rtgi && race_depth && check_geometry && ssgi_apply.verified)
     {
         ssgi_apply.verified = false;
         log << "Race bypassed indirect lighting.\n" << std::flush;
@@ -4237,12 +4448,27 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         else ao_history_valid = false;
         if (indirect)
         {
-            ssgi_history_valid = geom_cont && ssgi_frame && ssgi_frame + 1 == guest_frame &&
-                ssgi_temporal.width == ao_w && ssgi_temporal.height == ao_h;
-            std::swap(ssgi_temporal, old_ssgi_temporal);
-            ssgi_frame = guest_frame;
+            if (rtgi_active)
+            {
+                rtgi_history_valid = geom_cont && rtgi_frame && rtgi_frame + 1 == guest_frame &&
+                    rtgi->width() == ao_w && rtgi->height() == ao_h;
+                rtgi_frame = guest_frame;
+                ssgi_history_valid = false;
+            }
+            else
+            {
+                ssgi_history_valid = geom_cont && ssgi_frame && ssgi_frame + 1 == guest_frame &&
+                    ssgi_temporal.width == ao_w && ssgi_temporal.height == ao_h;
+                std::swap(ssgi_temporal, old_ssgi_temporal);
+                ssgi_frame = guest_frame;
+                rtgi_history_valid = false;
+            }
         }
-        else ssgi_history_valid = false;
+        else
+        {
+            ssgi_history_valid = false;
+            rtgi_history_valid = false;
+        }
     }
     const bool shadows_ready = use_shadows && depth_image != scene_depths.end() &&
         (depth_image->second.key_light[3] > 0 || (stage_lighting.valid && stage_lighting.local_light_count > 0)) &&
@@ -4712,15 +4938,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {&ao_geometry, ao || contact || indirect || resolve_baseline || headlights_ready, "xbox_ao_geometry", {}, ao_w, ao_h, 2},
         {&scene_depth, check_depth, "xbox_scene_depth", check_depth ? depth_image->second.projection : std::array<float, 4>{}, 128, 96},
         {&camera_velocity, check_velocity, "xbox_camera_velocity", {}, 128, 96},
-        {&race_velocity, (blur || (ao && ao_history_valid) || (indirect && ssgi_history_valid)) && !has_scene_velocity, "xbox_camera_velocity", {}, ao_w, ao_h},
-        {&ssgi_trace, indirect, "xbox_ssgi_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
-        {&ssgi_resolve, indirect, "xbox_ssgi_resolve", {}, ao_w, ao_h, 2},
-        {&ssgi_temporal, indirect, "xbox_ssgi_temporal", {}, ao_w, ao_h, 5},
+        {&race_velocity, (blur || (ao && ao_history_valid) || (indirect && (ssgi_history_valid || (rtgi_active && rtgi_history_valid)))) && !has_scene_velocity, "xbox_camera_velocity", {}, ao_w, ao_h},
+        {&ssgi_trace, indirect && !rtgi_active, "xbox_ssgi_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
+        {&ssgi_resolve, indirect && !rtgi_active, "xbox_ssgi_resolve", {}, ao_w, ao_h, 2},
+        {&ssgi_temporal, indirect && !rtgi_active, "xbox_ssgi_temporal", {}, ao_w, ao_h, 5},
         {&contact_apply, contact, "xbox_contact_apply", {}, pre_w, pre_h, 11, 1},
         {&ao_apply, ao && !fuse_contact_ao, "xbox_ao_apply", {}, pre_w, pre_h, 6, 1},
         {&ssgi_apply, indirect && !fuse_contact_ssgi && !fuse_ao_ssgi, "xbox_ssgi_apply", {}, pre_w, pre_h, 6},
         {&headlights_apply, headlights_ready, "xbox_headlights_apply", {}, pre_w, pre_h, 5, 1},
-        {&ssr_apply, resolve_ssr, "xbox_ssr_apply", {}, pre_w, pre_h, 6},
+        {&ssr_apply, resolve_ssr, "xbox_ssr_apply", {}, pre_w, pre_h, 7},
         {&shafts_trace, shafts, "xbox_shafts_trace", {}, (ao_w + 1) / 2, (ao_h + 1) / 2, 3},
         {&shafts_apply, shafts, "xbox_shafts_apply", {}, pre_w, pre_h, 3, 1},
         {&temporal_output, reconstruct, "xbox_temporal_output", frame_mirror_rect, width, height, 2},
@@ -4742,11 +4968,188 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     bool temporal_fused_into_blur = false;
     SDL_GPUTexture* temporal_orig_source = nullptr;
     SDL_GPUTexture* cortao_output = nullptr;
+    SDL_GPUTexture* rtgi_output = nullptr;
+    SDL_GPUTexture* rtgi_refl_output = nullptr;
+    bool rtgi_ran = false;
     std::vector<uint32_t> reference_depth;
     for (const auto& [filter, enabled, name, params, w, h, samplers, storage] : passes)
     {
         if (!enabled || (filter == &fxaa && reconstructed)) continue;
         auto* alpha_source = input;
+        if (rtgi_active && !rtgi_ran && (filter == &contact_apply || filter == &ao_apply || filter == &ssgi_apply))
+        {
+            rtgi_ran = true;
+            if (course_shadow_cache.valid && course_shadow_cache.rt_revision != rtgi_uploaded_course_revision)
+            {
+                rtgi->set_static_course(&course_shadow_cache.rt_mesh);
+                rtgi_uploaded_course_revision = course_shadow_cache.rt_revision;
+            }
+            else if (!course_shadow_cache.valid && rtgi_uploaded_course_revision != 0)
+            {
+                rtgi->set_static_course(nullptr);
+                rtgi_uploaded_course_revision = 0;
+            }
+
+            const auto& m = current_camera.projection;
+            const auto& inv = current_inv_view;
+            const bool scene_jittered = jitter_frame == guest_frame && temporal && temporal->active();
+            const float jx_ndc = scene_jittered ? current_jitter_ndc[0] : 0.f;
+            const float jy_ndc = scene_jittered ? current_jitter_ndc[1] : 0.f;
+            const float old_jx_ndc = scene_jittered ? previous_jitter_ndc[0] : 0.f;
+            const float old_jy_ndc = scene_jittered ? previous_jitter_ndc[1] : 0.f;
+            const float vp_ndc_x = (current_size_scale[0] > 0.f && std::abs(current_viewport_offset[0]) < 4.f)
+                ? (2.f * current_viewport_offset[0] / current_size_scale[0]) : 0.f;
+            const float vp_ndc_y = (current_size_scale[1] > 0.f && std::abs(current_viewport_offset[1]) < 4.f)
+                ? (-2.f * current_viewport_offset[1] / current_size_scale[1]) : 0.f;
+            const auto axis = [](const RaceCamera& camera, unsigned col) -> std::array<float, 3>
+            {
+                const float diagonal = camera.projection[col == 0 ? 0 : col == 1 ? 5 : 11];
+                const float sign = std::copysign(1.f, diagonal);
+                return {camera.view[col] * sign, camera.view[col + 4] * sign, camera.view[col + 8] * sign};
+            };
+            const auto& prev_cam = previous_camera.valid ? previous_camera : current_camera;
+
+            sgt::host::RtgiFrameParams rp{};
+            rp.projection = {std::abs(m[0] / m[11]), std::abs(m[5] / m[11]),
+                             m[8] / m[11] + jx_ndc + vp_ndc_x, m[9] / m[11] + jy_ndc + vp_ndc_y};
+            rp.view_sign = {std::copysign(1.f, m[0]), std::copysign(1.f, m[5]), std::copysign(1.f, m[11]),
+                            parked ? 45.0f : 140.0f};
+            rp.inv_view_row0 = {inv[0], inv[4], inv[8],  inv[12]};
+            rp.inv_view_row1 = {inv[1], inv[5], inv[9],  inv[13]};
+            rp.inv_view_row2 = {inv[2], inv[6], inv[10], inv[14]};
+            {
+                using namespace DirectX;
+                const XMMATRIX cur_v = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(current_camera.view.data()));
+                const XMMATRIX cur_p = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(current_camera.projection.data()));
+                XMFLOAT4X4 vp_m{};
+                XMStoreFloat4x4(&vp_m, cur_v * cur_p);
+                const float* vp = &vp_m._11;
+                rp.view_proj_row0 = {vp[0], vp[4], vp[8],  vp[12]};
+                rp.view_proj_row1 = {vp[1], vp[5], vp[9],  vp[13]};
+                rp.view_proj_row2 = {vp[2], vp[6], vp[10], vp[14]};
+                rp.view_proj_row3 = {vp[3], vp[7], vp[11], vp[15]};
+            }
+            const auto cr = axis(current_camera, 0), cu = axis(current_camera, 1), cf = axis(current_camera, 2);
+            const auto pr = axis(prev_cam, 0), pu = axis(prev_cam, 1), pf = axis(prev_cam, 2);
+            const float vel_z_scale = has_scene_velocity ? 1.f : std::abs(prev_cam.projection[11]);
+            const bool cam_static = camera_continuous && !camera_moved;
+            rp.cam_right = {cr[0], cr[1], cr[2], old_jx_ndc};
+            rp.cam_up = {cu[0], cu[1], cu[2], old_jy_ndc};
+            rp.cam_forward = {cf[0], cf[1], cf[2], vel_z_scale};
+            rp.old_cam_right = {pr[0], pr[1], pr[2], jx_ndc};
+            rp.old_cam_up = {pu[0], pu[1], pu[2], jy_ndc};
+            rp.old_cam_forward = {pf[0], pf[1], pf[2], cam_static ? 1.f : 0.f};
+            if (race_depth && frame_mirror_view.w > 0 && frame_mirror_view.h > 0)
+            {
+                rp.mirror_rect = {float(frame_mirror_view.x) / motion_w, float(frame_mirror_view.y) / motion_h,
+                                  float(frame_mirror_view.x + frame_mirror_view.w) / motion_w, float(frame_mirror_view.y + frame_mirror_view.h) / motion_h};
+            }
+            if (stage_lighting.valid)
+            {
+                // Calibrated physical daylight sun irradiance so off-screen sunlit asphalt, walls & grass
+                // radiate natural multi-bounce energy without blowing out white signage.
+                const float sun_scale = stage_lighting.is_night ? 0.55f : (2.6f * (std::max)(stage_lighting.sun_strength, 0.35f));
+                rp.sun_dir_strength = {stage_lighting.sun_world_dir[0], stage_lighting.sun_world_dir[1], stage_lighting.sun_world_dir[2],
+                                       stage_lighting.sun_strength};
+                rp.sun_color_shadow = {stage_lighting.sun_diffuse_linear[0] * sun_scale,
+                                       stage_lighting.sun_diffuse_linear[1] * sun_scale,
+                                       stage_lighting.sun_diffuse_linear[2] * sun_scale,
+                                       stage_lighting.direct_share};
+                const auto& sky = stage_lighting.fallback_sky_linear;
+                const auto& gnd = stage_lighting.fallback_ground_linear;
+                const float sky_gain = stage_lighting.is_night ? 0.45f : (parked ? 0.65f : 1.15f);
+                rp.sky_zenith = {sky[0] * sky_gain, sky[1] * sky_gain, sky[2] * sky_gain, 1.0f};
+                rp.sky_horizon = {(sky[0] * 0.72f + stage_lighting.sun_diffuse_linear[0] * 0.28f) * sky_gain,
+                                  (sky[1] * 0.72f + stage_lighting.sun_diffuse_linear[1] * 0.28f) * sky_gain,
+                                  (sky[2] * 0.72f + stage_lighting.sun_diffuse_linear[2] * 0.28f) * sky_gain,
+                                  stage_lighting.is_night ? 1.0f : 0.0f};
+                rp.sky_sun_side = {(sky[0] * 0.45f + stage_lighting.sun_diffuse_linear[0] * 0.55f) * sky_gain,
+                                   (sky[1] * 0.45f + stage_lighting.sun_diffuse_linear[1] * 0.55f) * sky_gain,
+                                   (sky[2] * 0.45f + stage_lighting.sun_diffuse_linear[2] * 0.55f) * sky_gain,
+                                   parked ? 1.0f : 0.0f};
+                rp.sky_ground = {gnd[0] * 0.75f, gnd[1] * 0.75f, gnd[2] * 0.75f, 1.20f};
+                rp.local_light_count = (std::min)(stage_lighting.local_light_count, 4u);
+                for (uint32_t li = 0; li < rp.local_light_count; ++li)
+                {
+                    const auto& sl = stage_lighting.local_lights[li];
+                    rp.local_lights[li].pos_range = {sl.world_pos[0], sl.world_pos[1], sl.world_pos[2], sl.range};
+                    rp.local_lights[li].color_type = {sl.diffuse_linear[0] * 2.6f, sl.diffuse_linear[1] * 2.6f, sl.diffuse_linear[2] * 2.6f, float(sl.type)};
+                    rp.local_lights[li].dir_atten = {sl.world_dir[0], sl.world_dir[1], sl.world_dir[2], sl.attenuation[0]};
+                    rp.local_lights[li].atten_extra = {sl.attenuation[1], sl.attenuation[2], sl.weight, 0.0f};
+                }
+            }
+            else
+            {
+                auto kl = depth_image->second.key_light;
+                if (kl[3] <= 0.f && last_course_key_light[3] > 0.f) kl = last_course_key_light;
+                float wx = kl[0] * inv[0] + kl[1] * inv[4] + kl[2] * inv[8];
+                float wy = kl[0] * inv[1] + kl[1] * inv[5] + kl[2] * inv[9];
+                float wz = kl[0] * inv[2] + kl[1] * inv[6] + kl[2] * inv[10];
+                const float wlen = std::sqrt(wx * wx + wy * wy + wz * wz);
+                if (wlen > 1e-5f) { wx /= wlen; wy /= wlen; wz /= wlen; }
+                else { wx = 0.25f; wy = 0.90f; wz = 0.35f; }
+                const auto& sr = depth_image->second.sun_radiance;
+                rp.sun_dir_strength = {wx, wy, wz, kl[3] > 0.f ? kl[3] : 0.75f};
+                rp.sun_color_shadow = {sr[0] * 2.2f, sr[1] * 2.2f, sr[2] * 2.2f, kl[3]};
+                rp.sky_zenith = {0.20f, 0.28f, 0.42f, 1.0f};
+                rp.sky_horizon = {0.32f, 0.36f, 0.42f, 0.0f};
+                rp.sky_sun_side = {0.42f, 0.38f, 0.34f, parked ? 1.0f : 0.0f};
+                rp.sky_ground = {0.08f, 0.08f, 0.09f, 1.20f};
+            }
+            if (headlights_ready && frame_headlights.active && frame_headlights.count > 0u)
+            {
+                rp.headlight_count = (std::min)(frame_headlights.count, 6u);
+                for (uint32_t hi = 0; hi < rp.headlight_count; ++hi)
+                {
+                    const auto& l = frame_headlights.lamps[hi];
+                    const float px = l.eye[0] * inv[0] + l.eye[1] * inv[4] + l.eye[2] * inv[8] + inv[12];
+                    const float py = l.eye[0] * inv[1] + l.eye[1] * inv[5] + l.eye[2] * inv[9] + inv[13];
+                    const float pz = l.eye[0] * inv[2] + l.eye[1] * inv[6] + l.eye[2] * inv[10] + inv[14];
+                    float fx = l.forward[0] * inv[0] + l.forward[1] * inv[4] + l.forward[2] * inv[8];
+                    float fy = l.forward[0] * inv[1] + l.forward[1] * inv[5] + l.forward[2] * inv[9];
+                    float fz = l.forward[0] * inv[2] + l.forward[1] * inv[6] + l.forward[2] * inv[10];
+                    const float fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+                    if (fl > 1e-5f) { fx /= fl; fy /= fl; fz /= fl; }
+                    float rx = l.right[0] * inv[0] + l.right[1] * inv[4] + l.right[2] * inv[8];
+                    float ry = l.right[0] * inv[1] + l.right[1] * inv[5] + l.right[2] * inv[9];
+                    float rz = l.right[0] * inv[2] + l.right[1] * inv[6] + l.right[2] * inv[10];
+                    const float rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+                    if (rl > 1e-5f) { rx /= rl; ry /= rl; rz /= rl; }
+                    rp.headlights[hi].pos_half_sep = {px, py, pz, l.half_sep};
+                    rp.headlights[hi].fwd_intensity = {fx, fy, fz, l.intensity * frame_headlights.beam_scale};
+                    rp.headlights[hi].right_pad = {rx, ry, rz, 0.0f};
+                }
+            }
+            const bool pbr_spec_valid_rt = use_pbr && pbr_spec_target && pbr_spec_source == source &&
+                pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
+            const uint32_t cur_scene = stage_lighting.valid ? stage_lighting.scene_id : 0u;
+            const uint32_t cur_course = stage_lighting.valid ? stage_lighting.course_id : 0u;
+            const bool cache_reset = (cur_scene != rtgi_last_scene_id || cur_course != rtgi_last_course_id || camera_cut);
+            rtgi_last_scene_id = cur_scene;
+            rtgi_last_course_id = cur_course;
+            rp.frame_index = uint32_t(guest_frame);
+            rp.history_valid = rtgi_history_valid;
+            rp.pbr_spec_valid = pbr_spec_valid_rt;
+            rp.reset_radiance_cache = cache_reset;
+
+            const bool ssr_surface_valid_rt = use_pbr && ssr_surface_target && ssr_surface_source == source &&
+                ssr_surface_depth == depth_image->second.texture && ssr_surface_width == src_w && ssr_surface_height == src_h;
+            auto* const vel_tex = has_scene_velocity ? scene_velocity : race_velocity.output;
+            const sgt::host::RtDynamicMesh* dyn_mesh =
+                (rt_dynamic_target == source && !rt_dynamic_mesh.indices.empty()) ? &rt_dynamic_mesh : nullptr;
+            rtgi_output = rtgi->render(draw_commands(),
+                                       input,
+                                       ao_geometry.output,
+                                       rtgi_history_valid ? old_ao_geometry.output : nullptr,
+                                       vel_tex,
+                                       pbr_spec_valid_rt ? pbr_spec_target : nullptr,
+                                       ssr_surface_valid_rt ? ssr_surface_target : nullptr,
+                                       ao_w, ao_h,
+                                       rp,
+                                       dyn_mesh);
+            rtgi_refl_output = rtgi->reflection_output();
+            mark_pass("03b_rtgi_path_trace");
+        }
         if (ao && !cortao_output && (filter == &contact_apply || filter == &ao_apply))
         {
             if (!cortao || cortao->width() != ao_w || cortao->height() != ao_h)
@@ -4852,7 +5255,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 }
             }
         }
-        if (filter == &ssr_apply)
+        if (filter == &ssr_apply && !(rtgi_refl_output && ssr_pbr_ready))
         {
             sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp = prof_mark;
             auto* ssr_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
@@ -5130,7 +5533,8 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {ssr_pbr_ready ? pbr_spec_target : scene, point_sampler()},
                 {ssr_pbr_ready ? ssr_surface_target : scene, point_sampler()},
                 {resolve_baseline && race_baseline ? race_baseline : scene, point_sampler()},
-                {ao_geometry.output ? ao_geometry.output : scene, point_sampler()}};
+                {ao_geometry.output ? ao_geometry.output : scene, point_sampler()},
+                {rtgi_refl_output ? rtgi_refl_output : scene, screen_sampler}};
             SDL_BindGPUFragmentSamplers(pass, 0, inputs, samplers);
         }
         else if (filter == &shafts_trace)
@@ -5174,11 +5578,12 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
                 pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
+            auto* const gi_tex = rtgi_output ? rtgi_output : ssgi_temporal.output;
             const SDL_GPUTextureSamplerBinding composite[]{
                 {scene, point_sampler()}, {cortao_output ? cortao_output : ao_geometry.output, screen_sampler},
                 {depth_image->second.texture, point_sampler()}, {ao_geometry.output, screen_sampler},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
-                {fuse_ao_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler}};
+                {(fuse_ao_ssgi && gi_tex) ? gi_tex : ao_geometry.output, screen_sampler}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
         else if (filter == &ssgi_trace)
@@ -5208,8 +5613,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const bool pbr_spec_valid = use_pbr && pbr_spec_target && pbr_spec_source == source &&
                 pbr_spec_depth == depth_image->second.texture && pbr_spec_width == src_w && pbr_spec_height == src_h;
+            auto* const gi_tex = rtgi_output ? rtgi_output : ssgi_temporal.output;
             const SDL_GPUTextureSamplerBinding composite[]{
-                {scene, point_sampler()}, {ssgi_temporal.output, point_sampler()},
+                {scene, point_sampler()}, {gi_tex ? gi_tex : ao_geometry.output, point_sampler()},
                 {depth_image->second.texture, point_sampler()}, {ao_geometry.output, point_sampler()},
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
                 {pre_ao_scene, point_sampler()}};
@@ -5259,7 +5665,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 {pbr_spec_valid ? pbr_spec_target : ao_geometry.output, point_sampler()},
                 {point_tex, cmp_smp},
                 {fuse_contact_ao && cortao_output ? cortao_output : ao_geometry.output, screen_sampler},
-                {fuse_contact_ssgi ? ssgi_temporal.output : ao_geometry.output, screen_sampler},
+                {(fuse_contact_ssgi && (rtgi_output || (!rtgi_active && ssgi_temporal.output)))
+                    ? (rtgi_output ? rtgi_output : ssgi_temporal.output)
+                    : ao_geometry.output, screen_sampler},
                 {ssr_surface_valid ? ssr_surface_target : ao_geometry.output, point_sampler()}};
             SDL_BindGPUFragmentSamplers(pass, 0, composite, samplers);
         }
@@ -5333,6 +5741,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             }
             if (filter == &ao_apply)
             {
+                const bool gi_ready = (rtgi_output != nullptr) || (!rtgi_active && ssgi_temporal.output != nullptr);
                 sun[3] = float((ao_bent_normals ? 1 : 0) | (pbr_spec_valid ? 2 : 0));
                 const std::array<float, 4> constants[]{
                     {ao_intensity, float(ao_w), float(ao_h), float(w) / float(ao_w)},
@@ -5341,16 +5750,17 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect,
-                    {fuse_ao_ssgi ? 1.15f : 0.f, 0.f, 0.f, 0.f}};
+                    {(fuse_ao_ssgi && gi_ready) ? (rtgi_output ? 1.55f : 1.15f) : 0.f, rtgi_output ? 1.f : 0.f, 0.f, 0.f}};
                 SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
             }
             else
             {
-                sun[3] = pbr_spec_valid ? 1.f : 0.f;
+                const bool gi_ready = (rtgi_output != nullptr) || (!rtgi_active && ssgi_temporal.output != nullptr);
+                sun[3] = float((pbr_spec_valid ? 1 : 0) | (rtgi_output ? 2 : 0));
                 const std::array<float, 4> constants[]{
                     depth_image->second.projection,
                     focal,
-                    {float(ao_w), float(ao_h), float(w) / float(ao_w), 1.15f},
+                    {float(ao_w), float(ao_h), float(w) / float(ao_w), gi_ready ? (rtgi_output ? 1.55f : 1.15f) : 0.f},
                     {r_axis[1], u_axis[1], f_axis[1], sun_share},
                     sun,
                     mirror_rect};
@@ -5495,9 +5905,11 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 frame_shadows.point_color,
                 frame_shadows.point_atten,
                 frame_shadows.point_proj,
-                {fuse_contact_ao ? ao_intensity : 0.f, fuse_contact_ssgi ? 1.15f : 0.f, ao_bent_normals ? 1.f : 0.f, ao_sun_share},
+                {fuse_contact_ao ? ao_intensity : 0.f,
+                 (fuse_contact_ssgi && (rtgi_output || (!rtgi_active && ssgi_temporal.output))) ? (rtgi_output ? 1.55f : 1.15f) : 0.f,
+                 ao_bent_normals ? 1.f : 0.f, ao_sun_share},
                 {r_axis[1], u_axis[1], f_axis[1], ao_sun_share},
-                {ao_sun[0] * sx, ao_sun[1] * sy, ao_sun[2] * sz, 0.f}};
+                {ao_sun[0] * sx, ao_sun[1] * sy, ao_sun[2] * sz, rtgi_output ? 1.f : 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
         }
         else if (filter == &ssr_apply)
@@ -5505,14 +5917,15 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const auto& m = current_camera.projection;
             const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + vp_ndc_x, m[9] / m[11] + vp_ndc_y};
             const unsigned ssr_flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
-                                       (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u);
+                                       (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u) |
+                                       (rtgi_refl_output ? 16u : 0u);
             const std::array<float, 4> constants[]{
                 depth_image->second.projection,
                 focal,
                 {std::copysign(1.f, m[0]), std::copysign(1.f, m[5]), std::copysign(1.f, m[11]), float(ssr_flags)},
                 {float(width), float(height), 1.f / float(width), 1.f / float(height)},
                 frame_mirror_rect,
-                {float(guest_frame % 65536), 0, 0, 0}};
+                {float(guest_frame % 65536), 1.f / float((std::max)(ao_w, 1u)), 1.f / float((std::max)(ao_h, 1u)), 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));
         }
         else if (filter == &ao_geometry)

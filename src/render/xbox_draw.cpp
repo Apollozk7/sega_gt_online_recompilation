@@ -344,7 +344,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     // with alpha-test ref=1; when depth-based graphics upgrades are enabled, keep
     // translucent particles depth-tested without writing billboard quads into
     // depth_target so CORTAO, shadows, SSGI, and SSR never treat smoke as solid discs.
-    const bool clean_particle_depth = use_shadows || use_gtao || use_ssgi || use_ssr ||
+    const bool clean_particle_depth = use_shadows || use_gtao || use_ssgi || use_rtgi || use_ssr ||
         use_pbr || use_motion_blur || use_shafts;
     if (paint || count_visibility || (clean_particle_depth && translucent_particle))
         draw_depth.enable_depth_write = false;
@@ -363,10 +363,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     const bool hud_overlay_pass = (draw_mode >= 0xe && draw_mode <= 0x12) || draw_mode == 0x15;
     const bool showroom_scene = scene_id < 3u;
     const bool showroom_floor_mask_pass = fixed && depth_target && !mirror_active && !count_visibility &&
-        (use_shadows || use_gtao || use_ssgi || use_ssr) && showroom_scene &&
+        (use_shadows || use_gtao || use_ssgi || use_rtgi || use_ssr) && showroom_scene &&
         draw_mode == 0x13 && !cpu.rd8(0x4bba14) && !draw_depth.enable_depth_test;
     const bool showroom_floor_tile_pass = fixed && depth_target && !mirror_active && !count_visibility &&
-        (use_shadows || use_gtao || use_ssgi || use_ssr) && showroom_scene &&
+        (use_shadows || use_gtao || use_ssgi || use_rtgi || use_ssr) && showroom_scene &&
         draw_mode == 0x14 && !cpu.rd8(0x4bba14) && !draw_depth.enable_depth_test && !indexed_car && !points;
     const bool showroom_floor_pass = showroom_floor_mask_pass || showroom_floor_tile_pass;
     if (showroom_floor_mask_pass)
@@ -1071,6 +1071,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         if (use_indexed)
                         {
                             const uint16_t i_first = src_idx[0], i_mid = src_idx[idx_count / 2], i_last = src_idx[idx_count - 1];
+                            entry.rt_positions.clear();
+                            entry.rt_positions.reserve(highest - lowest + 1u);
                             for (unsigned vi = lowest; vi <= highest; ++vi)
                             {
                                 fetch_array_vertex_into(cpu, vi, v);
@@ -1079,12 +1081,15 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                                 if (vi == i_last) pos_last = v[0];
                                 if (vi != lowest && v[0] != pos_first) pos_varies = true;
                                 update_bounds(v);
+                                entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
                                 write_packed(v);
                             }
                             fetch_array_vertex_into(cpu, i_last, v);
                         }
                         else
                         {
+                            entry.rt_positions.clear();
+                            entry.rt_positions.reserve(idx_count);
                             for (unsigned i = 0; i < idx_count; ++i)
                             {
                                 fetch_array_vertex_into(cpu, deferred_indexed ? src_idx[i] : (lowest + i), v);
@@ -1093,6 +1098,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                                 if (i == idx_count - 1) pos_last = v[0];
                                 if (i != 0 && v[0] != pos_first) pos_varies = true;
                                 update_bounds(v);
+                                entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
                                 write_packed(v);
                             }
                         }
@@ -1105,6 +1111,64 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                             for (unsigned i = 0; i < idx_count; ++i) rebased[i] = uint16_t(src_idx[i] - lowest);
                             upload_static_buffer(static_ib, ib_first * 2, rebased.data(), ib_words * 2);
                             static_ib_cursor += ib_words;
+                        }
+                        // Build local-space triangle list once for dynamic RTGI BLAS.
+                        entry.rt_indices.clear();
+                        if (pos_w_one && idx_count >= 3)
+                        {
+                            auto idx_at = [&](unsigned k) -> uint32_t {
+                                return use_indexed ? uint32_t(src_idx[k] - lowest) : k;
+                            };
+                            if (primitive == 5) // TRIANGLELIST
+                            {
+                                const unsigned tris = idx_count / 3u;
+                                entry.rt_indices.reserve(tris * 3u);
+                                for (unsigned t = 0; t < tris; ++t)
+                                {
+                                    uint32_t i0 = idx_at(t * 3u), i1 = idx_at(t * 3u + 1u), i2 = idx_at(t * 3u + 2u);
+                                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                                    entry.rt_indices.push_back(i0);
+                                    entry.rt_indices.push_back(i1);
+                                    entry.rt_indices.push_back(i2);
+                                }
+                            }
+                            else if (primitive == 6) // TRIANGLESTRIP
+                            {
+                                entry.rt_indices.reserve((idx_count - 2u) * 3u);
+                                for (unsigned t = 0; t + 2u < idx_count; ++t)
+                                {
+                                    uint32_t i0 = idx_at(t), i1 = idx_at(t + 1u), i2 = idx_at(t + 2u);
+                                    if (t & 1u) std::swap(i0, i1);
+                                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                                    entry.rt_indices.push_back(i0);
+                                    entry.rt_indices.push_back(i1);
+                                    entry.rt_indices.push_back(i2);
+                                }
+                            }
+                            else if (primitive == 7) // TRIANGLEFAN
+                            {
+                                entry.rt_indices.reserve((idx_count - 2u) * 3u);
+                                const uint32_t i0 = idx_at(0);
+                                for (unsigned t = 0; t + 2u < idx_count; ++t)
+                                {
+                                    uint32_t i1 = idx_at(t + 1u), i2 = idx_at(t + 2u);
+                                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                                    entry.rt_indices.push_back(i0);
+                                    entry.rt_indices.push_back(i1);
+                                    entry.rt_indices.push_back(i2);
+                                }
+                            }
+                            else if (primitive == 8 && idx_count >= 4) // QUADS
+                            {
+                                const unsigned quads = idx_count / 4u;
+                                entry.rt_indices.reserve(quads * 6u);
+                                for (unsigned q = 0; q < quads; ++q)
+                                {
+                                    uint32_t i0 = idx_at(q * 4u), i1 = idx_at(q * 4u + 1u), i2 = idx_at(q * 4u + 2u), i3 = idx_at(q * 4u + 3u);
+                                    entry.rt_indices.push_back(i0); entry.rt_indices.push_back(i1); entry.rt_indices.push_back(i2);
+                                    entry.rt_indices.push_back(i0); entry.rt_indices.push_back(i2); entry.rt_indices.push_back(i3);
+                                }
+                            }
                         }
                         static_expanded_cursor = aligned_cursor + vb_bytes;
 
@@ -1631,7 +1695,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         current_viewport_offset = viewport_offset;
         current_size_scale = {constants.size_scale[0], constants.size_scale[1]};
     }
-    if (full_3d && (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_ssr || interp_recording_active()))
+    if (full_3d && (use_motion_blur || (use_mirror && temporal_provider != "off") || use_gtao || use_ssgi || use_rtgi || use_ssr || interp_recording_active()))
     {
         const auto uv_rows_from_comp = [](const std::array<float, 16>& comp_t,
                                           const std::array<float, 4>& vp_off,
@@ -2578,7 +2642,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
          scene_depths.find(pbr_spec_source) != scene_depths.end()) ||
         (ssr_surface_source && ssr_surface_source != color_target && ssr_surface_depth == depth_target &&
          scene_depths.find(ssr_surface_source) != scene_depths.end());
-    const bool need_pbr_aux = use_gtao || use_ssgi || use_ssr || use_shadows;
+    const bool need_pbr_aux = use_gtao || use_ssgi || use_rtgi || use_ssr || use_shadows;
     const bool capture_pbr_spec = need_pbr_aux && use_pbr && fixed && !hud_overlay_pass && (texture_table || reflection_table) &&
         !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass) && (mask & 7) == 7 && !mirror_active &&
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
@@ -4270,6 +4334,233 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
         }
     }
+    if (use_rtgi && fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active && !count_visibility &&
+        !points && !projected_texture && !preview && !translucent_particle && !active_split_vp && current_camera.valid &&
+        !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
+        (!blend.enable_blend || alpha_test) && count >= 3)
+    {
+        const uint32_t scene_id = cpu.rd32(0x51fc60);
+        const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
+        const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
+            course_shadow_cache.has_baked_material(indexed_material);
+        if (!is_sky && !baked_static_course)
+        {
+            if (rt_dynamic_target != color_target)
+            {
+                rt_dynamic_mesh.positions.clear();
+                rt_dynamic_mesh.indices.clear();
+                rt_dynamic_mesh.tri_attrs.clear();
+                rt_dynamic_target = color_target;
+            }
+            const auto& mv = model_view[0];
+            using namespace DirectX;
+            XMFLOAT4X4 mv_t(mv.data()), inv_v(current_inv_view.data());
+            const auto world_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v);
+            if (!XMMatrixIsNaN(world_m) && !XMMatrixIsInfinite(world_m))
+            {
+                XMFLOAT4X4 wm{};
+                XMStoreFloat4x4(&wm, world_m);
+                const float* w = &wm._11;
+
+                // Resolve linear surface albedo + emissive from D3DMATERIAL8 and bound base texture average.
+                auto srgb_lin = [](float c) -> float {
+                    c = std::clamp(c, 0.0f, 1.0f);
+                    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                };
+                float alb_r = 0.45f, alb_g = 0.45f, alb_b = 0.45f, em_boost = 0.0f;
+                bool has_mat = false;
+                if (indexed_material >= 0x10000u && indexed_material < 0xf0000000u)
+                {
+                    bool mat_ok = true;
+                    if (indexed_material >= 0x80000000u && indexed_material < 0x84000000u && guest_memory)
+                    {
+                        uint32_t checked = 0;
+                        mat_ok = guest_memory->try_dma_address(indexed_material - 0x80000000u, 0x64u, checked);
+                    }
+                    if (mat_ok)
+                    {
+                        const float dr = cpu.rdf32(indexed_material + 0x34u);
+                        const float dg = cpu.rdf32(indexed_material + 0x38u);
+                        const float db = cpu.rdf32(indexed_material + 0x3cu);
+                        if (std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db) &&
+                            (dr > 0.01f || dg > 0.01f || db > 0.01f))
+                        {
+                            alb_r = srgb_lin(dr);
+                            alb_g = srgb_lin(dg);
+                            alb_b = srgb_lin(db);
+                            has_mat = true;
+                        }
+                        const float er = cpu.rdf32(indexed_material + 0x54u);
+                        const float eg = cpu.rdf32(indexed_material + 0x58u);
+                        const float eb = cpu.rdf32(indexed_material + 0x5cu);
+                        if (std::isfinite(er) && std::isfinite(eg) && std::isfinite(eb))
+                            em_boost = std::clamp((std::max)({er, eg, eb}) * 0.5f, 0.0f, 1.0f);
+                    }
+                }
+                const bool slot0_is_2d = !material.diffuse && !material.projector_only &&
+                    !(material.reflections && !material.planar_reflections && first_reflection == 0);
+                if (slot0_is_2d && bindings[0].texture)
+                {
+                    if (auto it = texture_avg_albedo.find(bindings[0].texture); it != texture_avg_albedo.end())
+                    {
+                        if (has_mat)
+                        {
+                            alb_r *= it->second[0];
+                            alb_g *= it->second[1];
+                            alb_b *= it->second[2];
+                        }
+                        else
+                        {
+                            alb_r = it->second[0];
+                            alb_g = it->second[1];
+                            alb_b = it->second[2];
+                            has_mat = true;
+                        }
+                    }
+                }
+                if (!has_mat && emissive_only_material) em_boost = 0.65f;
+                const uint32_t packed_albedo =
+                    uint32_t(std::clamp(alb_r, 0.02f, 0.95f) * 255.0f + 0.5f) |
+                    (uint32_t(std::clamp(alb_g, 0.02f, 0.95f) * 255.0f + 0.5f) << 8u) |
+                    (uint32_t(std::clamp(alb_b, 0.02f, 0.95f) * 255.0f + 0.5f) << 16u) |
+                    (uint32_t(std::clamp(em_boost, 0.0f, 1.0f) * 255.0f + 0.5f) << 24u);
+
+                auto append_indexed_mesh = [&](const std::array<float, 3>* pos_ptr, size_t pos_count,
+                                               const uint32_t* idx_ptr, size_t idx_count)
+                {
+                    const size_t tri_count = idx_count / 3u;
+                    if (!pos_count || !tri_count) return;
+                    if (rt_dynamic_mesh.positions.size() + pos_count > 131072u) return;
+                    if (rt_dynamic_mesh.tri_attrs.size() + tri_count > 98304u) return;
+                    const uint32_t base_v = uint32_t(rt_dynamic_mesh.positions.size());
+                    rt_dynamic_mesh.positions.resize(base_v + pos_count);
+                    for (size_t i = 0; i < pos_count; ++i)
+                    {
+                        const float lx = pos_ptr[i][0], ly = pos_ptr[i][1], lz = pos_ptr[i][2];
+                        rt_dynamic_mesh.positions[base_v + i] = {
+                            lx * w[0] + ly * w[4] + lz * w[8] + w[12],
+                            lx * w[1] + ly * w[5] + lz * w[9] + w[13],
+                            lx * w[2] + ly * w[6] + lz * w[10] + w[14]};
+                    }
+                    rt_dynamic_mesh.indices.reserve(rt_dynamic_mesh.indices.size() + tri_count * 3u);
+                    rt_dynamic_mesh.tri_attrs.reserve(rt_dynamic_mesh.tri_attrs.size() + tri_count);
+                    for (size_t t = 0; t < tri_count; ++t)
+                    {
+                        const uint32_t i0 = idx_ptr[t * 3u], i1 = idx_ptr[t * 3u + 1u], i2 = idx_ptr[t * 3u + 2u];
+                        if (i0 >= pos_count || i1 >= pos_count || i2 >= pos_count) continue;
+                        const auto& p0 = rt_dynamic_mesh.positions[base_v + i0];
+                        const auto& p1 = rt_dynamic_mesh.positions[base_v + i1];
+                        const auto& p2 = rt_dynamic_mesh.positions[base_v + i2];
+                        const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+                        const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                        float nx = e1y * e2z - e1z * e2y;
+                        float ny = e1z * e2x - e1x * e2z;
+                        float nz = e1x * e2y - e1y * e2x;
+                        const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        if (!(nlen > 1e-6f)) continue;
+                        const float inv_n = 1.0f / nlen;
+                        rt_dynamic_mesh.indices.push_back(base_v + i0);
+                        rt_dynamic_mesh.indices.push_back(base_v + i1);
+                        rt_dynamic_mesh.indices.push_back(base_v + i2);
+                        rt_dynamic_mesh.tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
+                    }
+                };
+
+                if (static_expanded_entry && !static_expanded_entry->rt_positions.empty() && !static_expanded_entry->rt_indices.empty())
+                {
+                    append_indexed_mesh(static_expanded_entry->rt_positions.data(), static_expanded_entry->rt_positions.size(),
+                                        static_expanded_entry->rt_indices.data(), static_expanded_entry->rt_indices.size());
+                }
+                else if (direct && direct->rt_positions && direct->rt_indices &&
+                         !direct->rt_positions->empty() && !direct->rt_indices->empty())
+                {
+                    append_indexed_mesh(direct->rt_positions->data(), direct->rt_positions->size(),
+                                        direct->rt_indices->data(), direct->rt_indices->size());
+                }
+                else
+                {
+                    // Dynamic uncached draw (e.g. deforming or non-static car/showroom buffers).
+                    auto emit_raw = [&](auto get_pos, size_t vcount)
+                    {
+                        if (vcount < 3) return;
+                        if (rt_dynamic_mesh.positions.size() + vcount > 131072u) return;
+                        const uint32_t base_v = uint32_t(rt_dynamic_mesh.positions.size());
+                        rt_dynamic_mesh.positions.resize(base_v + vcount);
+                        for (size_t i = 0; i < vcount; ++i)
+                        {
+                            const auto p = get_pos(i);
+                            rt_dynamic_mesh.positions[base_v + i] = {
+                                p[0] * w[0] + p[1] * w[4] + p[2] * w[8] + w[12],
+                                p[0] * w[1] + p[1] * w[5] + p[2] * w[9] + w[13],
+                                p[0] * w[2] + p[1] * w[6] + p[2] * w[10] + w[14]};
+                        }
+                        auto push_tri = [&](uint32_t a, uint32_t b, uint32_t c)
+                        {
+                            if (a >= vcount || b >= vcount || c >= vcount || a == b || b == c || a == c) return;
+                            if (rt_dynamic_mesh.tri_attrs.size() >= 98304u) return;
+                            const auto& p0 = rt_dynamic_mesh.positions[base_v + a];
+                            const auto& p1 = rt_dynamic_mesh.positions[base_v + b];
+                            const auto& p2 = rt_dynamic_mesh.positions[base_v + c];
+                            const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+                            const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                            float nx = e1y * e2z - e1z * e2y;
+                            float ny = e1z * e2x - e1x * e2z;
+                            float nz = e1x * e2y - e1y * e2x;
+                            const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (!(nlen > 1e-6f)) return;
+                            const float inv_n = 1.0f / nlen;
+                            rt_dynamic_mesh.indices.push_back(base_v + a);
+                            rt_dynamic_mesh.indices.push_back(base_v + b);
+                            rt_dynamic_mesh.indices.push_back(base_v + c);
+                            rt_dynamic_mesh.tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
+                        };
+                        if (indexed_strip && strip_indices.size() >= 3)
+                        {
+                            for (size_t t = 0; t + 2 < strip_indices.size(); ++t)
+                            {
+                                uint32_t i0 = strip_indices[t], i1 = strip_indices[t + 1], i2 = strip_indices[t + 2];
+                                if (t & 1u) std::swap(i0, i1);
+                                push_tri(i0, i1, i2);
+                            }
+                        }
+                        else if (strip)
+                        {
+                            for (size_t t = 0; t + 2 < vcount; ++t)
+                            {
+                                uint32_t i0 = uint32_t(t), i1 = uint32_t(t + 1), i2 = uint32_t(t + 2);
+                                if (t & 1u) std::swap(i0, i1);
+                                push_tri(i0, i1, i2);
+                            }
+                        }
+                        else if (primitive == 5)
+                        {
+                            for (size_t t = 0; t + 2 < vcount; t += 3)
+                                push_tri(uint32_t(t), uint32_t(t + 1), uint32_t(t + 2));
+                        }
+                        else if (primitive == 7)
+                        {
+                            for (size_t t = 1; t + 1 < vcount; ++t)
+                                push_tri(0u, uint32_t(t), uint32_t(t + 1));
+                        }
+                        else if (primitive == 8)
+                        {
+                            for (size_t t = 0; t + 3 < vcount; t += 4)
+                            {
+                                push_tri(uint32_t(t), uint32_t(t + 1), uint32_t(t + 2));
+                                push_tri(uint32_t(t), uint32_t(t + 2), uint32_t(t + 3));
+                            }
+                        }
+                    };
+                    if (packed_normal && !normal_vertices.empty())
+                        emit_raw([&](size_t i) { return normal_vertices[i].position; }, normal_vertices.size());
+                    else if (packed_color && !color_vertices.empty())
+                        emit_raw([&](size_t i) { return color_vertices[i].position; }, color_vertices.size());
+                    else if (!vertices.empty())
+                        emit_raw([&](size_t i) { return std::array<float, 3>{vertices[i][0][0], vertices[i][0][1], vertices[i][0][2]}; }, vertices.size());
+                }
+            }
+        }
+    }
     if (check_mirror && !verified_mirror_pixels && mirror_cleared_surface == color_target &&
         !count_visibility && SDL_RectsEqual(&surface_clip, &mirror_view))
     {
@@ -4638,7 +4929,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         cached_color_target_scene = want_scene;
     }
     if (!cached_color_target_depth_ready &&
-        ((use_mirror && temporal_provider != "off") || use_motion_blur || use_dof || use_exposure || use_shafts || use_shadows || use_ssgi || use_gtao || use_ssr || use_pbr || use_modern_headlights() || check_geometry || showroom_ao_probe || garage_capture) &&
+        ((use_mirror && temporal_provider != "off") || use_motion_blur || use_dof || use_exposure || use_shafts || use_shadows || use_ssgi || use_rtgi || use_gtao || use_ssr || use_pbr || use_modern_headlights() || check_geometry || showroom_ao_probe || garage_capture) &&
         fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480)
     {
@@ -4647,7 +4938,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         {
             const auto scene = cpu.rd32(0x51fc60);
             const bool race = is_course_scene(scene) && course_renderer_entered && !cpu.rd32(0x4e42f4);
-            const bool parked_car = scene < 3u && ((use_mirror && temporal_provider != "off") || use_dof || use_shadows || use_ssgi || use_gtao || use_ssr || showroom_ao_probe || garage_capture) &&
+            const bool parked_car = scene < 3u && ((use_mirror && temporal_provider != "off") || use_dof || use_shadows || use_ssgi || use_rtgi || use_gtao || use_ssr || showroom_ao_probe || garage_capture) &&
                 indexed_car && original_material && lighting;
             // D3DDevice_GetTransform(1) reads the SDK projection after 0x16f650
             // has applied the Xbox Z convention. Keep it paired with this image.
@@ -4680,7 +4971,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 image = scene_depths.emplace(color_target, SceneDepth{depth_target, clip_z_w, parked_car}).first;
             }
         }
-        if ((use_shadows || use_shafts || use_pbr || use_gtao || use_ssgi) && image != scene_depths.end() &&
+        if ((use_shadows || use_shafts || use_pbr || use_gtao || use_ssgi || use_rtgi) && image != scene_depths.end() &&
             image->second.texture == depth_target && !image->second.key_light[3])
         {
             // Prefer authoritative un-premultiplied stage lighting (0x447eac / 0x523960 / device+0x7ac)
@@ -4722,7 +5013,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
             }
         }
-        if (image != scene_depths.end() && (!(use_shadows || use_shafts || use_pbr || use_gtao || use_ssgi) || image->second.key_light[3]))
+        if (image != scene_depths.end() && (!(use_shadows || use_shafts || use_pbr || use_gtao || use_ssgi || use_rtgi) || image->second.key_light[3]))
             cached_color_target_depth_ready = true;
     }
     ++*bound_color_revision;

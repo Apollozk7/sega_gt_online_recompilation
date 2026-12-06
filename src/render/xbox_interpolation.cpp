@@ -1169,6 +1169,12 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             }
             g.use_ssr = sgt::host::renderer_ssr(g.renderer);
             g.use_ssgi = sgt::host::renderer_ssgi(g.renderer);
+            {
+                bool rtgi_on = sgt::host::renderer_path_traced_gi(g.renderer);
+                if (const char* env_rtgi = SDL_getenv("SGT_PATH_TRACED_GI"); env_rtgi && *env_rtgi)
+                    rtgi_on = env_rtgi[0] != '0';
+                g.use_rtgi = rtgi_on;
+            }
             g.use_shafts = sgt::host::renderer_volumetric_lighting(g.renderer);
             g.use_gtao = sgt::host::renderer_gtao(g.renderer);
             g.use_shadows = sgt::host::renderer_shadows(g.renderer);

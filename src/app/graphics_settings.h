@@ -125,6 +125,7 @@ struct GraphicsSettings
     bool shadows = true;
     bool ssr = true;
     bool ssgi = true;
+    bool path_traced_gi = false;
     bool volumetric_lighting = true;
     bool bloom = true;
     bool gran_turismo_7_tonemapping = true;
@@ -165,6 +166,7 @@ bool renderer_hd_textures(SDL_Renderer*);
 bool renderer_shadows(SDL_Renderer*);
 bool renderer_ssr(SDL_Renderer*);
 bool renderer_ssgi(SDL_Renderer*);
+bool renderer_path_traced_gi(SDL_Renderer*);
 bool renderer_volumetric_lighting(SDL_Renderer*);
 bool renderer_bloom(SDL_Renderer*);
 bool renderer_gt7_tonemapping(SDL_Renderer*);
