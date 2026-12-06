@@ -216,6 +216,8 @@ XboxQol::XboxQol(SDL_Renderer* renderer, bool automated)
         settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
         settings.random_starter_car = host::renderer_random_starter_car(renderer);
         settings.starting_cash = host::renderer_starting_cash(renderer);
+        settings.career_grid_size = host::renderer_career_grid_size(renderer);
+        settings.career_prize_multiplier = host::renderer_career_prize_multiplier(renderer);
         settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
     }
 }
@@ -255,6 +257,8 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
         settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
         settings.random_starter_car = host::renderer_random_starter_car(renderer);
         settings.starting_cash = host::renderer_starting_cash(renderer);
+        settings.career_grid_size = host::renderer_career_grid_size(renderer);
+        settings.career_prize_multiplier = host::renderer_career_prize_multiplier(renderer);
         settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
         if (paint_studio)
         {
@@ -1047,6 +1051,10 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     if (c.eip == 0x1151b0 || c.eip == 0x116ba0 || c.eip == 0x117e66 || c.eip == 0x128e40)
     {
         observe_online_upgrade_parts(c, log);
+        if (c.eip == 0x128e40)
+        {
+            sync_career_prize_multiplier(c, log);
+        }
         return;
     }
 
@@ -1059,8 +1067,41 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         return;
     }
 
-    // 2d. Career Randomizer: sync car prices (0x42ede0) and prize cars (0x43adf4) on shop/garage/prize screens,
-    // and randomize Career Official/Event AI rivals right after 0x127f10 / 0x133c00 populate the grid.
+    // 2d. Career expanded grid size (0x128004 Official non-license; Event circuit races at the
+    // non-rival_mode==2 ijmp switch targets of 0x133c00), DirectSound voice pool cap (0x1563a0),
+    // and non-crowded car LOD budget widening (0x416ba) for >6-car Career grids.
+    if (c.eip == 0x416ba)
+    {
+        if (c.r[7] == 0u && (c.r[0] & 0xffu) == 0u && c.rd32(0x523274u) > 6u)
+        {
+            const uint32_t esp = c.r[4];
+            c.wr32(esp + 0x54u, 16u);
+            c.wr32(esp + 0x58u, 16u);
+            c.wr32(esp + 0x5cu, 16u);
+            c.wr32(esp + 0x60u, 16u);
+        }
+        return;
+    }
+    if (c.eip == 0x128004 || c.eip == 0x133dac || c.eip == 0x133dd6 || c.eip == 0x133e23 ||
+        c.eip == 0x133e35 || c.eip == 0x133e40 || c.eip == 0x133e4b)
+    {
+        sync_career_prize_multiplier(c, log);
+        apply_career_grid_size(c, log);
+        return;
+    }
+    if (c.eip == 0x1563a0)
+    {
+        cap_career_race_audio_voices(c, log);
+        return;
+    }
+    if (c.eip == 0x135230)
+    {
+        sync_career_prize_multiplier(c, log);
+        return;
+    }
+
+    // 2e. Career Randomizer: sync car prices (0x42ede0), prize cars (0x43adf4) and prize multiplier
+    // on shop/garage/prize screens, and randomize Career Official/Event AI rivals right after 0x127f10 / 0x133c00.
     if (c.eip == 0x136eab || c.eip == 0x137e18)
     {
         observe_career_rivals(c, log);
@@ -1069,25 +1110,33 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     if (c.eip == 0x112ee0 || c.eip == 0x1284f0 || c.eip == 0x1354a0)
     {
         sync_career_randomizer(c, log);
+        sync_career_prize_multiplier(c, log);
         return;
     }
     if (c.eip == 0x4bf80 || c.eip == 0x4c7c0 || c.eip == 0x4dd80 || c.eip == 0x50650 || c.eip == 0xc40f0)
     {
         sync_career_randomizer(c, log);
+        sync_career_prize_multiplier(c, log);
     }
 
-    // 3. Track recent driven car when starting a race (0x1252b0 phase 0).
+    // 3. Track recent driven car when starting a race (0x1252b0 phase 0) and reset cached expanded grid state.
     if (c.eip == 0x1252b0)
     {
         const uint32_t task = c.r[1];
-        if (c.rd32(task + 4u) == 0 && c.rd16(0x4e4488) > 0)
+        if (c.rd32(task + 4u) == 0)
         {
-            const uint16_t slot = c.rd16(0x4e448a);
-            if (slot < c.rd16(0x4e4488))
+            sync_career_prize_multiplier(c, log);
+            expanded_grid_course = UINT32_MAX;
+            expanded_grid_cars = 0;
+            if (c.rd16(0x4e4488) > 0)
             {
-                const uint16_t model = c.rd16(0x4e4712u + uint32_t(slot) * 0x2a0u);
-                std::lock_guard guard(lock);
-                if (settings.garage_sort) prefs.mark_recent(model);
+                const uint16_t slot = c.rd16(0x4e448a);
+                if (slot < c.rd16(0x4e4488))
+                {
+                    const uint16_t model = c.rd16(0x4e4712u + uint32_t(slot) * 0x2a0u);
+                    std::lock_guard guard(lock);
+                    if (settings.garage_sort) prefs.mark_recent(model);
+                }
             }
         }
         return;
@@ -2451,7 +2500,7 @@ void XboxQol::observe_career_rivals(Cpu& c, std::ostream& log)
     };
 
     // Standard multi-car Official or Event circuit race grid (DAT_00523338[1..N-1]).
-    if (human_cars == 1u && total_cars >= 2u && total_cars <= 6u)
+    if (human_cars == 1u && total_cars >= 2u && total_cars <= 16u)
     {
         std::set<uint16_t> used;
         log << "Randomized Career rivals (" << mode << ", event=" << event_id << "):";
@@ -2610,4 +2659,409 @@ void XboxQol::on_new_career_initialized(Cpu& c, const std::function<void(uint16_
     c.wr16(0x4e4488u, 1u); // car_count = 1
     log << "New Career random starter car (" << starter_mode << "): model " << model
         << ", paint " << paint << " (seed=" << (seed_text.empty() ? "random" : seed_text) << ").\n" << std::flush;
+}
+
+void XboxQol::sync_career_prize_multiplier(Cpu& c, std::ostream& log)
+{
+    std::string want_mult;
+    {
+        std::lock_guard guard(lock);
+        want_mult = settings.career_prize_multiplier;
+    }
+    if (want_mult == prize_multiplier_applied)
+    {
+        return;
+    }
+
+    auto parse_pct = [](const std::string& s) -> uint32_t
+    {
+        if (s == "1.5x") return 150u;
+        if (s == "2x") return 200u;
+        if (s == "2.5x") return 250u;
+        if (s == "3x") return 300u;
+        return 100u;
+    };
+    const uint32_t pct = parse_pct(want_mult);
+
+    // Back up columns 0..3 (1st..4th prize money) of Season 1 (0x43a068), Season 2 (0x43a1e8),
+    // and Event Races (0x43a368). Column 4 is the per-hit damage penalty and is never scaled.
+    if (!prize_tables_backed_up)
+    {
+        for (uint32_t r = 0; r < 19u; ++r)
+        {
+            for (uint32_t col = 0; col < 4u; ++col)
+            {
+                orig_s1_prizes[r * 4u + col] = c.rd32(0x43a068u + (r * 5u + col) * 4u);
+                orig_s2_prizes[r * 4u + col] = c.rd32(0x43a1e8u + (r * 5u + col) * 4u);
+            }
+        }
+        for (uint32_t ev = 0; ev < 16u; ++ev)
+        {
+            for (uint32_t col = 0; col < 4u; ++col)
+            {
+                for (uint32_t lic = 0; lic < 7u; ++lic)
+                {
+                    orig_event_prizes[(ev * 4u + col) * 7u + lic] = c.rd32(0x43a368u + ((ev * 5u + col) * 7u + lic) * 4u);
+                }
+            }
+        }
+        prize_tables_backed_up = true;
+    }
+
+    auto scale = [pct](uint32_t orig) -> uint32_t
+    {
+        return uint32_t((uint64_t(orig) * uint64_t(pct)) / 100ull);
+    };
+
+    for (uint32_t r = 0; r < 19u; ++r)
+    {
+        for (uint32_t col = 0; col < 4u; ++col)
+        {
+            c.wr32(0x43a068u + (r * 5u + col) * 4u, scale(orig_s1_prizes[r * 4u + col]));
+            c.wr32(0x43a1e8u + (r * 5u + col) * 4u, scale(orig_s2_prizes[r * 4u + col]));
+        }
+    }
+    for (uint32_t ev = 0; ev < 16u; ++ev)
+    {
+        for (uint32_t col = 0; col < 4u; ++col)
+        {
+            for (uint32_t lic = 0; lic < 7u; ++lic)
+            {
+                const uint32_t orig = orig_event_prizes[(ev * 4u + col) * 7u + lic];
+                c.wr32(0x43a368u + ((ev * 5u + col) * 7u + lic) * 4u, scale(orig));
+            }
+        }
+    }
+
+    prize_multiplier_applied = want_mult;
+    if (pct == 100u)
+    {
+        log << "Restored original Career race cash prizes (1x).\n" << std::flush;
+    }
+    else
+    {
+        log << "Applied Career race cash prize multiplier (" << want_mult << ").\n" << std::flush;
+    }
+}
+
+void XboxQol::apply_career_grid_size(Cpu& c, std::ostream& log)
+{
+    int want_grid = 6;
+    {
+        std::lock_guard guard(lock);
+        want_grid = settings.career_grid_size;
+    }
+    if (want_grid <= 6 || want_grid > 16)
+    {
+        return;
+    }
+    if (c.rd32(0x51fc60u) != 0u)
+    {
+        return;
+    }
+    const uint32_t current_cars = c.rd32(0x523274u);
+    if (current_cars < 2u)
+    {
+        return;
+    }
+
+    c.wr32(0x523274u, uint32_t(want_grid));
+    if (c.eip == 0x133dacu || c.eip == 0x133dd6u)
+    {
+        // Both Event Race cases still hold the clamped car count in edx right after the switch ijmp.
+        c.r[2] = uint32_t(want_grid);
+    }
+    log << "Expanded Career race grid to " << want_grid << " cars (course " << c.rd32(0x5235ccu)
+        << ", hook 0x" << std::hex << c.eip << std::dec << ").\n" << std::flush;
+}
+
+void XboxQol::cap_career_race_audio_voices(Cpu& c, std::ostream& log)
+{
+    const uint32_t requested = c.rd32(c.r[4] + 8u);
+    if (requested > 6u)
+    {
+        // Keep the stock 6-car voice pool (126 voices) so Xbox DirectSound never exceeds its 256-voice hardware cap.
+        // Online crowded races override param_2 to 1 inside 0x1563a0 anyway via 0x69c80; voice playback in 0x14e100
+        // already bounds-checks slot index < allocated voices.
+        c.wr32(c.r[4] + 8u, 6u);
+        log << "Capped Career race audio voice pools from " << requested << " to 6 for DirectSound stability.\n" << std::flush;
+    }
+}
+
+void XboxQol::prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, std::ostream& log)
+{
+    // Exact retail baked grid slot counts for all 48 courses (0x00410618 table in default.xbe).
+    static constexpr std::array<uint8_t, 48> k_baked_grid_slots = {
+        6, 6, 6, 6, 8, 8, 8, 8,
+        8, 8, 8, 8, 8, 16, 8, 8,
+        2, 2, 6, 16, 12, 8, 8, 8,
+        8, 8, 8, 8, 8, 8, 6, 8,
+        8, 12, 12, 1, 1, 1, 1, 1,
+        6, 6, 6, 6, 6, 6, 6, 6
+    };
+
+    // Hooked at 0x10d578 (return site of cross-page call 0x1062d0 inside 0x10d570, right before 0x10d4c0).
+    const uint32_t ai_obj = c.r[6];
+    if (!ai_obj || c.rd8(ai_obj + 0x2du) == 1u)
+    {
+        return;
+    }
+
+    const uint32_t course_id = c.rd32(0x5235ccu);
+    const uint32_t total_cars = c.rd32(0x523274u);
+    if (course_id >= 48u)
+    {
+        return;
+    }
+
+    if (!grid_table_backed_up)
+    {
+        for (uint32_t i = 0; i < 48u; ++i)
+        {
+            orig_grid_ptrs[i] = c.rd32(0x410618u + i * 4u);
+        }
+        grid_table_backed_up = true;
+    }
+
+    const uint8_t baked = k_baked_grid_slots[course_id];
+    if (total_cars <= baked || baked < 4u)
+    {
+        // Restore original retail table pointer if previously overridden.
+        if (c.rd32(0x410618u + course_id * 4u) != orig_grid_ptrs[course_id])
+        {
+            c.wr32(0x410618u + course_id * 4u, orig_grid_ptrs[course_id]);
+        }
+        return;
+    }
+
+    if (expanded_grid_course == course_id && expanded_grid_cars == total_cars && expanded_grid_pool != 0u)
+    {
+        c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
+        return;
+    }
+
+    if (!expanded_grid_pool)
+    {
+        expanded_grid_pool = memory.allocate_pool(c, 16u * 16u);
+        if (!expanded_grid_pool)
+        {
+            return;
+        }
+    }
+
+    auto read_f32 = [&](uint32_t addr) -> float
+    {
+        const uint32_t bits = c.rd32(addr);
+        float v = 0.f;
+        std::memcpy(&v, &bits, 4);
+        return v;
+    };
+    auto write_f32 = [&](uint32_t addr, float v)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        c.wr32(addr, bits);
+    };
+
+    const uint32_t orig_ptr = orig_grid_ptrs[course_id];
+    const float x0 = read_f32(orig_ptr + 0u), y0 = read_f32(orig_ptr + 4u), z0 = read_f32(orig_ptr + 8u), yaw0 = read_f32(orig_ptr + 12u);
+    const float x1 = read_f32(orig_ptr + 16u), y1 = read_f32(orig_ptr + 20u), z1 = read_f32(orig_ptr + 24u);
+    const float x2 = read_f32(orig_ptr + 32u), z2 = read_f32(orig_ptr + 40u);
+
+    const uint32_t wp_ptr = c.rd32(0x523700u);
+    const int wp_count = int(int16_t(c.rd16(ai_obj + 0x3eu)));
+
+    static constexpr float k_pi = 3.14159265358979323846f;
+    static constexpr float k_two_pi = 6.28318530717958647692f;
+    auto wrap_pi = [](float a) -> float
+    {
+        while (a > k_pi) a -= k_two_pi;
+        while (a < -k_pi) a += k_two_pi;
+        return a;
+    };
+    auto wrap_2pi = [](float a) -> float
+    {
+        while (a < 0.f) a += k_two_pi;
+        while (a >= k_two_pi) a -= k_two_pi;
+        return a;
+    };
+
+    // Compact 6.0 units per staggered slot (12.0 per row in the same column), matching retail 16-car grids
+    // on Desert Super Ring (5.77) and Buffalo Hill (6.00) so all 16 cars fit cleanly on every track.
+    constexpr float k_step_s = 6.0f;
+
+    bool used_spline = false;
+    if (wp_ptr != 0u && wp_count >= 8 && wp_count <= 8192)
+    {
+        struct Waypoint
+        {
+            float x, y, z, s;
+        };
+        std::vector<Waypoint> wp;
+        wp.reserve(size_t(wp_count));
+        float total_len = 0.f;
+        for (int i = 0; i < wp_count; ++i)
+        {
+            const uint32_t p = wp_ptr + uint32_t(i) * 0x14u;
+            const float wx = read_f32(p), wy = read_f32(p + 4u), wz = read_f32(p + 8u);
+            if (i > 0)
+            {
+                total_len += std::hypot(wx - wp.back().x, wz - wp.back().z);
+            }
+            wp.push_back({wx, wy, wz, total_len});
+        }
+        const float close_len = std::hypot(wp.front().x - wp.back().x, wp.front().z - wp.back().z);
+        total_len += close_len;
+
+        if (total_len > 200.f)
+        {
+            auto sample_pos = [&](float s, float& ox, float& oy, float& oz)
+            {
+                while (s < 0.f) s += total_len;
+                while (s >= total_len) s -= total_len;
+                int lo = 0, hi = wp_count - 1;
+                while (lo < hi)
+                {
+                    const int mid = (lo + hi + 1) / 2;
+                    if (wp[size_t(mid)].s <= s) lo = mid;
+                    else hi = mid - 1;
+                }
+                const int nxt = (lo + 1) % wp_count;
+                const float s_start = wp[size_t(lo)].s;
+                const float s_end = (nxt == 0) ? total_len : wp[size_t(nxt)].s;
+                const float seg = (std::max)(1e-4f, s_end - s_start);
+                const float t = std::clamp((s - s_start) / seg, 0.f, 1.f);
+                ox = wp[size_t(lo)].x + (wp[size_t(nxt)].x - wp[size_t(lo)].x) * t;
+                oy = wp[size_t(lo)].y + (wp[size_t(nxt)].y - wp[size_t(lo)].y) * t;
+                oz = wp[size_t(lo)].z + (wp[size_t(nxt)].z - wp[size_t(lo)].z) * t;
+            };
+            auto sample_tangent = [&](float s, float& tx, float& tz)
+            {
+                float ax = 0.f, ay = 0.f, az = 0.f;
+                float bx = 0.f, by = 0.f, bz = 0.f;
+                sample_pos(s - 2.0f, ax, ay, az);
+                sample_pos(s + 2.0f, bx, by, bz);
+                const float dx = bx - ax, dz = bz - az;
+                const float len = std::hypot(dx, dz);
+                if (len > 1e-4f)
+                {
+                    tx = dx / len;
+                    tz = dz / len;
+                }
+                else
+                {
+                    tx = 1.f;
+                    tz = 0.f;
+                }
+            };
+            auto project_xz = [&](float px, float pz, float& out_s, float& out_lat, float& out_cy)
+            {
+                float best_d2 = 1e30f;
+                out_s = 0.f;
+                out_lat = 0.f;
+                out_cy = 0.f;
+                for (int i = 0; i < wp_count; ++i)
+                {
+                    const int j = (i + 1) % wp_count;
+                    const float ax = wp[size_t(i)].x, az = wp[size_t(i)].z;
+                    const float bx = wp[size_t(j)].x, bz = wp[size_t(j)].z;
+                    const float dx = bx - ax, dz = bz - az;
+                    const float len2 = dx * dx + dz * dz;
+                    const float t = len2 > 1e-6f ? std::clamp(((px - ax) * dx + (pz - az) * dz) / len2, 0.f, 1.f) : 0.f;
+                    const float cx = ax + dx * t, cz = az + dz * t;
+                    const float d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+                    if (d2 < best_d2)
+                    {
+                        best_d2 = d2;
+                        const float seg_len = std::sqrt(len2);
+                        out_s = wp[size_t(i)].s + seg_len * t;
+                        out_cy = wp[size_t(i)].y + (wp[size_t(j)].y - wp[size_t(i)].y) * t;
+                        const float inv = seg_len > 1e-4f ? 1.f / seg_len : 0.f;
+                        const float rx = dz * inv, rz = -dx * inv;
+                        out_lat = (px - cx) * rx + (pz - cz) * rz;
+                    }
+                }
+            };
+
+            float s0 = 0.f, lat0 = 0.f, cy0 = 0.f;
+            float s1 = 0.f, lat1 = 0.f, cy1 = 0.f;
+            project_xz(x0, z0, s0, lat0, cy0);
+            project_xz(x1, z1, s1, lat1, cy1);
+            const float dy0 = y0 - cy0;
+
+            // Keep the retail two-column stagger centered cleanly within road width (avoid curb/wall clips on curves).
+            const float mid_lat = 0.5f * (lat0 + lat1);
+            float half_sep = 0.5f * std::abs(lat0 - lat1);
+            half_sep = std::clamp(half_sep, 2.8f, 4.5f);
+            const float sign0 = (lat0 >= lat1) ? 1.f : -1.f;
+            const float eff_lat0 = std::clamp(mid_lat + sign0 * half_sep, -6.0f, 6.0f);
+            const float eff_lat1 = std::clamp(mid_lat - sign0 * half_sep, -6.0f, 6.0f);
+
+            float t0x = 1.f, t0z = 0.f;
+            sample_tangent(s0, t0x, t0z);
+            const float theta0 = std::atan2(t0x, t0z);
+
+            for (uint32_t k = 0; k < 16u; ++k)
+            {
+                const uint32_t dst = expanded_grid_pool + k * 16u;
+                if (k == 0u)
+                {
+                    write_f32(dst + 0u, x0);
+                    write_f32(dst + 4u, y0);
+                    write_f32(dst + 8u, z0);
+                    write_f32(dst + 12u, yaw0);
+                    continue;
+                }
+                const float sk = s0 - float(k) * k_step_s;
+                float cx = 0.f, cy = 0.f, cz = 0.f;
+                float tx = 1.f, tz = 0.f;
+                sample_pos(sk, cx, cy, cz);
+                sample_tangent(sk, tx, tz);
+                const float rx = tz, rz = -tx;
+                const float lat = (k % 2u == 0u) ? eff_lat0 : eff_lat1;
+                const float dtheta = wrap_pi(std::atan2(tx, tz) - theta0);
+                write_f32(dst + 0u, cx + rx * lat);
+                write_f32(dst + 4u, cy + dy0);
+                write_f32(dst + 8u, cz + rz * lat);
+                write_f32(dst + 12u, wrap_2pi(yaw0 + dtheta));
+            }
+            used_spline = true;
+        }
+    }
+
+    if (!used_spline)
+    {
+        float bx = x2 - x0, bz = z2 - z0;
+        const float blen = std::hypot(bx, bz);
+        if (blen > 1e-4f)
+        {
+            bx /= blen;
+            bz /= blen;
+        }
+        else
+        {
+            bx = -std::sin(yaw0);
+            bz = -std::cos(yaw0);
+        }
+        const float off_x = x1 - x0 - bx * ((x1 - x0) * bx + (z1 - z0) * bz);
+        const float off_z = z1 - z0 - bz * ((x1 - x0) * bx + (z1 - z0) * bz);
+        for (uint32_t k = 0; k < 16u; ++k)
+        {
+            const uint32_t dst = expanded_grid_pool + k * 16u;
+            const float dist = float(k) * k_step_s;
+            const float lx = (k % 2u == 0u) ? 0.f : off_x;
+            const float lz = (k % 2u == 0u) ? 0.f : off_z;
+            write_f32(dst + 0u, x0 + bx * dist + lx);
+            write_f32(dst + 4u, (k % 2u == 0u) ? y0 : y1);
+            write_f32(dst + 8u, z0 + bz * dist + lz);
+            write_f32(dst + 12u, yaw0);
+        }
+    }
+
+    c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
+    expanded_grid_course = course_id;
+    expanded_grid_cars = total_cars;
+    log << "Synthesized 16-car starting grid for course " << course_id << " (baked " << int(baked)
+        << " slots, total " << total_cars << ", " << (used_spline ? "spline" : "linear")
+        << ", wp=" << wp_count << ").\n" << std::flush;
 }

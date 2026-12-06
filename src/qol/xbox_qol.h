@@ -68,6 +68,9 @@ public:
     // Patch or restore Parts Shop / Garage tier names and descriptions in the Xbox UTF-16 message table (0x0045b6a8).
     void sync_online_upgrade_parts_messages(Cpu& c, XboxVirtualMemory& memory, unsigned console_language, std::ostream& log);
 
+    // Synthesize a 16-slot spline-following starting grid when total_cars exceeds a course's baked table (0x10d4c0).
+    void prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, std::ostream& log);
+
     // Called from D3DDevice_SetTransform(WORLD) in xbox_platform.cpp to rotate the
     // showroom turntable assembly (car, platform, railing/fence, signs, reflection, shadow)
     // in lockstep while keeping the surrounding room walls and ceiling stationary.
@@ -150,6 +153,8 @@ private:
         std::string randomize_career_rivals = "off";
         std::string random_starter_car = "off";
         int starting_cash = 13000;
+        int career_grid_size = 6;
+        std::string career_prize_multiplier = "1x";
         std::string randomizer_seed;
     };
 
@@ -283,6 +288,20 @@ private:
     std::string randomizer_prizes_applied_mode = "off";
     std::string randomizer_prizes_applied_seed;
 
+    // Career prize multiplier state (emulation thread).
+    bool prize_tables_backed_up = false;
+    std::array<uint32_t, 19 * 4> orig_s1_prizes{};
+    std::array<uint32_t, 19 * 4> orig_s2_prizes{};
+    std::array<uint32_t, 16 * 4 * 7> orig_event_prizes{};
+    std::string prize_multiplier_applied = "1x";
+
+    // Expanded Career starting grid state (emulation thread).
+    bool grid_table_backed_up = false;
+    std::array<uint32_t, 48> orig_grid_ptrs{};
+    uint32_t expanded_grid_pool = 0;
+    uint32_t expanded_grid_course = UINT32_MAX;
+    uint32_t expanded_grid_cars = 0;
+
     void ensure_maker_table(Cpu& c);
     void ensure_randomizer_catalog(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
@@ -294,6 +313,9 @@ private:
     void observe_online_upgrade_parts(Cpu& c, std::ostream& log);
     void observe_unrestricted_upgrades(Cpu& c);
     void sync_career_randomizer(Cpu& c, std::ostream& log);
+    void sync_career_prize_multiplier(Cpu& c, std::ostream& log);
+    void apply_career_grid_size(Cpu& c, std::ostream& log);
+    void cap_career_race_audio_voices(Cpu& c, std::ostream& log);
     void observe_career_rivals(Cpu& c, std::ostream& log);
     void apply_online_upgrade_parts_message_pointers(Cpu& c, bool enable);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;

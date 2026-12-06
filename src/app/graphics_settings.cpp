@@ -711,6 +711,8 @@ void poll_graphics_settings(SDL_Renderer* renderer)
             next.gameplay.randomize_career_rivals != previous.gameplay.randomize_career_rivals ||
             next.gameplay.random_starter_car != previous.gameplay.random_starter_car ||
             next.gameplay.starting_cash != previous.gameplay.starting_cash ||
+            next.gameplay.career_grid_size != previous.gameplay.career_grid_size ||
+            next.gameplay.career_prize_multiplier != previous.gameplay.career_prize_multiplier ||
             next.gameplay.randomizer_seed != previous.gameplay.randomizer_seed)
         {
             if (!apply_randomizer_settings(props, next.gameplay))
@@ -870,6 +872,26 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                 value != "100000" && value != "250000" && value != "1000000")
                 fail("starting_cash must be 13000, 25000, 50000, 100000, 250000 or 1000000");
             result.graphics.gameplay.starting_cash = std::stoi(value);
+            continue;
+        }
+        if (section == "game" && key == "career_grid_size")
+        {
+            if (!seen_flags.insert("game.career_grid_size").second)
+                fail("Duplicate career_grid_size");
+            if (value != "6" && value != "8" && value != "10" &&
+                value != "12" && value != "14" && value != "16")
+                fail("career_grid_size must be 6, 8, 10, 12, 14 or 16");
+            result.graphics.gameplay.career_grid_size = std::stoi(value);
+            continue;
+        }
+        if (section == "game" && key == "career_prize_multiplier")
+        {
+            if (!seen_flags.insert("game.career_prize_multiplier").second)
+                fail("Duplicate career_prize_multiplier");
+            if (value != "1x" && value != "1.5x" && value != "2x" &&
+                value != "2.5x" && value != "3x")
+                fail("career_prize_multiplier must be 1x, 1.5x, 2x, 2.5x or 3x");
+            result.graphics.gameplay.career_prize_multiplier = value;
             continue;
         }
         if (section == "game" && key == "randomizer_seed")
@@ -1955,6 +1977,19 @@ int renderer_starting_cash(SDL_Renderer* renderer)
 {
     return int(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer),
                                      "sgt.starting_cash", 13000));
+}
+
+int renderer_career_grid_size(SDL_Renderer* renderer)
+{
+    return int(SDL_GetNumberProperty(SDL_GetRendererProperties(renderer),
+                                     "sgt.career_grid_size", 6));
+}
+
+std::string renderer_career_prize_multiplier(SDL_Renderer* renderer)
+{
+    const char* value = SDL_GetStringProperty(SDL_GetRendererProperties(renderer),
+                                              "sgt.career_prize_multiplier", "1x");
+    return value ? std::string(value) : std::string("1x");
 }
 
 std::string renderer_randomizer_seed(SDL_Renderer* renderer)

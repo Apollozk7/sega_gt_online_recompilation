@@ -183,6 +183,8 @@ const Presentation presentation[]{
     {"game", "ps5_controller", gameplay_section, L"DualSense support", "Adaptive triggers, haptics and PS5 glass icons"},
     {"game", "save_backup_rotation", gameplay_section, L"Save backups", "Keep 3 rotating backups per save slot"},
     {"game", "race_extra_laps", mods_section, L"Extra race laps", "Add extra laps to offline circuit races (Quick Battle, Chronicle, Career)"},
+    {"game", "career_grid_size", mods_section, L"Career grid size", "Expand Career circuit races to 8-16 cars (excludes Drag, Circuit Battle, Winding Road)"},
+    {"game", "career_prize_multiplier", mods_section, L"Career prize multiplier", "Multiply Career Official and Event race cash prizes (1x-3x)"},
     {"game", "custom_single_race_opponents", mods_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "unrestricted_upgrades", mods_section, L"Unrestricted upgrades", "Remove per-car Parts Shop locks (Weight Reduction, Bolt-on Turbo, Bugatti Veyron)"},
@@ -344,6 +346,10 @@ void present(Field& f, int index)
         f.choices = {"off", "starter", "any"};
     if (f.key == "starting_cash")
         f.choices = {"13000", "25000", "50000", "100000", "250000", "1000000"};
+    if (f.key == "career_grid_size")
+        f.choices = {"6", "8", "10", "12", "14", "16"};
+    if (f.key == "career_prize_multiplier")
+        f.choices = {"1x", "1.5x", "2x", "2.5x", "3x"};
     if (f.key == "language")
         f.choices.assign(xbox_languages.begin(), xbox_languages.end());
     if (f.key == "mirror_resolution_multiplier")
@@ -663,6 +669,19 @@ std::wstring segment_label(const Field& f, const std::string& value)
         if (value == "100000") return L"$100,000";
         if (value == "250000") return L"$250,000";
         if (value == "1000000") return L"$1,000,000";
+    }
+    if (f.key == "career_grid_size")
+    {
+        if (value == "6") return L"Original (6 cars)";
+        return wide(value) + L" cars";
+    }
+    if (f.key == "career_prize_multiplier")
+    {
+        if (value == "1x") return L"Original (1\u00D7)";
+        if (value == "1.5x") return L"1.5\u00D7";
+        if (value == "2x") return L"2\u00D7";
+        if (value == "2.5x") return L"2.5\u00D7";
+        if (value == "3x") return L"3\u00D7";
     }
     if (value == "ultra_performance")
         return L"Ultra Performance";
@@ -1012,6 +1031,8 @@ int verify_launcher()
         parsed.graphics.gameplay.randomize_career_rivals != "any" ||
         parsed.graphics.gameplay.random_starter_car != "any" ||
         parsed.graphics.gameplay.starting_cash != 1000000 ||
+        parsed.graphics.gameplay.career_grid_size != 16 ||
+        parsed.graphics.gameplay.career_prize_multiplier != "3x" ||
         parsed.graphics.gameplay.randomizer_seed != "SEGA_2002")
         throw std::runtime_error("Launcher lost the career randomizer settings");
     for (const auto& field : profile)
@@ -1124,6 +1145,10 @@ int verify_launcher()
                                                {"game.randomize_career_rivals=invalid"},
                                                {"game.random_starter_car=invalid"},
                                                {"game.starting_cash=9999"},
+                                               {"game.career_grid_size=7"},
+                                               {"game.career_grid_size=20"},
+                                               {"game.career_prize_multiplier=4x"},
+                                               {"game.career_prize_multiplier=invalid"},
                                                {"game.randomizer_seed=bad!seed"},
                                                {"game.randomizer_seed=this_seed_is_way_too_long"},
                                                {"game.skip_intro=true", "game.skip_intro=false"}})
