@@ -138,15 +138,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     float3 groundedLin = linColor;
     if (rtgiActive)
     {
-        // Ray-traced ambient occlusion & under-car grounding even when shadows/GTAO are off.
+        // Full ray-traced hemisphere sky occlusion & under-car contact darkening when Shadows/GTAO are off.
+        float rtao = lerp(0.10, 1.0, pow(rtSkyVisVal, 1.65));
+        float tightOcc = 1.0 - smoothstep(0.15, 0.78, rtSkyVisVal);
         float sunFacingRt = (sunShare > 0.01 && dot(sunLight.xyz, sunLight.xyz) > 0.25) ? saturate(dot(N, normalize(sunLight.xyz))) : 0.0;
-        float tightOcc = 1.0 - smoothstep(0.05, 0.45, rtSkyVisVal);
-        float shadowWeight = max(saturate(1.0 - sunShare * sunFacingRt * 0.65), tightOcc * 0.90);
-        float rtSkyGround = lerp(0.18, 1.0, pow(rtSkyVisVal, 1.30));
+        float sunProtect = sunShare * sunFacingRt * 0.30 * smoothstep(0.55, 0.92, rtao);
+        float diffVis = lerp(rtao * lerp(0.55, 1.0, pow(rtSkyVisVal, 1.25)), 1.0, sunProtect * (1.0 - tightOcc));
         float3 curSpec = min(specIbl, groundedLin);
         float3 curDiff = max(groundedLin - curSpec, 0.0);
-        groundedLin = curDiff * lerp(1.0, rtSkyGround, farFade * shadowWeight) +
-                      curSpec * lerp(1.0, lerp(0.22, 1.0, rtSkyVisVal), farFade * shadowWeight * 0.85);
+        groundedLin = curDiff * lerp(1.0, diffVis, farFade) +
+                      curSpec * lerp(1.0, lerp(0.15, 1.0, pow(rtSkyVisVal, 1.4)), farFade * 0.90);
     }
 
     float3 finalLin = groundedLin;

@@ -831,7 +831,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         rtSkyVisVal = saturate(rtSkyVisSum / ssgiWeight);
         hasRtSkyVis = true;
         // True world-space ray-traced sky occlusion (deep under cars, canopies, bridges & overhangs).
-        float rtao = lerp(0.14, 1.0, pow(rtSkyVisVal, 1.30));
+        float rtao = lerp(0.10, 1.0, pow(rtSkyVisVal, 1.65));
         ao = min(ao, lerp(1.0, rtao, ssgiFarFade));
         if (ao < 0.999) aoValid = true;
     }
@@ -1103,10 +1103,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
                     float3 L = normalize(aoSunLight.xyz);
                     float NoL = saturate(dot(N, L));
                     float BoL = bentEnabled ? saturate(dot(B, L)) : NoL;
-                    sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * smoothstep(0.15, 0.72, aoVis);
+                    // Never let sunProtect wash out tight under-car RT occlusion; only protect open sunlit pixels.
+                    float protectGate = rtgiActive ? smoothstep(0.55, 0.92, aoVis) : smoothstep(0.15, 0.72, aoVis);
+                    sunProtect = sunShare * NoL * lerp(1.0, saturate(BoL / max(NoL, 0.05)), 0.5) * 0.35 * protectGate;
                 }
 
-                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
+                // RTGI already computes true ray-traced multi-bounce indirect light below; do not double-count
+                // with synthetic gtaoMultiBounce (which otherwise lifts and washes out under-car darkening).
+                float3 multiBounce = (rtgiActive && !doAo)
+                    ? float3(aoVis, aoVis, aoVis)
+                    : lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(diffusePart * 1.35)), 0.50);
                 float3 diffFactor = lerp(multiBounce * bentDiffShift, float3(1, 1, 1), sunProtect);
 
                 float specOccBase = saturate(pow(NoV + aoVis, exp2(-16.0 * rough - 1.0)) - 1.0 + aoVis);
@@ -1123,7 +1129,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             }
             else
             {
-                float3 multiBounce = lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
+                float3 multiBounce = (rtgiActive && !doAo)
+                    ? float3(aoVis, aoVis, aoVis)
+                    : lerp(float3(aoVis, aoVis, aoVis), gtaoMultiBounce(aoVis, saturate(preAoLin * 1.25)), 0.50);
                 float bentFactor = bentDiffShift;
                 if (bentEnabled)
                 {
@@ -1142,17 +1150,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
         if (rtgiActive && hasRtSkyVis)
         {
             // True Path-Traced GI Ambient Replacement:
-            // Suppress flat uniform Xbox baked ambient where world-space sky rays are occluded
-            // (under cars, wheel wells, canopies, bridges, deep crevices). Keep tight under-car
-            // contact occlusion strong even if a road pixel sits outside the sun shadow frustum.
+            // Deepen contact grounding where hemisphere sky rays are tightly occluded (under cars,
+            // wheel wells, bumpers, canopies) and apply subtle live sky chroma to shadowed ambient.
             float sunShareRt = saturate(aoViewUp.w);
             float sunFacingRt = 0.0;
             if (sunShareRt > 0.01 && dot(aoSunLight.xyz, aoSunLight.xyz) > 0.25)
                 sunFacingRt = saturate(dot(N, normalize(aoSunLight.xyz)));
             float sunLitEstimate = sunShareRt * sunFacingRt * (hasShadow ? dot(diffShadow, float3(0.333, 0.333, 0.334)) : 1.0);
-            float tightOcc = 1.0 - smoothstep(0.05, 0.45, rtSkyVisVal);
-            float shadowWeight = max(saturate(1.0 - sunLitEstimate * 0.65), tightOcc * 0.90);
-            float rtSkyGround = lerp(0.18, 1.0, pow(rtSkyVisVal, 1.30));
+            float tightOcc = 1.0 - smoothstep(0.15, 0.78, rtSkyVisVal);
+            float shadowWeight = max(saturate(1.0 - sunLitEstimate * 0.55), tightOcc);
+            float rtSkyGround = lerp(0.42, 1.0, pow(rtSkyVisVal, 1.25));
             float3 rtAmbMod = float3(rtSkyGround, rtSkyGround, rtSkyGround);
 
             if (!isParked)

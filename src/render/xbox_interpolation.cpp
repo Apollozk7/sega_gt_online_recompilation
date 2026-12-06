@@ -1443,6 +1443,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         FrameHeadlights saved_headlights, saved_frame_headlights;
         std::vector<ShadowCasterDraw> saved_shadow_casters;
         SDL_GPUTexture* saved_shadow_casters_target;
+        sgt::host::RtDynamicMesh saved_rt_dynamic_mesh;
+        SDL_GPUTexture* saved_rt_dynamic_target;
         std::array<RadialBlurWheel, 64> saved_wheel_hubs;
         std::map<SDL_GPUTexture*, SceneDepth> saved_scene_depths;
         SDL_GPUTexture* saved_filtered_source;
@@ -1494,6 +1496,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
               saved_frame_headlights(graphics.frame_headlights),
               saved_shadow_casters(std::move(graphics.shadow_casters)),
               saved_shadow_casters_target(graphics.shadow_casters_target),
+              saved_rt_dynamic_mesh(std::move(graphics.rt_dynamic_mesh)),
+              saved_rt_dynamic_target(graphics.rt_dynamic_target),
               saved_wheel_hubs(graphics.frame_wheel_hubs),
               saved_scene_depths(std::move(graphics.scene_depths)),
               saved_filtered_source(graphics.filtered_scene_source),
@@ -1545,6 +1549,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.active_dlss_guest_w = g.active_dlss_guest_h = 0;
             g.active_dlss_scene_w = g.active_dlss_scene_h = 0;
             g.shadow_casters.clear();
+            g.rt_dynamic_mesh.positions.clear();
+            g.rt_dynamic_mesh.indices.clear();
+            g.rt_dynamic_mesh.tri_attrs.clear();
+            g.rt_dynamic_target = nullptr;
             g.frame_wheel_hubs = {};
             g.scene_depths.clear();
             g.filtered_scene_source = nullptr;
@@ -1578,6 +1586,8 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.frame_headlights = saved_frame_headlights;
             g.shadow_casters = std::move(saved_shadow_casters);
             g.shadow_casters_target = saved_shadow_casters_target;
+            g.rt_dynamic_mesh = std::move(saved_rt_dynamic_mesh);
+            g.rt_dynamic_target = saved_rt_dynamic_target;
             g.frame_wheel_hubs = saved_wheel_hubs;
             g.scene_depths = std::move(saved_scene_depths);
             g.filtered_scene_source = saved_filtered_source;
@@ -2145,6 +2155,74 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 out.model_view = row_to_nv2a(mv_t);
         }
         shadow_casters.push_back(out);
+    }
+
+    // 6b. Prepare dynamic RTGI BLAS geometry (cars + showroom/garage meshes) with sub-frame rigid interpolation.
+    rt_dynamic_mesh.positions = rec.rt_dynamic_mesh.positions;
+    rt_dynamic_mesh.indices = rec.rt_dynamic_mesh.indices;
+    rt_dynamic_mesh.tri_attrs = rec.rt_dynamic_mesh.tri_attrs;
+    rt_dynamic_target = nullptr;
+    if (have_cam && can_interp_cam && t < 0.9999f && !photo_cam && !rec.rt_dynamic_chunks.empty())
+    {
+        for (const auto& ch : rec.rt_dynamic_chunks)
+        {
+            if (ch.is_static_world) continue;
+            XMMATRIX delta_w = XMMatrixIdentity();
+            bool has_delta = false;
+            if (ch.has_prev_mv)
+            {
+                const XMMATRIX w_curr = nv2a_to_row(ch.curr_mv) * curr_inv_view_m;
+                const XMMATRIX w_prev = nv2a_to_row(ch.prev_mv) * prev_inv_view_m;
+                if (matrix_finite(w_curr) && matrix_finite(w_prev))
+                {
+                    bool ok = false;
+                    const XMMATRIX w_t = interpolate_rigid_row(w_prev, w_curr, t, &ok);
+                    if (ok)
+                    {
+                        const XMMATRIX w_curr_inv = XMMatrixInverse(nullptr, w_curr);
+                        if (matrix_finite(w_curr_inv))
+                        {
+                            delta_w = w_curr_inv * w_t;
+                            has_delta = matrix_finite(delta_w);
+                        }
+                    }
+                }
+            }
+            if (!has_delta && ch.is_car && ch.car_owner < 16 && car_world_valid[ch.car_owner])
+            {
+                delta_w = car_world_curr_inv[ch.car_owner] * car_world_t[ch.car_owner];
+                has_delta = matrix_finite(delta_w);
+            }
+            if (!has_delta) continue;
+            XMFLOAT4X4 dm{};
+            XMStoreFloat4x4(&dm, delta_w);
+            const float* d = &dm._11;
+            const uint32_t v_end = (std::min)(ch.first_vert + ch.vert_count, uint32_t(rt_dynamic_mesh.positions.size()));
+            for (uint32_t vi = ch.first_vert; vi < v_end; ++vi)
+            {
+                const auto p = rt_dynamic_mesh.positions[vi];
+                rt_dynamic_mesh.positions[vi] = {
+                    p[0] * d[0] + p[1] * d[4] + p[2] * d[8] + d[12],
+                    p[0] * d[1] + p[1] * d[5] + p[2] * d[9] + d[13],
+                    p[0] * d[2] + p[1] * d[6] + p[2] * d[10] + d[14]};
+            }
+            const uint32_t t_end = (std::min)(ch.first_tri + ch.tri_count, uint32_t(rt_dynamic_mesh.tri_attrs.size()));
+            for (uint32_t ti = ch.first_tri; ti < t_end; ++ti)
+            {
+                auto& attr = rt_dynamic_mesh.tri_attrs[ti];
+                const float nx = attr.nx * d[0] + attr.ny * d[4] + attr.nz * d[8];
+                const float ny = attr.nx * d[1] + attr.ny * d[5] + attr.nz * d[9];
+                const float nz = attr.nx * d[2] + attr.ny * d[6] + attr.nz * d[10];
+                const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nl > 1e-6f)
+                {
+                    const float inv_nl = 1.0f / nl;
+                    attr.nx = nx * inv_nl;
+                    attr.ny = ny * inv_nl;
+                    attr.nz = nz * inv_nl;
+                }
+            }
+        }
     }
 
     // Track per-draw previous sub-frame UV rows for exact sub-frame motion vectors.
@@ -3443,6 +3521,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
             frame_mirror_view = photo_hide_hud ? SDL_Rect{} : op.frame_mirror_view;
             shadow_casters_target = r_src;
+            rt_dynamic_target = rt_dynamic_mesh.indices.empty() ? nullptr : r_src;
             if (op.exposure_cut)
                 exposure_cut_pending = true;
             pending_dof = {op.dof_active, op.dof_near_focus, op.dof_far_focus, op.dof_near_scale, op.dof_radius_scale};

@@ -4394,22 +4394,30 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     if (use_rtgi && fixed && !hud_overlay_pass && depth_target && draw_depth.enable_depth_write && !mirror_active && !count_visibility &&
         !points && !projected_texture && !preview && !translucent_particle && !active_split_vp && current_camera.valid &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
-        (!blend.enable_blend || alpha_test) && count >= 3)
+        (!blend.enable_blend || alpha_test || showroom_floor_tile_pass) && count >= 3)
     {
         const uint32_t scene_id = cpu.rd32(0x51fc60);
         const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
         const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
             course_shadow_cache.has_baked_material(indexed_material);
-        if (!is_sky && !baked_static_course)
+        const auto& mv = model_view[0];
+        const float view_det = current_camera.view_det;
+        if (!is_sky && !baked_static_course && matrix_det3(mv) * view_det > 0.f)
         {
-            if (rt_dynamic_target != color_target)
+            sgt::host::RtDynamicMesh* dst_rt = &rt_dynamic_mesh;
+            if (record_interp && interp.current)
+            {
+                dst_rt = &interp.current->rt_dynamic_mesh;
+            }
+            else if (rt_dynamic_target != color_target)
             {
                 rt_dynamic_mesh.positions.clear();
                 rt_dynamic_mesh.indices.clear();
                 rt_dynamic_mesh.tri_attrs.clear();
                 rt_dynamic_target = color_target;
             }
-            const auto& mv = model_view[0];
+            const uint32_t rt_chunk_first_vert = uint32_t(dst_rt->positions.size());
+            const uint32_t rt_chunk_first_tri = uint32_t(dst_rt->tri_attrs.size());
             using namespace DirectX;
             XMFLOAT4X4 mv_t(mv.data()), inv_v(current_inv_view.data());
             const auto world_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v);
@@ -4494,27 +4502,27 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 {
                     const size_t tri_count = idx_count / 3u;
                     if (!pos_count || !tri_count) return;
-                    if (rt_dynamic_mesh.positions.size() + pos_count > 131072u) return;
-                    if (rt_dynamic_mesh.tri_attrs.size() + tri_count > 98304u) return;
-                    const uint32_t base_v = uint32_t(rt_dynamic_mesh.positions.size());
-                    rt_dynamic_mesh.positions.resize(base_v + pos_count);
+                    if (dst_rt->positions.size() + pos_count > 131072u) return;
+                    if (dst_rt->tri_attrs.size() + tri_count > 98304u) return;
+                    const uint32_t base_v = uint32_t(dst_rt->positions.size());
+                    dst_rt->positions.resize(base_v + pos_count);
                     for (size_t i = 0; i < pos_count; ++i)
                     {
                         const float lx = pos_ptr[i][0], ly = pos_ptr[i][1], lz = pos_ptr[i][2];
-                        rt_dynamic_mesh.positions[base_v + i] = {
+                        dst_rt->positions[base_v + i] = {
                             lx * w[0] + ly * w[4] + lz * w[8] + w[12],
                             lx * w[1] + ly * w[5] + lz * w[9] + w[13],
                             lx * w[2] + ly * w[6] + lz * w[10] + w[14]};
                     }
-                    rt_dynamic_mesh.indices.reserve(rt_dynamic_mesh.indices.size() + tri_count * 3u);
-                    rt_dynamic_mesh.tri_attrs.reserve(rt_dynamic_mesh.tri_attrs.size() + tri_count);
+                    dst_rt->indices.reserve(dst_rt->indices.size() + tri_count * 3u);
+                    dst_rt->tri_attrs.reserve(dst_rt->tri_attrs.size() + tri_count);
                     for (size_t t = 0; t < tri_count; ++t)
                     {
                         const uint32_t i0 = idx_ptr[t * 3u], i1 = idx_ptr[t * 3u + 1u], i2 = idx_ptr[t * 3u + 2u];
                         if (i0 >= pos_count || i1 >= pos_count || i2 >= pos_count) continue;
-                        const auto& p0 = rt_dynamic_mesh.positions[base_v + i0];
-                        const auto& p1 = rt_dynamic_mesh.positions[base_v + i1];
-                        const auto& p2 = rt_dynamic_mesh.positions[base_v + i2];
+                        const auto& p0 = dst_rt->positions[base_v + i0];
+                        const auto& p1 = dst_rt->positions[base_v + i1];
+                        const auto& p2 = dst_rt->positions[base_v + i2];
                         const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
                         const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
                         float nx = e1y * e2z - e1z * e2y;
@@ -4523,10 +4531,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
                         if (!(nlen > 1e-6f)) continue;
                         const float inv_n = 1.0f / nlen;
-                        rt_dynamic_mesh.indices.push_back(base_v + i0);
-                        rt_dynamic_mesh.indices.push_back(base_v + i1);
-                        rt_dynamic_mesh.indices.push_back(base_v + i2);
-                        rt_dynamic_mesh.tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
+                        dst_rt->indices.push_back(base_v + i0);
+                        dst_rt->indices.push_back(base_v + i1);
+                        dst_rt->indices.push_back(base_v + i2);
+                        dst_rt->tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
                     }
                 };
 
@@ -4547,13 +4555,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     auto emit_raw = [&](auto get_pos, size_t vcount)
                     {
                         if (vcount < 3) return;
-                        if (rt_dynamic_mesh.positions.size() + vcount > 131072u) return;
-                        const uint32_t base_v = uint32_t(rt_dynamic_mesh.positions.size());
-                        rt_dynamic_mesh.positions.resize(base_v + vcount);
+                        if (dst_rt->positions.size() + vcount > 131072u) return;
+                        const uint32_t base_v = uint32_t(dst_rt->positions.size());
+                        dst_rt->positions.resize(base_v + vcount);
                         for (size_t i = 0; i < vcount; ++i)
                         {
                             const auto p = get_pos(i);
-                            rt_dynamic_mesh.positions[base_v + i] = {
+                            dst_rt->positions[base_v + i] = {
                                 p[0] * w[0] + p[1] * w[4] + p[2] * w[8] + w[12],
                                 p[0] * w[1] + p[1] * w[5] + p[2] * w[9] + w[13],
                                 p[0] * w[2] + p[1] * w[6] + p[2] * w[10] + w[14]};
@@ -4561,10 +4569,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         auto push_tri = [&](uint32_t a, uint32_t b, uint32_t c)
                         {
                             if (a >= vcount || b >= vcount || c >= vcount || a == b || b == c || a == c) return;
-                            if (rt_dynamic_mesh.tri_attrs.size() >= 98304u) return;
-                            const auto& p0 = rt_dynamic_mesh.positions[base_v + a];
-                            const auto& p1 = rt_dynamic_mesh.positions[base_v + b];
-                            const auto& p2 = rt_dynamic_mesh.positions[base_v + c];
+                            if (dst_rt->tri_attrs.size() >= 98304u) return;
+                            const auto& p0 = dst_rt->positions[base_v + a];
+                            const auto& p1 = dst_rt->positions[base_v + b];
+                            const auto& p2 = dst_rt->positions[base_v + c];
                             const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
                             const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
                             float nx = e1y * e2z - e1z * e2y;
@@ -4573,10 +4581,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                             const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
                             if (!(nlen > 1e-6f)) return;
                             const float inv_n = 1.0f / nlen;
-                            rt_dynamic_mesh.indices.push_back(base_v + a);
-                            rt_dynamic_mesh.indices.push_back(base_v + b);
-                            rt_dynamic_mesh.indices.push_back(base_v + c);
-                            rt_dynamic_mesh.tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
+                            dst_rt->indices.push_back(base_v + a);
+                            dst_rt->indices.push_back(base_v + b);
+                            dst_rt->indices.push_back(base_v + c);
+                            dst_rt->tri_attrs.push_back({nx * inv_n, ny * inv_n, nz * inv_n, packed_albedo});
                         };
                         if (indexed_strip && strip_indices.size() >= 3)
                         {
@@ -4621,6 +4629,34 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         emit_raw([&](size_t i) { return color_vertices[i].position; }, color_vertices.size());
                     else if (!vertices.empty())
                         emit_raw([&](size_t i) { return std::array<float, 3>{vertices[i][0][0], vertices[i][0][1], vertices[i][0][2]}; }, vertices.size());
+                }
+
+                if (record_interp && interp.current)
+                {
+                    const uint32_t added_verts = uint32_t(dst_rt->positions.size()) - rt_chunk_first_vert;
+                    const uint32_t added_tris = uint32_t(dst_rt->tri_attrs.size()) - rt_chunk_first_tri;
+                    if (added_verts > 0 && added_tris > 0)
+                    {
+                        XboxInterpRtChunk chunk{};
+                        chunk.first_vert = rt_chunk_first_vert;
+                        chunk.vert_count = added_verts;
+                        chunk.first_tri = rt_chunk_first_tri;
+                        chunk.tri_count = added_tris;
+                        chunk.is_car = indexed_car;
+                        chunk.car_owner = indexed_car ? indexed_mesh.owner : UINT32_MAX;
+                        chunk.curr_mv = mv;
+                        chunk.is_static_world = !indexed_car;
+                        if (interp_recorded_draw_index != UINT32_MAX &&
+                            interp_recorded_draw_index < interp.current->draws.size())
+                        {
+                            const auto& rop = interp.current->draws[interp_recorded_draw_index];
+                            chunk.curr_mv = rop.curr_mv;
+                            chunk.prev_mv = rop.prev_mv;
+                            chunk.has_prev_mv = rop.has_prev_mv;
+                            chunk.is_static_world = rop.is_static_world;
+                        }
+                        interp.current->rt_dynamic_chunks.push_back(chunk);
+                    }
                 }
             }
         }

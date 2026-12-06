@@ -1,4 +1,5 @@
 #pragma once
+#include "render/rtgi.h"
 #include "render/xbox_stage_lighting.h"
 #include <SDL3/SDL.h>
 #include <array>
@@ -96,6 +97,20 @@ struct XboxInterpShadowCaster
     float wheel_delta_spin = 0.0f;
     std::array<float, 3> local_min{};
     std::array<float, 3> local_max{};
+};
+
+struct XboxInterpRtChunk
+{
+    uint32_t first_vert = 0;
+    uint32_t vert_count = 0;
+    uint32_t first_tri = 0;
+    uint32_t tri_count = 0;
+    bool is_car = false;
+    bool has_prev_mv = false;
+    bool is_static_world = false;
+    uint32_t car_owner = UINT32_MAX;
+    std::array<float, 16> curr_mv{};
+    std::array<float, 16> prev_mv{};
 };
 
 struct XboxInterpClearOp
@@ -301,6 +316,8 @@ struct XboxFrameRecording
     std::vector<uint8_t> dynamic_vb;
     std::vector<uint16_t> dynamic_ib;
     std::vector<XboxInterpShadowCaster> shadow_casters;
+    sgt::host::RtDynamicMesh rt_dynamic_mesh;
+    std::vector<XboxInterpRtChunk> rt_dynamic_chunks;
 
     XboxInterpCamera curr_camera{};
     XboxInterpCamera prev_camera{};
@@ -352,6 +369,10 @@ struct XboxFrameRecording
         dynamic_vb.clear();
         dynamic_ib.clear();
         shadow_casters.clear();
+        rt_dynamic_mesh.positions.clear();
+        rt_dynamic_mesh.indices.clear();
+        rt_dynamic_mesh.tri_attrs.clear();
+        rt_dynamic_chunks.clear();
         curr_camera = {};
         prev_camera = {};
         camera_continuous = false;

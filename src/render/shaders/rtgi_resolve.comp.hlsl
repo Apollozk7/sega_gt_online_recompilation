@@ -65,6 +65,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 irrSum = 0.0;
     float skySum = 0.0;
     float weightSum = 0.0;
+    float skyWeightSum = 0.0;
     float bestDepthDiff = 1e20;
     float3 bestIrr = 0.0;
     float bestSky = 1.0;
@@ -102,11 +103,19 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float3 sampleP = rtgiViewPosFromGeom(tapUV, tapGeom.w);
         float planeDist = abs(dot(sampleP - p, n));
         float2 offset = (float2(q * 2) + 1.0 - (float2(pixel) + 0.5)) * 0.5;
+        float off2 = dot(offset, offset);
 
-        float w = normalWeight * exp(-(planeDist * invPlaneDenom + dz * invDepthDenom + dot(offset, offset) * 0.14));
+        float geomW = normalWeight * exp(-(planeDist * invPlaneDenom + dz * invDepthDenom));
+        float w = geomW * exp(-off2 * 0.14);
         irrSum += tap.rgb * w;
-        skySum += tapSky * w;
         weightSum += w;
+        if (abs(dx) <= 1 && abs(dy) <= 1)
+        {
+            // Keep sky-visibility upsample sharp (3x3 tight kernel) so contact darkening stays crisp under cars.
+            float ws = geomW * exp(-off2 * 0.95);
+            skySum += tapSky * ws;
+            skyWeightSum += ws;
+        }
     }
 
     if (weightSum <= 1e-4)
@@ -119,6 +128,6 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     float3 outIrr = irrSum / weightSum;
-    float outSky = saturate(skySum / weightSum);
+    float outSky = (skyWeightSum > 1e-4) ? saturate(skySum / skyWeightSum) : bestSky;
     gFullGiOut[pixel] = float4(outIrr, 1.0 + outSky);
 }

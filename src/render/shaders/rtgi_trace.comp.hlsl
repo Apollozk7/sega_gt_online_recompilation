@@ -247,14 +247,15 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 camPos = float3(invViewRow0.w, invViewRow1.w, invViewRow2.w);
     float camDist = length(worldPos - camPos);
 
-    // Offset ray origin slightly along world normal & toward camera to eliminate self-intersection on coarse Xbox meshes.
-    float normalBias = max(0.035, camDist * 0.0022);
+    // Offset ray origin slightly along world normal to eliminate self-intersection without
+    // jumping through low-clearance car chassis (~0.12-0.25m above the road).
+    float normalBias = max(0.020, camDist * 0.0014);
     float3 rayOrigin = worldPos + worldN * normalBias;
 
     uint currentFrame = frameFlags.x;
     uint rng = rtgiSeed(hp, currentFrame, 1u);
 
-    static const uint NUM_RAYS = 3u;
+    static const uint NUM_RAYS = 4u;
     float skyVisAccum = 0.0;
     float chosenTargetPdf = 0.0;
 
@@ -267,7 +268,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         RayDesc ray;
         ray.Origin = rayOrigin;
         ray.Direction = rayDir;
-        ray.TMin = 0.02;
+        ray.TMin = 0.015;
         ray.TMax = viewSign.w;
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
@@ -307,9 +308,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             sampleRad = rtgiShadeHit(sampleHitPos, hitN, albedo, emissive, camDist, currentFrame, camPos);
 
-            // Multi-scale world-space sky visibility: crisp contact darkening under car chassis/wheels
-            // (0.20..4.5m), canopy/bridge occlusion (4.5..22m), and soft macro occlusion out to 55m.
-            skyVisAccum += smoothstep(0.20, 4.5, hitT) * 0.55 + smoothstep(4.5, 22.0, hitT) * 0.35 + smoothstep(22.0, 55.0, hitT) * 0.10;
+            // Multi-scale world-space sky visibility: strong contact darkening under car chassis/tires
+            // (0.15..2.2m), car-body/wall/barrier occlusion (2.2..12m), and canopy/bridge occlusion (12..45m).
+            skyVisAccum += smoothstep(0.15, 2.2, hitT) * 0.45 + smoothstep(2.2, 12.0, hitT) * 0.40 + smoothstep(12.0, 45.0, hitT) * 0.15;
         }
         else
         {

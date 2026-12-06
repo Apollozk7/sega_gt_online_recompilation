@@ -79,10 +79,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 worldPos = rtgiViewToWorldPos(viewPos);
     float3 worldN = rtgiViewToWorldDir(viewN);
 
-    // Combine center reservoir + 4 spatial bilateral neighbors + direct bilateral irradiance average
-    // for rock-solid variance reduction with zero spatial splotches.
+    // Combine center reservoir + 7 spatial bilateral neighbors for smooth indirect bounce irradiance.
     float3 irrSum = evalReservoirIrradiance(center, worldPos, worldN);
-    float skySum = center.skyVis;
     float weightSum = 1.0;
 
     uint rng = rtgiSeed(hp, frameFlags.x, 3u);
@@ -125,12 +123,48 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float w = pow(saturate(nd), 6.0) * exp(-zDiff / max(0.20, z * 0.03));
         float3 nIrr = evalReservoirIrradiance(nr, worldPos, worldN) * jac;
         irrSum += nIrr * w;
-        skySum += nr.skyVis * w;
         weightSum += w;
     }
 
+    // Keep sky visibility (contact/ambient occlusion) localized to a tight 3x3 half-res bilateral
+    // neighborhood so wide GI bounce taps on flat roads never smear open-sky visibility under cars.
+    float skySum = center.skyVis * 3.0;
+    float skyWeightSum = 3.0;
+    [unroll] for (int sdy = -1; sdy <= 1; ++sdy)
+    [unroll] for (int sdx = -1; sdx <= 1; ++sdx)
+    {
+        if (sdx == 0 && sdy == 0) continue;
+        int2 nHp = int2(hp) + int2(sdx, sdy);
+        if (any(nHp < 0) || any(nHp >= int2(halfSize))) continue;
+
+        uint2 nPx = min(uint2(nHp) * 2u, fullSize - 1u);
+        float4 nGeom = gAoGeometry.Load(int3(nPx, 0));
+        if (nGeom.w >= 0.999999 || dot(nGeom.xyz, nGeom.xyz) < 0.5) continue;
+
+        float nZ = 1.0 / max(1.0 - nGeom.w, 1e-7);
+        float zDiff = abs(nZ - z);
+        if (zDiff > max(0.22, z * 0.04)) continue;
+
+        float3 nViewN = normalize(nGeom.xyz);
+        if (dot(nViewN, viewDir) < 0.0) nViewN = -nViewN;
+        float nd = dot(viewN, nViewN);
+        if (nd < 0.85) continue;
+
+        float2 nUV = (float2(nPx) + 0.5) * invSizes.xy;
+        float3 nViewPos = rtgiViewPosFromGeom(nUV, nGeom.w);
+        float planeDist = abs(dot(nViewPos - viewPos, viewN));
+        if (planeDist > max(0.10, z * 0.015)) continue;
+
+        RtReservoir nr = gReservoirPrev[uint(nHp.y) * halfSize.x + uint(nHp.x)];
+        if (nr.M <= 0.0) continue;
+
+        float sw = ((sdx == 0 || sdy == 0) ? 1.0 : 0.5) * pow(saturate(nd), 8.0) * exp(-zDiff / max(0.15, z * 0.025));
+        skySum += nr.skyVis * sw;
+        skyWeightSum += sw;
+    }
+
     float3 finalIrr = (irrSum / max(weightSum, 1e-4)) * skyGround.w;
-    float finalSkyVis = saturate(skySum / max(weightSum, 1e-4));
+    float finalSkyVis = saturate(skySum / max(skyWeightSum, 1e-4));
 
     // Store half-res denoised GI: rgb = linear indirect irradiance, a = 1.0 + skyVis (>0 means valid).
     gHalfGiOut[hp] = float4(finalIrr, 1.0 + finalSkyVis);
