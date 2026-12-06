@@ -234,7 +234,10 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
     quad.target = {float(surface_clip.w), float(surface_clip.h), 1.f / unit.width, 1.f / unit.height};
     std::memcpy(quad.scale_bias.data(), vertex_constants[0].data(), 8);
     std::memcpy(quad.scale_bias.data() + 2, vertex_constants[1].data(), 8);
-    auto* scene = focus ? unit.texture : filter_scene(unit.texture, unit.width, unit.height, log);
+    const bool live_quad_during_interp = interp_recording_active() && !is_guest_surface_recordable(color_target);
+    auto* scene = live_quad_during_interp
+        ? materialize_interp_surface(unit.texture, !focus, unit.width, unit.height, log)
+        : (focus ? unit.texture : filter_scene(unit.texture, unit.width, unit.height, log));
     if (focus)
     {
         pending_dof = {};
@@ -248,8 +251,10 @@ void XboxGraphics::draw_quad_strip(Cpu& cpu, std::ostream& log)
             }
         }
     }
-    auto* sharp_scene = focus ? filter_scene(texture_units[2].texture, texture_units[2].width, texture_units[2].height, log)
-                              : texture_units[2].texture;
+    auto* sharp_scene = live_quad_during_interp
+        ? materialize_interp_surface(texture_units[2].texture, focus, texture_units[2].width, texture_units[2].height, log)
+        : (focus ? filter_scene(texture_units[2].texture, texture_units[2].width, texture_units[2].height, log)
+                 : texture_units[2].texture);
     if (focus) pending_dof = {};
     // UV normalization uses Xbox coordinates, but the PAL display filter operates on the rendered image.
     const auto source_scale = target_scale(unit.texture);
