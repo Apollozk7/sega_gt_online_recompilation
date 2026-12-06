@@ -429,7 +429,7 @@ void present(Field& f, int index)
         f.placeholder = L"http://server-ip:27986";
     if (f.secret)
         f.placeholder = L"Shared key";
-    f.wide = f.kind == Kind::choice || f.key == "graphics_upgrades";
+    f.wide = f.key == "graphics_upgrades";
     if (f.kind == Kind::binding && f.help.empty())
         f.help = "Assigned in Wheel > Calibrate controls.";
 }
