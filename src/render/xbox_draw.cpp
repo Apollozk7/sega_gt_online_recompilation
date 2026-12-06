@@ -2172,7 +2172,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (!copy) throw std::runtime_error(SDL_GetError());
         texture = copy;
     }
-    if (!feedback && filter_source_eligible)
+    const bool live_draw_during_interp = interp_recording_active() && !is_guest_surface_recordable(color_target);
+    if (!feedback && live_draw_during_interp && texture && (sampled_target || (pitched && unit.texture)))
+    {
+        const unsigned width = pitched ? unit.width : 1u << ((unit.format >> 20) & 15);
+        const unsigned height = pitched ? unit.height : 1u << ((unit.format >> 24) & 15);
+        texture = materialize_interp_surface(texture, filter_source_eligible, width, height, log);
+    }
+    else if (!feedback && filter_source_eligible)
     {
         const unsigned width = pitched ? unit.width : 1u << ((unit.format >> 20) & 15);
         const unsigned height = pitched ? unit.height : 1u << ((unit.format >> 24) & 15);
@@ -2244,7 +2251,9 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             const auto& t = texture_units[i];
             auto* source = t.texture ? t.texture : upload_guest_texture(cpu, t);
             if (source == color_target) cpu.stop(cpu.eip, "Xbox four-tap framebuffer feedback");
-            if (!fixed && t.texture && scene_images.find(source) != scene_images.end())
+            if (live_draw_during_interp && t.texture)
+                source = materialize_interp_surface(source, !fixed && scene_images.find(source) != scene_images.end(), t.width, t.height, log);
+            else if (!fixed && t.texture && scene_images.find(source) != scene_images.end())
                 source = filter_scene(source, t.width, t.height, log);
             bindings[i] = {source, sampler_for(t, false)};
         }
@@ -3930,6 +3939,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         }
 
         op.is_3d = full_3d && !mirror_active;
+        op.is_hud = hud_overlay_pass;
         op.is_fixed = fixed;
         op.is_points = points;
         op.is_projected = projected_texture;

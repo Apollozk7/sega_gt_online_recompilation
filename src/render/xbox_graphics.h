@@ -31,6 +31,11 @@
 #include <vector>
 class XboxVirtualMemory;
 class XboxQol;
+class XboxAudio;
+namespace sgt::host
+{
+class PhotoMode;
+}
 
 // Identity of the original mesh submission, retained across the guest's sorted queue.
 struct XboxCarMesh
@@ -786,7 +791,8 @@ class XboxGraphics
         unsigned width = 0, height = 0;
         bool verified = false;
     };
-    SceneFilter fxaa, bloom_extract, bloom_filter, bloom_composite, tonemap, cas;
+    SceneFilter fxaa, bloom_extract, bloom_filter, bloom_composite, tonemap, cas, photo_grade;
+    SDL_GPUTexture* apply_photo_grade(SDL_GPUTexture* input, unsigned width, unsigned height);
     std::array<SDL_GPUTexture*, 6> bloom_down{};
     std::array<SDL_GPUTexture*, 5> bloom_up{};
     unsigned bloom_width = 0, bloom_height = 0;
@@ -1846,11 +1852,14 @@ public:
     void release_enhanced_resources();
     XboxInterpolationState interp{};
     float interp_blur_scale = 1.0f;
-    bool interp_recording_active() const { return interp.enabled && interp.scene_active && !interp.replaying && interp.current != nullptr; }
+    bool interp_recording_active() const { return (interp.enabled || interp.photo_recording_frame) && interp.scene_active && !interp.replaying && interp.current != nullptr; }
     bool is_interp_active() const { return interp.enabled && interp.scene_active && !interp.ready.empty(); }
     bool is_guest_surface_recordable(SDL_GPUTexture* target) const;
     void update_interpolation_policy(bool from_main_thread, std::ostream* log = nullptr);
     void begin_interp_recording();
+    void populate_interp_frame_metadata(XboxFrameRecording& rec, SDL_GPUTexture* present_surface);
+    bool interp_recording_writes_target(const XboxFrameRecording& rec, SDL_GPUTexture* target) const;
+    SDL_GPUTexture* materialize_interp_surface(SDL_GPUTexture* guest_target, bool prefer_filtered, unsigned width, unsigned height, std::ostream& log);
     void finish_interp_recording(SDL_GPUTexture* present_surface, std::ostream& log, bool keep_active);
     void defer_or_release_texture(SDL_GPUTexture* texture);
     void flush_deferred_textures(bool force);
@@ -1863,13 +1872,19 @@ public:
     SDL_GPUTexture* replay_target_for(SDL_GPUTexture* guest_tex, bool is_depth, SDL_GPUTextureFormat fmt, unsigned w, unsigned h, unsigned scale);
     void ensure_interp_display_surface(SDL_GPUTexture* guest_present);
     void ensure_interp_depth_surface(SDL_GPUTexture* guest_depth);
-    void replay_recording(XboxFrameRecording& rec, float t, std::ostream& log);
+    void replay_recording(XboxFrameRecording& rec, float t, std::ostream& log, XboxInterpSnapshotRequest* snapshot = nullptr);
     void present_interp_display(bool blank, std::ostream& log);
     void record_interp_clear(const XboxInterpClearOp& op);
     void record_interp_mirror_begin(const XboxInterpMirrorBeginOp& op);
     void record_interp_mirror_end(const XboxInterpMirrorEndOp& op);
     void record_interp_filter(const XboxInterpFilterOp& op);
     void record_interp_quad_strip(const XboxInterpQuadStripOp& op, const void* quads_data, uint32_t quad_count);
+
+    sgt::host::PhotoMode* photo_mode = nullptr;
+    XboxAudio* photo_audio = nullptr;
+    const std::atomic_bool* quit_flag = nullptr;
+    void run_photo_mode_loop(XboxFrameRecording& rec, std::ostream& log);
+    void present_photo_display(bool capture_clean_photo, std::ostream& log);
 
     XboxQol* qol = nullptr;
     bool draw_unused_catalog_name = false;

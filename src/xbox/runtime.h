@@ -7,6 +7,8 @@
 #include <vector>
 
 void reset_xbox_clock();
+void pause_xbox_clock();
+void resume_xbox_clock();
 uint64_t xbox_elapsed_ns();
 int64_t xbox_uptime_100ns();
 int64_t xbox_deadline_100ns(int64_t interval);

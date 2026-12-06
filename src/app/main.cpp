@@ -6,6 +6,7 @@
 #include "render/xbox_graphics.h"
 #include "render/frame_generation.h"
 #include "input/xbox_input.h"
+#include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
 #include "input/game_input.h"
 #include "render/inferred_materials.h"
@@ -221,11 +222,14 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
                                SDL_getenv("SGT_VERIFY_CAREER") || SDL_getenv("SGT_CAPTURE_MENU") ||
                                SDL_getenv("SGT_QUIT_AFTER_MS");
     XboxQol xbox_qol(renderer.get(), automated_run);
+    host::PhotoMode photo_mode(renderer.get(), automated_run);
     XboxInput xbox_input(input, renderer.get(), verify_camera);
     xbox_input.qol = &xbox_qol;
+    xbox_input.photo_mode = &photo_mode;
     xbox_input.sample();
     XboxGraphics xbox_graphics(renderer.get());
     xbox_graphics.qol = &xbox_qol;
+    xbox_graphics.photo_mode = &photo_mode;
     std::atomic_bool quit{false};
     std::atomic_int difficulty{graphics.gameplay.ai_difficulty};
     std::atomic_int extra_laps{graphics.gameplay.race_extra_laps};
@@ -289,6 +293,13 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
             {
                 if (!event.key.repeat)
                     host::toggle_window_fullscreen(window.get(), renderer.get());
+                continue;
+            }
+            const bool photo_consumed = photo_mode.handle_event(event);
+            if (photo_consumed && event.type != SDL_EVENT_KEY_UP &&
+                event.type != SDL_EVENT_GAMEPAD_BUTTON_UP &&
+                event.type != SDL_EVENT_GAMEPAD_AXIS_MOTION)
+            {
                 continue;
             }
             input.event(event, edges);

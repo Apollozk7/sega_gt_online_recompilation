@@ -6,6 +6,7 @@
 #include "render/inferred_materials.h"
 #include "render/original_shadows.h"
 #include "render/road_markings.h"
+#include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
 #include "xbox/runtime.h"
 #include "xbox/memory.h"
@@ -465,6 +466,50 @@ SDL_GPUTexture* XboxGraphics::build_bloom_pyramid(SDL_GPUTexture* source, unsign
 
 XboxGraphics::DofState XboxGraphics::resolve_scene_dof(SDL_GPUTexture* source, bool parked) const
 {
+    if (interp.photo_active && photo_mode)
+    {
+        const auto ps = photo_mode->render_state();
+        if (ps.dof_mode == sgt::host::PhotoDofMode::off)
+        {
+            return {};
+        }
+        float focus_m = ps.focus_distance;
+        if (ps.dof_mode == sgt::host::PhotoDofMode::auto_car)
+        {
+            float car_z = 0.f;
+            if (curr_car_worlds[0].valid && current_camera.valid)
+            {
+                const auto& w = curr_car_worlds[0].world;
+                const auto& v = current_camera.view;
+                const float vz = std::abs(w[12] * v[2] + w[13] * v[6] + w[14] * v[10] + v[14]);
+                if (std::isfinite(vz) && vz > 0.25f && vz < 500.f)
+                {
+                    car_z = vz;
+                }
+            }
+            else if (player_car_dof_target == source && player_car_dof_z > 0.25f)
+            {
+                car_z = player_car_dof_z;
+            }
+            if (car_z > 0.4f)
+            {
+                focus_m = car_z;
+            }
+        }
+        const float d = std::clamp(focus_m, 0.5f, 150.0f);
+        const float fstop = std::clamp(ps.aperture_fstop, 1.4f, 16.0f);
+        const float aperture_norm = 1.4f / fstop; // 1.0 at f/1.4, 0.5 at f/2.8, 0.0875 at f/16
+        const float inv_focus = 1.0f / d;
+        // Scale focal band width smoothly with f-stop: tight portrait slice at f/1.4, deep focus at f/16.
+        const float base_half = (ps.dof_mode == sgt::host::PhotoDofMode::auto_car) ? 0.018f : 0.009f;
+        const float inv_half = base_half / (std::max)(aperture_norm, 0.05f);
+        const float near_m = 1.0f / (inv_focus + inv_half);
+        const float far_m = (inv_focus > inv_half * 1.06f) ? (1.0f / (inv_focus - inv_half)) : (d * 8.0f);
+        const float radius_scale = std::clamp(aperture_norm * 1.65f * ps.bokeh_intensity, 0.08f, 2.6f);
+        const float near_scale = (ps.dof_mode == sgt::host::PhotoDofMode::auto_car) ? 0.45f : 0.85f;
+        return {true, near_m, far_m, near_scale, radius_scale};
+    }
+
     if (pending_dof.active)
     {
         // Widen the original Xbox replay DoF focal band by 3x so the focused car and nearby
@@ -911,6 +956,96 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
     SDL_PushGPUComputeUniformData(cmd, 0, params, sizeof(params));
     SDL_DispatchGPUCompute(pass, 1, 1, 1);
     SDL_EndGPUComputePass(pass);
+
+    if (const char* diag_dir = SDL_getenv("SGT_DIAG_CS07R"); diag_dir && *diag_dir && stage_lighting.course_id == 26u && !interp.replaying)
+    {
+        static uint64_t last_diag_frame = 0;
+        if (guest_frame >= last_diag_frame + 15u)
+        {
+            last_diag_frame = guest_frame;
+            SDL_GPUTransferBufferCreateInfo tb_info{};
+            tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+            tb_info.size = 64;
+            if (auto* tb = SDL_CreateGPUTransferBuffer(device, &tb_info))
+            {
+                auto* cp = SDL_BeginGPUCopyPass(cmd);
+                SDL_GPUBufferRegion src_reg{stage_ibl_buffer, 0, 64};
+                SDL_GPUTransferBufferLocation dst_loc{tb, 0};
+                SDL_DownloadFromGPUBuffer(cp, &src_reg, &dst_loc);
+                SDL_EndGPUCopyPass(cp);
+                submit_draws();
+                SDL_WaitForGPUIdle(device);
+                if (const auto* f = static_cast<const float*>(SDL_MapGPUTransferBuffer(device, tb, false)))
+                {
+                    std::fprintf(stderr,
+                        "[DIAG_IBL] f=%llu hasCube=%d age=%llu zen=(%.3f,%.3f,%.3f|%.3f) hor=(%.3f,%.3f,%.3f|%.3f) sun=(%.3f,%.3f,%.3f|v=%.2f) gnd=(%.3f,%.3f,%.3f|m=%.1f) sunDiff=(%.2f,%.2f,%.2f) amb=(%.2f,%.2f,%.2f) loc=%u cam=(%.1f,%.1f,%.1f)\n",
+                        (unsigned long long)guest_frame, int(has_env_cube),
+                        (unsigned long long)(effective_guest_frame >= active_stage_env_cube_frame ? (effective_guest_frame - active_stage_env_cube_frame) : 999999ull),
+                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
+                        stage_lighting.sun_diffuse[0], stage_lighting.sun_diffuse[1], stage_lighting.sun_diffuse[2],
+                        stage_lighting.scene_ambient[0], stage_lighting.scene_ambient[1], stage_lighting.scene_ambient[2],
+                        stage_lighting.local_light_count,
+                        current_inv_view[12], current_inv_view[13], current_inv_view[14]);
+                    std::fflush(stderr);
+                    SDL_UnmapGPUTransferBuffer(device, tb);
+                }
+                SDL_ReleaseGPUTransferBuffer(device, tb);
+            }
+            if (has_env_cube && active_stage_env_cube)
+            {
+                // Read back the 64x64 RGB565 cubemap faces and compute mean RGB per face
+                constexpr unsigned side = 64u;
+                SDL_GPUTransferBufferCreateInfo ctb_info{};
+                ctb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+                ctb_info.size = side * side * 2u * 6u;
+                if (auto* ctb = SDL_CreateGPUTransferBuffer(device, &ctb_info))
+                {
+                    auto* ccmd = draw_commands();
+                    auto* cp = SDL_BeginGPUCopyPass(ccmd);
+                    for (unsigned face = 0; face < 6u; ++face)
+                    {
+                        SDL_GPUTextureRegion src_t{};
+                        src_t.texture = active_stage_env_cube;
+                        src_t.layer = face;
+                        src_t.w = side;
+                        src_t.h = side;
+                        src_t.d = 1;
+                        SDL_GPUTextureTransferInfo dst_t{};
+                        dst_t.transfer_buffer = ctb;
+                        dst_t.offset = face * side * side * 2u;
+                        dst_t.pixels_per_row = side;
+                        dst_t.rows_per_layer = side;
+                        SDL_DownloadFromGPUTexture(cp, &src_t, &dst_t);
+                    }
+                    SDL_EndGPUCopyPass(cp);
+                    submit_draws();
+                    SDL_WaitForGPUIdle(device);
+                    if (const auto* px = static_cast<const uint16_t*>(SDL_MapGPUTransferBuffer(device, ctb, false)))
+                    {
+                        std::fprintf(stderr, "[DIAG_CUBE] f=%llu", (unsigned long long)guest_frame);
+                        for (unsigned face = 0; face < 6u; ++face)
+                        {
+                            double rs = 0, gs = 0, bs = 0;
+                            const uint16_t* fp = px + face * side * side;
+                            for (unsigned k = 0; k < side * side; ++k)
+                            {
+                                const uint16_t v = fp[k];
+                                rs += ((v >> 11) & 31u) / 31.0;
+                                gs += ((v >> 5) & 63u) / 63.0;
+                                bs += (v & 31u) / 31.0;
+                            }
+                            const double inv_n = 1.0 / double(side * side);
+                            std::fprintf(stderr, " f%u=(%.2f,%.2f,%.2f)", face, rs * inv_n, gs * inv_n, bs * inv_n);
+                        }
+                        std::fprintf(stderr, "\n");
+                        std::fflush(stderr);
+                        SDL_UnmapGPUTransferBuffer(device, ctb);
+                    }
+                    SDL_ReleaseGPUTransferBuffer(device, ctb);
+                }
+            }
+        }
+    }
 }
 
 void XboxGraphics::record_radial_wheel_hub(unsigned slot, uint32_t motion_layer, float delta_spin,
@@ -3195,6 +3330,37 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             }
             SDL_EndGPURenderPass(pass);
             frame_shadows.has_csm = true;
+            if (SDL_getenv("SGT_DIAG_CS07R") && stage_lighting.course_id == 26u && !interp.replaying)
+            {
+                static uint64_t last_sh_frame = 0;
+                if (guest_frame >= last_sh_frame + 30u)
+                {
+                    last_sh_frame = guest_frame;
+                    unsigned non_car = 0;
+                    for (size_t i = 0; i < shadow_casters.size(); ++i)
+                        if (culls[i].valid && !shadow_casters[i].is_car) ++non_car;
+                    std::fprintf(stderr,
+                        "[DIAG_SH] f=%llu cache=%d opq=%zu alp=%zu casters=%zu non_car=%u c0_org=(%.1f,%.1f,%.1f,r=%.1f) plr=(%d,%.1f,%.1f,%.1f,r=%.1f)\n",
+                        (unsigned long long)guest_frame, int(use_course_cache),
+                        course_shadow_cache.opaque_chunks.size(), course_shadow_cache.alpha_chunks.size(),
+                        shadow_casters.size(), non_car,
+                        frame_shadows.sun_origins[0][0], frame_shadows.sun_origins[0][1], frame_shadows.sun_origins[0][2],
+                        frame_shadows.sun_origins[0][3] > 0.f ? 1.f / frame_shadows.sun_origins[0][3] : 0.f,
+                        int(frame_shadows.has_player), frame_shadows.player_origin[0], frame_shadows.player_origin[1], frame_shadows.player_origin[2],
+                        frame_shadows.player_origin[3] > 0.f ? 1.f / frame_shadows.player_origin[3] : 0.f);
+                    unsigned printed = 0;
+                    for (size_t i = 0; i < shadow_casters.size() && printed < 12u; ++i)
+                    {
+                        if (!culls[i].valid || shadow_casters[i].is_car) continue;
+                        const auto& wi = world_info[i];
+                        std::fprintf(stderr, "  [NONCAR %zu] bnd=%d wmin=(%.1f,%.1f,%.1f) wmax=(%.1f,%.1f,%.1f) alpha=%d cnt=%u\n",
+                            i, int(wi.bounded), wi.wmin[0], wi.wmin[1], wi.wmin[2], wi.wmax[0], wi.wmax[1], wi.wmax[2],
+                            int(shadow_casters[i].alpha_tested), shadow_casters[i].count);
+                        ++printed;
+                    }
+                    std::fflush(stderr);
+                }
+            }
         }
         else
         {
@@ -4079,7 +4245,9 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         return source;
     }
     const auto depth_image_probe = scene_depths.find(source);
-    const DofState active_dof = (use_dof && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture)
+    const bool photo_dof_enabled = interp.photo_active && photo_mode &&
+        photo_mode->render_state().dof_mode != sgt::host::PhotoDofMode::off;
+    const DofState active_dof = ((use_dof || photo_dof_enabled) && depth_image_probe != scene_depths.end() && depth_image_probe->second.texture)
         ? resolve_scene_dof(source, depth_image_probe->second.parked) : DofState{};
     const bool do_dof = active_dof.active;
     const bool same_dof = filtered_scene_dof == do_dof &&
@@ -4087,7 +4255,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                      filtered_scene_dof_far == active_dof.far_focus &&
                      filtered_scene_dof_near_scale == active_dof.near_scale &&
                      filtered_scene_dof_radius_scale == active_dof.radius_scale));
-    if (filtered_scene_output && filtered_scene_source == source &&
+    if (!interp.photo_active && filtered_scene_output && filtered_scene_source == source &&
         filtered_scene_revision == source_rev && filtered_scene_frame == guest_frame &&
         filtered_scene_width == width && filtered_scene_height == height &&
         same_dof)
@@ -4133,7 +4301,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const bool has_scene_velocity = depth_image != scene_depths.end() && scene_velocity &&
         velocity_source == source && velocity_depth == depth_image->second.texture &&
         velocity_width == src_w && velocity_height == src_h;
-    const bool blur = use_motion_blur && race_depth && (has_scene_velocity ? camera_continuous : camera_moved);
+    const bool blur = !interp.photo_active && use_motion_blur && race_depth && (has_scene_velocity ? camera_continuous : camera_moved);
     if (check_geometry && !use_motion_blur && camera_moved && race_depth && !camera_blur.verified)
     {
         camera_blur.verified = true;
@@ -4158,7 +4326,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         log << "Race depth bypassed ambient occlusion.\n" << std::flush;
         verified_ao_bypass = true;
     }
-    const bool reconstruct = use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
+    const bool reconstruct = !interp.snapshot_replaying && !interp.photo_active && use_mirror && temporal_provider != "off" && depth_image != scene_depths.end() && current_camera.valid;
     if (reconstruct) ensure_temporal(full_w, full_h, log);
     const bool pre_dlss_scaled = reconstruct && temporal && temporal->active() && !check_geometry &&
         (unsigned(temporal->render_width()) < full_w || unsigned(temporal->render_height()) < full_h);
@@ -6075,10 +6243,19 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             log << "=== END GPU PASS PROFILE ===\n" << std::flush;
         }
     }
-    if (do_fg)
+    if (do_fg && !interp.photo_active)
     {
         prepare_frame_generation(input, depth_image->second.texture, width, height,
                                  has_scene_velocity, frame_mirror_rect, reconstructed, camera_cut);
+    }
+    if (interp.photo_active && photo_mode)
+    {
+        const auto ps = photo_mode->render_state();
+        if (ps.needs_grade())
+        {
+            input = apply_photo_grade(input, width, height);
+            interp.photo_grade_applied = true;
+        }
     }
     filtered_scene_source = source;
     filtered_scene_output = input;
@@ -6092,6 +6269,103 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     filtered_scene_dof_near_scale = active_dof.near_scale;
     filtered_scene_dof_radius_scale = active_dof.radius_scale;
     return input;
+}
+
+SDL_GPUTexture* XboxGraphics::apply_photo_grade(SDL_GPUTexture* input, unsigned width, unsigned height)
+{
+    if (!input || !width || !height || !photo_mode)
+    {
+        return input;
+    }
+    const auto ps = photo_mode->render_state();
+    if (!screen_sampler)
+    {
+        SDL_GPUSamplerCreateInfo s{};
+        s.min_filter = SDL_GPU_FILTER_LINEAR;
+        s.mag_filter = SDL_GPU_FILTER_LINEAR;
+        s.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        s.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        s.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        s.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        screen_sampler = SDL_CreateGPUSampler(device, &s);
+    }
+    if (!photo_grade.pipeline)
+    {
+        auto vs = load_shader(device, "fxaa", SDL_GPU_SHADERSTAGE_VERTEX, 0);
+        auto fs = load_shader(device, "photo_grade", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+        SDL_GPUColorTargetDescription color{};
+        color.format = rgba_target_format;
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        info.vertex_shader = vs.get();
+        info.fragment_shader = fs.get();
+        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.target_info.color_target_descriptions = &color;
+        info.target_info.num_color_targets = 1;
+        photo_grade.pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+        if (!photo_grade.pipeline)
+        {
+            throw std::runtime_error(SDL_GetError());
+        }
+    }
+    if (!photo_grade.output || photo_grade.width != width || photo_grade.height != height)
+    {
+        if (photo_grade.output)
+        {
+            SDL_ReleaseGPUTexture(device, photo_grade.output);
+            photo_grade.output = nullptr;
+        }
+        SDL_GPUTextureCreateInfo desc{};
+        desc.type = SDL_GPU_TEXTURETYPE_2D;
+        desc.format = rgba_target_format;
+        desc.width = width;
+        desc.height = height;
+        desc.layer_count_or_depth = 1;
+        desc.num_levels = 1;
+        desc.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        photo_grade.output = SDL_CreateGPUTexture(device, &desc);
+        if (!photo_grade.output)
+        {
+            throw std::runtime_error(SDL_GetError());
+        }
+        photo_grade.width = width;
+        photo_grade.height = height;
+    }
+
+    struct PhotoGradeUniforms
+    {
+        std::array<float, 4> params0;
+        std::array<float, 4> params1;
+        std::array<float, 4> params2;
+    };
+    const float cam_asp = camera_aspect();
+    const float scene_aspect = (cam_asp > 0.1f) ? cam_asp : (float(width) / float((std::max)(height, 1u)));
+    PhotoGradeUniforms uniforms{};
+    uniforms.params0 = {std::pow(2.0f, ps.exposure_ev), ps.contrast, ps.saturation, ps.temperature};
+    uniforms.params1 = {ps.vignette, ps.grain, float(int(ps.preset)), 1.37f};
+    uniforms.params2 = {ps.letterbox_aspect(), scene_aspect, hdr_output ? 1.0f : 0.0f,
+                        hdr_output ? (std::max)(paper_white_nits / 80.0f, 1.0f) : 1.0f};
+
+    auto* cmd = draw_commands();
+    SDL_GPUColorTargetInfo target{};
+    target.texture = photo_grade.output;
+    target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    auto* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+    if (!pass)
+    {
+        throw std::runtime_error(SDL_GetError());
+    }
+    SDL_GPUViewport viewport{0.f, 0.f, float(width), float(height), 0.f, 1.f};
+    SDL_Rect scissor{0, 0, int(width), int(height)};
+    SDL_SetGPUViewport(pass, &viewport);
+    SDL_SetGPUScissor(pass, &scissor);
+    SDL_BindGPUGraphicsPipeline(pass, photo_grade.pipeline);
+    SDL_GPUTextureSamplerBinding binding{input, screen_sampler};
+    SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
+    return photo_grade.output;
 }
 
 void XboxGraphics::prepare_frame_generation(SDL_GPUTexture* hudless_input, SDL_GPUTexture* depth_tex,

@@ -120,4 +120,5 @@ public:
     uint32_t buffer(Cpu& cpu, std::ostream& log);
     uint32_t effect_data(Cpu& cpu, std::ostream& log);
     uint32_t download_effects(Cpu& cpu, std::ostream& log);
+    void set_paused(bool paused);
 };

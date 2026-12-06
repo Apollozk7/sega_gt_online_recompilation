@@ -1,5 +1,8 @@
 #include "render/xbox_graphics.h"
+#include "audio/xbox_audio.h"
+#include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
+#include "xbox/runtime.h"
 #include "render/controller_icons.h"
 #include "app/frame_capture.h"
 #include <DirectXMath.h>
@@ -360,7 +363,7 @@ void XboxGraphics::update_interpolation_policy(bool from_main_thread, std::ostre
 
 void XboxGraphics::begin_interp_recording()
 {
-    if (!interp.enabled || !interp.scene_active)
+    if ((!interp.enabled && !interp.photo_recording_frame) || !interp.scene_active)
         return;
     if (!interp.current)
     {
@@ -380,6 +383,172 @@ void XboxGraphics::begin_interp_recording()
     interp.guest_frame_start_ns = SDL_GetTicksNS();
     interp.guest_frame_replay_ns = 0;
     interp.guest_frame_waiting = false;
+}
+
+void XboxGraphics::populate_interp_frame_metadata(XboxFrameRecording& rec, SDL_GPUTexture* present_surface)
+{
+    rec.present_surface = present_surface;
+    rec.scanout_blanked = scanout_blanked;
+    rec.guest_frame = guest_frame;
+    rec.stage_lighting = stage_lighting;
+    rec.camera_continuous = camera_continuous;
+    rec.camera_moved = camera_moved;
+
+    const auto copy_cam = [](const RaceCamera& src) {
+        XboxInterpCamera dst{};
+        dst.view = src.view;
+        dst.projection = src.projection;
+        dst.proj980 = src.proj980;
+        dst.actor = src.actor;
+        dst.mode = src.mode;
+        dst.slot = src.slot;
+        dst.width = src.width;
+        dst.height = src.height;
+        dst.tick_rate = src.tick_rate;
+        dst.valid = src.valid;
+        return dst;
+    };
+    rec.curr_camera = copy_cam(current_camera);
+    rec.prev_camera = copy_cam(previous_camera);
+
+    const auto copy_hl = [](const FrameHeadlights& src) {
+        XboxInterpHeadlights dst{};
+        dst.active = src.active;
+        dst.has_shadows = src.has_shadows;
+        dst.beam_scale = src.beam_scale;
+        dst.count = src.count;
+        for (unsigned i = 0; i < src.count && i < dst.lamps.size(); ++i)
+        {
+            dst.lamps[i].car_slot = src.lamps[i].car_slot;
+            dst.lamps[i].eye = src.lamps[i].eye;
+            dst.lamps[i].forward = src.lamps[i].forward;
+            dst.lamps[i].right = src.lamps[i].right;
+            dst.lamps[i].up = src.lamps[i].up;
+            dst.lamps[i].half_sep = src.lamps[i].half_sep;
+            dst.lamps[i].intensity = src.lamps[i].intensity;
+        }
+        return dst;
+    };
+    rec.curr_headlights = copy_hl(sampled_headlights);
+    rec.prev_headlights = copy_hl(previous_headlights);
+
+    for (size_t i = 0; i < 16; ++i)
+    {
+        rec.curr_car_worlds[i].world = curr_car_worlds[i].world;
+        rec.curr_car_worlds[i].valid = curr_car_worlds[i].valid;
+        rec.prev_car_worlds[i].world = prev_car_worlds[i].world;
+        rec.prev_car_worlds[i].valid = prev_car_worlds[i].valid;
+    }
+}
+
+bool XboxGraphics::interp_recording_writes_target(const XboxFrameRecording& rec, SDL_GPUTexture* target) const
+{
+    if (!target || rec.ops.empty())
+        return false;
+    for (const auto& op : rec.draws)
+    {
+        if (op.color_target == target)
+            return true;
+    }
+    for (const auto& op : rec.quad_strips)
+    {
+        if (op.color_target == target)
+            return true;
+    }
+    for (const auto& op : rec.mirror_begins)
+    {
+        if (op.dest_color == target)
+            return true;
+    }
+    for (const auto& op : rec.clears)
+    {
+        if (op.color_target == target && (op.mask & 0xf0u))
+            return true;
+    }
+    return false;
+}
+
+SDL_GPUTexture* XboxGraphics::materialize_interp_surface(SDL_GPUTexture* guest_target, bool prefer_filtered,
+                                                         unsigned width, unsigned height, std::ostream& log)
+{
+    if (!guest_target || !interp_recording_active())
+        return guest_target;
+
+    XboxFrameRecording* rec = nullptr;
+    bool from_current = false;
+    if (interp.current && interp_recording_writes_target(*interp.current, guest_target))
+    {
+        rec = interp.current.get();
+        from_current = true;
+    }
+    else if (!interp.ready.empty() && interp_recording_writes_target(*interp.ready.back(), guest_target))
+    {
+        rec = interp.ready.back().get();
+    }
+    if (!rec)
+        return guest_target;
+
+    SDL_GPUTexture* saved_present_surface = rec->present_surface;
+    bool saved_scanout_blanked = rec->scanout_blanked;
+    uint64_t saved_guest_frame = rec->guest_frame;
+    bool added_temp_filter = false;
+    size_t saved_ops = 0;
+    size_t saved_filters = 0;
+    SDL_GPUTexture* saved_filter_src = nullptr;
+    uint64_t saved_filter_rev = 0;
+    bool saved_exposure_cut = exposure_cut_pending;
+
+    if (from_current)
+    {
+        SDL_GPUTexture* swap_surface = nullptr;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            if (surfaces[i] == guest_target)
+            {
+                swap_surface = guest_target;
+                break;
+            }
+        }
+        populate_interp_frame_metadata(*rec, swap_surface);
+        if (prefer_filtered && width && height && scene_images.find(guest_target) != scene_images.end() &&
+            (rec->recorded_filter_source != guest_target || rec->recorded_filter_rev != texture_revisions[guest_target]))
+        {
+            saved_ops = rec->ops.size();
+            saved_filters = rec->filters.size();
+            saved_filter_src = rec->recorded_filter_source;
+            saved_filter_rev = rec->recorded_filter_rev;
+            filter_scene(guest_target, width, height, log);
+            added_temp_filter = true;
+        }
+    }
+    rec->uploaded = false;
+
+    XboxInterpSnapshotRequest snapshot{};
+    snapshot.guest_target = guest_target;
+    snapshot.prefer_filtered = prefer_filtered;
+    replay_recording(*rec, 1.0f, log, &snapshot);
+
+    if (from_current)
+    {
+        if (added_temp_filter)
+        {
+            rec->ops.resize(saved_ops);
+            rec->filters.resize(saved_filters);
+            rec->recorded_filter_source = saved_filter_src;
+            rec->recorded_filter_rev = saved_filter_rev;
+            exposure_cut_pending = saved_exposure_cut;
+        }
+        rec->present_surface = saved_present_surface;
+        rec->scanout_blanked = saved_scanout_blanked;
+        rec->guest_frame = saved_guest_frame;
+        rec->uploaded = false;
+    }
+    else
+    {
+        rec->uploaded = false;
+    }
+
+    return snapshot.out_texture ? snapshot.out_texture : guest_target;
 }
 
 void XboxGraphics::finish_interp_recording(SDL_GPUTexture* present_surface, std::ostream& log, bool keep_active)
@@ -413,9 +582,7 @@ void XboxGraphics::finish_interp_recording(SDL_GPUTexture* present_surface, std:
     }
 
     auto rec = std::move(interp.current);
-    rec->present_surface = present_surface;
-    rec->scanout_blanked = scanout_blanked;
-    rec->guest_frame = guest_frame;
+    populate_interp_frame_metadata(*rec, present_surface);
 
     const uint64_t default_period = interp.guest_period_ns ? interp.guest_period_ns : k_default_period_ns;
     const bool continuous_prev_time = interp.last_guest_frame_ns > 0 && now_ns > interp.last_guest_frame_ns &&
@@ -436,56 +603,6 @@ void XboxGraphics::finish_interp_recording(SDL_GPUTexture* present_surface, std:
     rec->time_ns = now_ns;
     rec->length_ns = rec->time_ns > rec->t_start_ns ? (rec->time_ns - rec->t_start_ns) : default_period;
     interp.last_guest_frame_ns = now_ns;
-
-    rec->stage_lighting = stage_lighting;
-    rec->camera_continuous = camera_continuous;
-    rec->camera_moved = camera_moved;
-
-    const auto copy_cam = [](const RaceCamera& src) {
-        XboxInterpCamera dst{};
-        dst.view = src.view;
-        dst.projection = src.projection;
-        dst.proj980 = src.proj980;
-        dst.actor = src.actor;
-        dst.mode = src.mode;
-        dst.slot = src.slot;
-        dst.width = src.width;
-        dst.height = src.height;
-        dst.tick_rate = src.tick_rate;
-        dst.valid = src.valid;
-        return dst;
-    };
-    rec->curr_camera = copy_cam(current_camera);
-    rec->prev_camera = copy_cam(previous_camera);
-
-    const auto copy_hl = [](const FrameHeadlights& src) {
-        XboxInterpHeadlights dst{};
-        dst.active = src.active;
-        dst.has_shadows = src.has_shadows;
-        dst.beam_scale = src.beam_scale;
-        dst.count = src.count;
-        for (unsigned i = 0; i < src.count && i < dst.lamps.size(); ++i)
-        {
-            dst.lamps[i].car_slot = src.lamps[i].car_slot;
-            dst.lamps[i].eye = src.lamps[i].eye;
-            dst.lamps[i].forward = src.lamps[i].forward;
-            dst.lamps[i].right = src.lamps[i].right;
-            dst.lamps[i].up = src.lamps[i].up;
-            dst.lamps[i].half_sep = src.lamps[i].half_sep;
-            dst.lamps[i].intensity = src.lamps[i].intensity;
-        }
-        return dst;
-    };
-    rec->curr_headlights = copy_hl(sampled_headlights);
-    rec->prev_headlights = copy_hl(previous_headlights);
-
-    for (size_t i = 0; i < 16; ++i)
-    {
-        rec->curr_car_worlds[i].world = curr_car_worlds[i].world;
-        rec->curr_car_worlds[i].valid = curr_car_worlds[i].valid;
-        rec->prev_car_worlds[i].world = prev_car_worlds[i].world;
-        rec->prev_car_worlds[i].valid = prev_car_worlds[i].valid;
-    }
 
     if (rec->camera_moved)
         rec->has_moving_3d = true;
@@ -1214,7 +1331,8 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
         throw std::runtime_error(frame.error);
 }
 
-void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostream& log)
+void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostream& log,
+                                    XboxInterpSnapshotRequest* snapshot)
 {
     if (rec.static_cache_generation != static_cache_generation)
         return;
@@ -1493,15 +1611,34 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             g.active_dlss_scene_w = saved_dlss_scene_w;
             g.active_dlss_scene_h = saved_dlss_scene_h;
             g.interp.replaying = false;
+            g.interp.snapshot_replaying = false;
             g.interp.replay_guest_frame = 0;
         }
     } guard(*this);
 
+    interp.snapshot_replaying = (snapshot != nullptr);
     interp.replay_guest_frame = rec.guest_frame;
-    const uint64_t render_frame = ++interp.render_frame_counter;
+    const uint64_t render_frame = snapshot
+        ? ((1ull << 62) | (++interp.snapshot_counter))
+        : (++interp.render_frame_counter);
     guest_frame = render_frame;
 
     // 1. Compute rigidly interpolated camera V(t), inv(V(t)), P(t), P980(t).
+    const bool photo_active = interp.photo_active && photo_mode != nullptr;
+    const sgt::host::PhotoRenderState photo_state = photo_active ? photo_mode->render_state() : sgt::host::PhotoRenderState{};
+    const bool photo_cam = photo_active && photo_state.camera_modified;
+    const bool photo_hide_hud = photo_active && photo_state.hide_game_hud;
+    interp.photo_grade_applied = false;
+    const auto saved_car_worlds = curr_car_worlds;
+    if (photo_active)
+    {
+        for (size_t i = 0; i < curr_car_worlds.size(); ++i)
+        {
+            curr_car_worlds[i].valid = rec.curr_car_worlds[i].valid;
+            curr_car_worlds[i].world = rec.curr_car_worlds[i].world;
+        }
+    }
+
     const bool have_cam = rec.curr_camera.valid;
     const bool can_interp_cam = have_cam && rec.prev_camera.valid && rec.camera_continuous;
     XMMATRIX curr_view_m = XMMatrixIdentity();
@@ -1530,7 +1667,14 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         interp_proj_arr = rec.curr_camera.projection;
         interp_proj980_arr = rec.curr_camera.proj980;
 
-        if (can_interp_cam && t < 0.9999f)
+        if (photo_cam)
+        {
+            interp_view_m = load_row_matrix(photo_state.view);
+            interp_inv_view_m = load_row_matrix(photo_state.inv_view);
+            interp_proj_arr = photo_state.projection;
+            interp_proj980_arr = photo_state.proj980;
+        }
+        else if (can_interp_cam && t < 0.9999f)
         {
             prev_view_m = load_row_matrix(rec.prev_camera.view);
             prev_inv_view_m = XMMatrixInverse(nullptr, prev_view_m);
@@ -1626,7 +1770,14 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 }
             }
         }
-        if (sub_cont)
+        if (photo_active)
+        {
+            previous_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            previous_jitter_ndc = {};
+            camera_continuous = false;
+            camera_moved = false;
+        }
+        else if (sub_cont)
         {
             const XMMATRIX last_view_m = load_row_matrix(interp.last_rendered_view);
             const XMMATRIX v_to_old = interp_inv_view_m * last_view_m;
@@ -1694,7 +1845,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     unsigned dlss_guest_w = 0, dlss_guest_h = 0;
     unsigned dlss_full_w = 0, dlss_full_h = 0;
     unsigned dlss_rw = 0, dlss_rh = 0;
-    if (have_cam && use_mirror && temporal_provider != "off")
+    if (!snapshot && !photo_active && have_cam && use_mirror && temporal_provider != "off")
     {
         const unsigned target_w = unsigned(rec.curr_camera.width) * render_scale;
         const unsigned target_h = unsigned(rec.curr_camera.height) * render_scale;
@@ -1929,12 +2080,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         out.local_max = sc.local_max;
         out.model_view = sc.curr_mv;
 
-        if (have_cam && can_interp_cam && t < 0.9999f)
+        if (have_cam && (photo_cam || (can_interp_cam && t < 0.9999f)))
         {
             const XMMATRIX mv_curr_r = nv2a_to_row(sc.curr_mv);
             XMMATRIX mv_t = mv_curr_r;
             bool did_interp = false;
-            if (sc.is_static_world)
+            if (photo_cam || sc.is_static_world)
             {
                 mv_t = mv_curr_r * cam_delta_m;
                 did_interp = matrix_finite(mv_t);
@@ -2172,6 +2323,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
         case XboxInterpOpKind::MirrorBegin:
         {
+            if (photo_hide_hud)
+            {
+                break;
+            }
             const auto& op = rec.mirror_begins[op_ref.index];
             submit_draws();
             const bool mirror_dlss = dlss_scene_active && op.dest_color == dlss_guest_color;
@@ -2195,6 +2350,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
         case XboxInterpOpKind::MirrorEnd:
         {
+            if (photo_hide_hud)
+            {
+                break;
+            }
             submit_draws();
             finish_mirror();
             break;
@@ -2204,6 +2363,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
         {
             const uint32_t draw_idx = op_ref.index;
             const auto& op = rec.draws[draw_idx];
+            if (photo_hide_hud && (op.is_mirror || op.is_hud))
+            {
+                break;
+            }
 
             SDL_GPUTexture* r_color = nullptr;
             const bool draw_dlss_scaled = dlss_scene_active && !op.is_mirror && op.color_target == dlss_guest_color;
@@ -2506,7 +2669,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
 
             if (op.is_3d && have_cam)
             {
-                if (can_interp_cam && t < 0.9999f)
+                if (photo_cam || (can_interp_cam && t < 0.9999f))
                 {
                     if (replay_xform_cache_valid &&
                         cached_is_static == op.is_static_world &&
@@ -2528,7 +2691,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     const XMMATRIX mv_curr_r = nv2a_to_row(op.curr_mv);
                     XMMATRIX mv_t = mv_curr_r;
                     bool did_interp = false;
-                    if (op.is_static_world)
+                    if (photo_cam || op.is_static_world)
                     {
                         mv_t = mv_curr_r * cam_delta_m;
                         did_interp = matrix_finite(mv_t);
@@ -2638,7 +2801,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                             const XMMATRIX mv_curr_inv = XMMatrixInverse(nullptr, mv_curr_r);
                             if (matrix_finite(mv_curr_inv))
                             {
-                                const XMMATRIX delta_mv = mv_t * mv_curr_inv;
+                                const XMMATRIX fov_m = photo_cam
+                                    ? XMMatrixScaling(photo_state.fov_scale, photo_state.fov_scale, 1.0f)
+                                    : XMMatrixIdentity();
+                                const XMMATRIX delta_mv = mv_t * fov_m * mv_curr_inv;
                                 const XMMATRIX comp_m = delta_mv * nv2a_to_row(op.curr_comp);
                                 if (matrix_finite(comp_m))
                                 {
@@ -3226,7 +3392,7 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                 SceneDepth sd{};
                 sd.texture = r_depth;
                 sd.projection = op.depth_projection;
-                if (have_cam && can_interp_cam && t < 0.9999f && interp_proj_arr[11] != 0.f && interp_proj_arr[15] == 0.f)
+                if (have_cam && (photo_cam || (can_interp_cam && t < 0.9999f)) && interp_proj_arr[11] != 0.f && interp_proj_arr[15] == 0.f)
                 {
                     const float m10 = interp_proj_arr[10], m11 = interp_proj_arr[11];
                     const float m14 = interp_proj_arr[14], m15 = interp_proj_arr[15];
@@ -3348,7 +3514,48 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     }
 
     finish_mirror();
+    if (photo_active && !interp.photo_grade_applied && photo_state.needs_grade() &&
+        interp.display_surface && interp.display_width > 0 && interp.display_height > 0)
+    {
+        SDL_GPUTexture* graded = apply_photo_grade(interp.display_surface, interp.display_width, interp.display_height);
+        if (graded && graded != interp.display_surface)
+        {
+            auto* cmd = draw_commands();
+            auto* copy_pass = SDL_BeginGPUCopyPass(cmd);
+            if (copy_pass)
+            {
+                SDL_GPUTextureLocation src{graded, 0, 0, 0, 0, 0};
+                SDL_GPUTextureLocation dst{interp.display_surface, 0, 0, 0, 0, 0};
+                SDL_CopyGPUTextureToTexture(copy_pass, &src, &dst, interp.display_width, interp.display_height, 1, false);
+                SDL_EndGPUCopyPass(copy_pass);
+            }
+            interp.photo_grade_applied = true;
+        }
+    }
     submit_draws();
+    if (photo_active)
+    {
+        curr_car_worlds = saved_car_worlds;
+    }
+
+    if (snapshot)
+    {
+        if (snapshot->prefer_filtered && filtered_scene_output &&
+            active_filtered_source == snapshot->guest_target)
+        {
+            snapshot->out_texture = filtered_scene_output;
+        }
+        else
+        {
+            snapshot->out_texture = written_target_map.find(snapshot->guest_target);
+        }
+        for (auto& ready_rec : interp.ready)
+        {
+            ready_rec->presented_once = false;
+            ready_rec->uploaded = false;
+        }
+        return;
+    }
 
     // Update sub-frame history for the next presented sub-frame.
     if (have_cam)
@@ -3458,5 +3665,163 @@ void XboxGraphics::poll_interpolation(std::ostream& log, bool idle_wait)
     else
     {
         interp.next_present_ns = 0;
+    }
+}
+
+void XboxGraphics::present_photo_display(bool capture_clean_photo, std::ostream& log)
+{
+    struct Frame
+    {
+        XboxGraphics& graphics;
+        SDL_Texture* texture;
+        bool capture_clean;
+        std::ostream& log;
+        std::string error;
+    } frame{*this, interp.display_texture, capture_clean_photo, log};
+
+    const auto display = [](void* data)
+    {
+        auto& f = *static_cast<Frame*>(data);
+        auto& g = f.graphics;
+        if (f.texture)
+        {
+            if (!SDL_RenderTexture(g.renderer, f.texture, nullptr, nullptr))
+            {
+                f.error = SDL_GetError();
+                return;
+            }
+        }
+        else if (!SDL_SetRenderDrawColor(g.renderer, 0, 0, 0, 255) || !SDL_RenderClear(g.renderer))
+        {
+            f.error = SDL_GetError();
+            return;
+        }
+
+        // Capture pure HUD-less photo before drawing Photo Mode UI overlays.
+        if (f.capture_clean && g.photo_mode)
+        {
+            try
+            {
+                const std::string saved = sgt::host::PhotoMode::capture_png(g.renderer, g.paper_white_nits, g.hdr_output);
+                g.photo_mode->notify_photo_saved(saved);
+            }
+            catch (const std::exception& ex)
+            {
+                g.photo_mode->notify_photo_failed(ex.what());
+            }
+        }
+
+        if (g.photo_mode)
+        {
+            g.photo_mode->draw_overlay(g.renderer, false);
+        }
+
+        if (!SDL_RenderPresent(g.renderer))
+        {
+            f.error = SDL_GetError();
+        }
+    };
+
+    if (!SDL_RunOnMainThread(display, &frame, true))
+    {
+        throw std::runtime_error(SDL_GetError());
+    }
+    if (!frame.error.empty())
+    {
+        throw std::runtime_error(frame.error);
+    }
+}
+
+void XboxGraphics::run_photo_mode_loop(XboxFrameRecording& rec, std::ostream& log)
+{
+    if (!photo_mode || !rec.curr_camera.valid)
+    {
+        return;
+    }
+
+    // Extract player car world matrix for Orbit & Auto-Focus.
+    std::array<float, 16> car_world{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    bool has_car_anchor = false;
+    if (rec.curr_car_worlds[0].valid)
+    {
+        const auto& w = rec.curr_car_worlds[0].world;
+        if (std::isfinite(w[12]) && std::isfinite(w[13]) && std::isfinite(w[14]))
+        {
+            car_world = w;
+            has_car_anchor = true;
+        }
+    }
+
+    // Freeze guest timers and Xbox audio cleanly while in Photo Mode.
+    pause_xbox_clock();
+    if (photo_audio)
+    {
+        photo_audio->set_paused(true);
+    }
+
+    struct PhotoSessionGuard
+    {
+        XboxGraphics& g;
+        ~PhotoSessionGuard()
+        {
+            g.interp.photo_active = false;
+            if (g.photo_mode)
+            {
+                g.photo_mode->end_session();
+            }
+            if (g.photo_audio)
+            {
+                g.photo_audio->set_paused(false);
+            }
+            resume_xbox_clock();
+            // Reset interpolation clocks and force fresh VB/IB upload on resume.
+            g.interp.last_guest_frame_ns = 0;
+            g.interp.last_render_clock_ns = 0;
+            g.interp.next_present_ns = 0;
+            g.interp.has_last_rendered_cam = false;
+            for (auto& ready_rec : g.interp.ready)
+            {
+                ready_rec->uploaded = false;
+                ready_rec->presented_once = false;
+            }
+        }
+    } session_guard{*this};
+
+    const float cam_asp = camera_aspect();
+    const float scene_aspect = (cam_asp > 0.1f) ? cam_asp : (4.0f / 3.0f);
+    photo_mode->begin_session(
+        rec.curr_camera.view,
+        rec.curr_camera.projection,
+        rec.curr_camera.proj980,
+        car_world,
+        has_car_anchor,
+        scene_aspect);
+
+    interp.photo_active = true;
+    rec.uploaded = false;
+
+    uint64_t last_ns = SDL_GetTicksNS();
+    constexpr uint64_t k_min_frame_ns = 8333333ull; // ~120 Hz cap inside Photo Mode
+
+    while (!quit_flag || !quit_flag->load(std::memory_order_relaxed))
+    {
+        const uint64_t now_ns = SDL_GetTicksNS();
+        const float dt = float(double(now_ns > last_ns ? (now_ns - last_ns) : 0ull) * 1e-9);
+        last_ns = now_ns;
+
+        bool want_capture = false;
+        if (!photo_mode->update(dt, want_capture))
+        {
+            break;
+        }
+
+        replay_recording(rec, 1.0f, log);
+        present_photo_display(want_capture, log);
+
+        const uint64_t after_ns = SDL_GetTicksNS();
+        if (after_ns < now_ns + k_min_frame_ns)
+        {
+            sleep_until_ns(now_ns + k_min_frame_ns);
+        }
     }
 }

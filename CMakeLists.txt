@@ -91,6 +91,7 @@ add_executable(sega_gt_online
 
     # Quality-of-life enhancements & localization
     src/qol/xbox_qol.cpp
+    src/qol/photo_mode.cpp
     src/qol/greek_localization.cpp
 )
 
@@ -347,6 +348,7 @@ compile_shader(fxaa                  frag "${SHADER_SRC_DIR}/fxaa.frag.hlsl"    
 compile_shader(gt7_output            frag "${SHADER_SRC_DIR}/gt7_output.frag.hlsl"        PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/gt7_tonemapping.hlsli" "${SHADER_SRC_DIR}/srgb.hlsli")
 compile_shader(gt7_cas_fused         comp "${SHADER_SRC_DIR}/gt7_cas_fused.comp.hlsl"     PROFILE cs_6_0 DEPENDS "${SHADER_SRC_DIR}/gt7_tonemapping.hlsli" "${SHADER_SRC_DIR}/srgb.hlsli" GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f)
 compile_shader(cas                   frag "${SHADER_SRC_DIR}/cas.frag.hlsl"               PROFILE ps_6_0 DEPENDS "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/ffx_a.h" "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/ffx_cas.h")
+compile_shader(photo_grade           frag "${SHADER_SRC_DIR}/photo_grade.frag.hlsl"       PROFILE ps_6_0 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
 
 # Compute shaders
 file(GLOB SSSR_HEADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/third_party/fidelityfx/*.h")

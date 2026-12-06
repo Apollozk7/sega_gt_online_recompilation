@@ -192,6 +192,7 @@ struct XboxInterpDrawOp
     uint32_t fc_index = UINT32_MAX;
 
     bool is_3d = false;
+    bool is_hud = false;
     bool is_fixed = false;
     bool is_points = false;
     bool is_projected = false;
@@ -383,11 +384,20 @@ struct XboxReplayTarget
     bool depth = false;
 };
 
+struct XboxInterpSnapshotRequest
+{
+    SDL_GPUTexture* guest_target = nullptr;
+    bool prefer_filtered = false;
+    SDL_GPUTexture* out_texture = nullptr;
+};
+
 struct XboxInterpolationState
 {
     bool enabled = false;
     bool scene_active = false;
     bool replaying = false;
+    bool snapshot_replaying = false;
+    uint64_t snapshot_counter = 0;
     uint64_t replay_guest_frame = 0;
     bool logged_mode = false;
     bool need_guest_depth = false;
@@ -468,4 +478,9 @@ struct XboxInterpolationState
 
     // Settings poll timer during replay.
     Uint64 next_settings_poll = 0;
+
+    // Photo Mode state.
+    bool photo_recording_frame = false;
+    bool photo_active = false;
+    bool photo_grade_applied = false;
 };

@@ -63,6 +63,8 @@ namespace
 {
 #ifdef _WIN32
 thread_local int64_t clock_start;
+thread_local int64_t clock_pause_start = 0;
+thread_local bool clock_paused = false;
 const uint64_t clock_frequency = [] {
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
@@ -71,6 +73,10 @@ const uint64_t clock_frequency = [] {
 
 uint64_t counter_delta()
 {
+    if (clock_paused)
+    {
+        return uint64_t(clock_pause_start - clock_start);
+    }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return uint64_t(now.QuadPart - clock_start);
@@ -82,6 +88,8 @@ uint64_t scale_ticks(uint64_t ticks, uint64_t units)
 }
 #else
 thread_local uint64_t clock_start_ns = 0;
+thread_local uint64_t clock_pause_start_ns = 0;
+thread_local bool clock_paused = false;
 
 uint64_t monotonic_ns()
 {
@@ -107,9 +115,43 @@ void reset_xbox_clock()
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     clock_start = now.QuadPart;
+    clock_paused = false;
 #else
     clock_start_ns = monotonic_ns();
+    clock_paused = false;
 #endif
+}
+
+void pause_xbox_clock()
+{
+    if (clock_paused)
+    {
+        return;
+    }
+#ifdef _WIN32
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    clock_pause_start = now.QuadPart;
+#else
+    clock_pause_start_ns = monotonic_ns();
+#endif
+    clock_paused = true;
+}
+
+void resume_xbox_clock()
+{
+    if (!clock_paused)
+    {
+        return;
+    }
+#ifdef _WIN32
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    clock_start += (now.QuadPart - clock_pause_start);
+#else
+    clock_start_ns += (monotonic_ns() - clock_pause_start_ns);
+#endif
+    clock_paused = false;
 }
 
 uint64_t xbox_elapsed_ns()
@@ -118,7 +160,8 @@ uint64_t xbox_elapsed_ns()
     const auto ticks = counter_delta();
     return clock_frequency == 10000000 ? ticks * 100 : scale_ticks(ticks, 1000000000);
 #else
-    return monotonic_ns() - clock_start_ns;
+    const uint64_t now = clock_paused ? clock_pause_start_ns : monotonic_ns();
+    return now - clock_start_ns;
 #endif
 }
 

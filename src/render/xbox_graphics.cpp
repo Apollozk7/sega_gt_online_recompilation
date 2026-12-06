@@ -1,6 +1,7 @@
 #include "render/xbox_graphics.h"
 #include "render/dlss.h"
 #include "render/xbox_shaders.h"
+#include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
 #include "render/road_markings.h"
 #include "render/controller_icons.h"
@@ -1048,7 +1049,33 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     bool presented = false;
     if (was_interp_recording)
     {
-        finish_interp_recording(surfaces[slot], log, frame_is_3d);
+        if (interp.photo_recording_frame)
+        {
+            std::unique_ptr<XboxFrameRecording> photo_rec = std::move(interp.current);
+            interp.photo_recording_frame = false;
+            interp.scene_active = interp.enabled && frame_is_3d;
+            if (photo_rec)
+            {
+                if (frame_is_3d && photo_mode)
+                {
+                    populate_interp_frame_metadata(*photo_rec, surfaces[slot]);
+                    run_photo_mode_loop(*photo_rec, log);
+                }
+                interp.pool.push_back(std::move(photo_rec));
+            }
+            if (interp.enabled && interp.scene_active)
+            {
+                begin_interp_recording();
+            }
+        }
+        else
+        {
+            finish_interp_recording(surfaces[slot], log, frame_is_3d);
+            if (photo_mode && photo_mode->consume_enter_request() && frame_is_3d && !interp.ready.empty())
+            {
+                run_photo_mode_loop(*interp.ready.back(), log);
+            }
+        }
         draw_unused_catalog_name = false;
         refresh_sprite_offsets(cpu);
         presented = true;
@@ -1500,6 +1527,15 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         interp.scene_active = true;
         begin_interp_recording();
     }
+    else if (photo_mode && photo_mode->consume_enter_request())
+    {
+        if (frame_is_3d && presented && !local_grid_players)
+        {
+            interp.photo_recording_frame = true;
+            interp.scene_active = true;
+            begin_interp_recording();
+        }
+    }
     if (local_grid_players && presented)
     {
         if (scanout_blanked) throw std::runtime_error("Split-screen race scanout is blanked");
@@ -1851,7 +1887,7 @@ XboxGraphics::~XboxGraphics()
     for (auto* texture : pre_dlss_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_down) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_up) if (texture) SDL_ReleaseGPUTexture(device, texture);
-    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &ao_apply, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far, &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas})
+    for (auto* filter : {&temporal_output, &ssr_apply, &visible_reflection, &shafts_trace, &shafts_apply, &ssgi_trace, &ssgi_resolve, &ssgi_temporal, &old_ssgi_temporal, &ssgi_apply, &headlights_apply, &contact_apply, &old_ao_geometry, &ao_apply, &ao_geometry, &camera_blur, &motion_neighbors, &motion_tiles, &race_velocity, &camera_velocity, &scene_depth, &dof_prefilter, &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far, &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt, &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite, &tonemap, &cas, &photo_grade})
     {
         if (filter->output) SDL_ReleaseGPUTexture(device, filter->output);
         if (filter->pipeline) SDL_ReleaseGPUGraphicsPipeline(device, filter->pipeline);
@@ -1979,7 +2015,7 @@ void XboxGraphics::release_enhanced_resources()
                          &dof_prefilter_far, &dof_dilate_h, &dof_dilate_v, &dof_bokeh, &dof_bokeh_far,
                          &dof_postfilter, &dof_postfilter_far, &dof_composite, &percentile, &adapt,
                          &exposure_output, &fxaa, &bloom_extract, &bloom_filter, &bloom_composite,
-                         &tonemap, &cas})
+                         &tonemap, &cas, &photo_grade})
     {
         if (filter->output)
         {

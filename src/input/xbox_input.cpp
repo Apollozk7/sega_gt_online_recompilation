@@ -3,6 +3,7 @@
 #include "input/driver_camera.h"
 #include "render/xbox_graphics.h"
 #include "xbox/memory.h"
+#include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
 #include "qol/greek_localization.h"
 #include "xbox/save.h"
@@ -359,7 +360,8 @@ void XboxInput::sample()
             const bool ps5_haptics = renderer && sgt::host::renderer_ps5_haptics(renderer);
             ps5_available = gamepad && SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5 &&
                             ps5_haptics && !input.wheel().rumble_wheel();
-            const bool active_drive = vehicle_tick && now - vehicle_tick < 120;
+            const bool photo_active = photo_mode && photo_mode->is_active();
+            const bool active_drive = !photo_active && vehicle_tick && now - vehicle_tick < 120;
             if (ps5_available && (focused || verify_camera) && active_drive)
             {
                 if (!ps5_driving || now - feedback_tick >= 16)
@@ -395,6 +397,11 @@ void XboxInput::sample()
                 input.wheel().stop_constant_feedback();
                 wheel_ffb_active = false;
             }
+        }
+        if (i == 0 && photo_mode)
+        {
+            photo_mode->sample_gamepad(report, focused);
+            photo_mode->mask_guest_input(report);
         }
         if (report != pad.report) { pad.report = report; ++pad.packet; }
     }

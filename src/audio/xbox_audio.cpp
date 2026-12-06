@@ -1750,3 +1750,19 @@ uint32_t XboxAudio::initialize(Cpu& cpu, std::ostream& log)
     cpu.r[0] = 0;
     return cpu.pop32();
 }
+
+void XboxAudio::set_paused(bool paused)
+{
+    if (!device)
+    {
+        return;
+    }
+    if (paused)
+    {
+        SDL_PauseAudioDevice(device);
+    }
+    else
+    {
+        SDL_ResumeAudioDevice(device);
+    }
+}
