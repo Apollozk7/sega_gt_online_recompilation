@@ -65,7 +65,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     gVelocity.GetDimensions(vw, vh);
     int2 velPx = clamp(int2(uv * float2(vw, vh)), int2(0, 0), int2(int(vw) - 1, int(vh) - 1));
     float4 motion = gVelocity.Load(int3(velPx, 0));
-    motion.z /= max(camForward.w, 1e-5);
+    motion.z = abs(motion.z) / max(camForward.w, 1e-5);
     if (motion.w == 0.0 && oldCamForward.w > 0.5)
         motion = float4(0.0, 0.0, zNow, 1.0);
 
@@ -90,10 +90,94 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RtReservoir prev = gReservoirPrev[oldHp.y * halfSize.x + oldHp.x];
     if (prev.M <= 0.0) return;
 
-    // Limit temporal history more tightly during rapid motion to prevent ghosting behind fast cars.
+    // Gather current-frame 3x3 bilateral sky-visibility neighborhood from Pass 1 scratch texture
+    // (36 fresh rays/neighborhood, zero lag) to clamp stale shadows left behind by moving cars.
+    float curSum = curr.skyVis;
+    float curSum2 = curr.skyVis * curr.skyVis;
+    float curW = 1.0;
+    float vMin = curr.skyVis;
+    float vMax = curr.skyVis;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    [unroll] for (int dx = -1; dx <= 1; ++dx)
+    {
+        if (dx == 0 && dy == 0) continue;
+        int2 nHp = int2(hp) + int2(dx, dy);
+        if (any(nHp < 0) || any(nHp >= int2(halfSize))) continue;
+
+        float4 rawTap = gHalfGiInput.Load(int3(nHp, 0));
+        if (rawTap.z < 0.5) continue;
+
+        float zDiff = abs(rawTap.y - zNow);
+        if (zDiff > max(0.25, zNow * 0.05)) continue;
+
+        uint2 nPx = min(uint2(nHp) * 2u, fullSize - 1u);
+        float4 nGeom = gAoGeometry.Load(int3(nPx, 0));
+        if (nGeom.w >= 0.999999 || dot(nGeom.xyz, nGeom.xyz) < 0.5) continue;
+
+        float3 nViewN = normalize(nGeom.xyz);
+        if (dot(nViewN, viewDir) < 0.0) nViewN = -nViewN;
+        float nd = dot(viewN, nViewN);
+        if (nd < 0.80) continue;
+
+        float w = pow(saturate(nd), 4.0) * exp(-zDiff / max(0.18, zNow * 0.025));
+        float sv = saturate(rawTap.x);
+        curSum += sv * w;
+        curSum2 += sv * sv * w;
+        curW += w;
+        vMin = min(vMin, sv);
+        vMax = max(vMax, sv);
+    }
+    float spatialMean = curSum / curW;
+    float spatialVar = max(curSum2 / curW - spatialMean * spatialMean, 0.0);
+    float spatialSigma = sqrt(spatialVar);
+
+    // 2x2 bilateral-validated bilinear fetch for previous skyVis to avoid sub-pixel panning drift.
+    float2 prevHalfPos = oldUV * sizes.zw - 0.5;
+    int2 prevBase = int2(floor(prevHalfPos));
+    float2 frac = saturate(prevHalfPos - float2(prevBase));
+    float prevSkySum = 0.0;
+    float prevSkyW = 0.0;
+    [unroll] for (int by = 0; by <= 1; ++by)
+    [unroll] for (int bx = 0; bx <= 1; ++bx)
+    {
+        int2 qHp = prevBase + int2(bx, by);
+        if (any(qHp < 0) || any(qHp >= int2(halfSize))) continue;
+
+        uint2 qFull = min(uint2(qHp) * 2u, fullSize - 1u);
+        float4 qGeom = gOldAoGeometry.Load(int3(qFull, 0));
+        if (qGeom.w >= 0.999999 || dot(qGeom.xyz, qGeom.xyz) < 0.5) continue;
+
+        float qZ = 1.0 / max(1.0 - qGeom.w, 1e-7);
+        if (abs(qZ - motion.z) > max(0.16, motion.z * 0.07)) continue;
+
+        float3 qWorldN = rtgiWorldNormalFromOld(normalize(qGeom.xyz));
+        if (dot(qWorldN, worldN) < 0.80) continue;
+
+        RtReservoir qr = gReservoirPrev[uint(qHp.y) * halfSize.x + uint(qHp.x)];
+        if (qr.M <= 0.0) continue;
+
+        float bw = (bx == 0 ? (1.0 - frac.x) : frac.x) * (by == 0 ? (1.0 - frac.y) : frac.y);
+        prevSkySum += qr.skyVis * bw;
+        prevSkyW += bw;
+    }
+    float prevSkyVis = (prevSkyW > 1e-4) ? (prevSkySum / prevSkyW) : prev.skyVis;
+
+    // Variance/AABB clamping + moving-occluder disocclusion detection.
+    // Static road pixels keep matching depth/normal after a car drives past; clamping prevSkyVis
+    // to the fresh 3x3 neighborhood and collapsing history on large divergence eliminates shadow trails.
+    float varHalf = max(spatialSigma * 1.35, (vMax - vMin) * 0.5);
+    float clampLo = max(0.0, min(vMin, spatialMean - varHalf) - 0.02);
+    float clampHi = min(1.0, max(vMax, spatialMean + varHalf) + 0.02);
+    float clampedPrevSky = clamp(prevSkyVis, clampLo, clampHi);
+    float clipDist = abs(prevSkyVis - clampedPrevSky);
+    float occluderRelease = smoothstep(0.03, 0.14, clipDist);
+    float brightenRelease = smoothstep(0.04, 0.14, spatialMean - prevSkyVis - spatialSigma);
+    float disocc = max(occluderRelease, brightenRelease);
+
+    // Limit temporal history more tightly during rapid motion and collapse on moving-occluder disocclusion.
     float motionPx = length(motion.xy * sizes.xy);
     float maxM = lerp(16.0, 6.0, saturate(motionPx * 0.08));
-    float prevM = min(prev.M, maxM);
+    float prevM = min(prev.M, maxM) * (1.0 - disocc * 0.90);
 
     // Combine current and temporal reservoirs via RIS.
     float3 currDir = rtgiSafeNormalize(curr.hitPos - worldPos, worldN);
@@ -126,9 +210,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     merged.M = totalM;
     merged.wSum = (chosenPHat > 1e-5 && totalM > 0.0) ? min(totalWeight / (totalM * chosenPHat), 12.0) : 0.0;
 
-    // Smooth temporal EMA on sky visibility.
-    float alpha = 1.0 / (1.0 + min(prevM, 10.0));
-    merged.skyVis = lerp(prev.skyVis, curr.skyVis, alpha);
+    // Neighborhood-clamped temporal EMA on sky visibility with instant moving-occluder release.
+    float motionBoost = smoothstep(2.0, 16.0, motionPx);
+    float skyPrevM = min(prev.M, lerp(8.0, 3.0, motionBoost)) * (1.0 - disocc);
+    float alpha = 1.0 / (1.0 + skyPrevM);
+    float freshSky = lerp(curr.skyVis, spatialMean, disocc * 0.55);
+    merged.skyVis = lerp(clampedPrevSky, freshSky, alpha);
 
     gReservoirOut[idx] = merged;
 }

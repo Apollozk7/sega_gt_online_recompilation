@@ -957,28 +957,38 @@ struct RtgiSystem::Impl
         cmd->Dispatch(half_gx, half_gy, 1);
 
         {
-            D3D12_RESOURCE_BARRIER uav[2]{};
-            uav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav[0].UAV.pResource = self.reservoirs[curr_res].Get();
-            uav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav[1].UAV.pResource = self.hash_buffer.Get();
-            cmd->ResourceBarrier(2, uav);
+            D3D12_RESOURCE_BARRIER barriers[3]{};
+            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barriers[0].UAV.pResource = self.reservoirs[curr_res].Get();
+            barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barriers[1].UAV.pResource = self.hash_buffer.Get();
+            barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[2].Transition.pResource = self.half_gi_tex.Get();
+            barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            cmd->ResourceBarrier(3, barriers);
         }
 
-        // Pass 2: ReSTIR GI Temporal Resampling.
+        // Pass 2: ReSTIR GI Temporal Resampling (reads raw current-frame skyVis from half_gi_tex at t9).
         cmd->SetPipelineState(self.pso_temporal.Get());
         bind_pass_descriptors(1, self.reservoirs[prev_res].Get(), self.reservoirs[curr_res].Get());
         cmd->Dispatch(half_gx, half_gy, 1);
 
-        // Transition reservoirs[curr] to SRV for spatial pass (and next frame's prev_res).
+        // Transition reservoirs[curr] to SRV and half_gi_tex back to UAV for spatial pass.
         {
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = self.reservoirs[curr_res].Get();
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            cmd->ResourceBarrier(1, &b);
+            D3D12_RESOURCE_BARRIER b[2]{};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[0].Transition.pResource = self.reservoirs[curr_res].Get();
+            b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[1].Transition.pResource = self.half_gi_tex.Get();
+            b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            cmd->ResourceBarrier(2, b);
         }
 
         // Pass 3: ReSTIR GI Spatial Resampling (reads reservoirs[curr] at t8, writes half_gi_tex at u2).

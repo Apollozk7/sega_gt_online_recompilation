@@ -213,6 +213,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (bestDepth >= 0.999999)
     {
         gReservoirOut[outIdx] = res;
+        gHalfGiOut[hp] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -220,6 +221,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (mirrorRect.z > mirrorRect.x && all(centerUV >= mirrorRect.xy) && all(centerUV <= mirrorRect.zw))
     {
         gReservoirOut[outIdx] = res;
+        gHalfGiOut[hp] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -227,6 +229,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (dot(geom.xyz, geom.xyz) < 0.5)
     {
         gReservoirOut[outIdx] = res;
+        gHalfGiOut[hp] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -234,6 +237,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (z > 650.0)
     {
         gReservoirOut[outIdx] = res;
+        gHalfGiOut[hp] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -342,4 +346,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     res.wSum = min(W, 12.0);
     res.skyVis = skyVisAccum * (1.0 / float(NUM_RAYS));
     gReservoirOut[outIdx] = res;
+    // Publish current-frame raw sky visibility + linear depth in scratch half_gi_tex for
+    // race-free 3x3 bilateral neighborhood clamping in Pass 2 (overwritten by Pass 3).
+    gHalfGiOut[hp] = float4(res.skyVis, z, 1.0, 0.0);
 }
