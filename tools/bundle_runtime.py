@@ -83,88 +83,37 @@ bundle = build / "runtime.bundle"
 digest = hashlib.sha256()
 pending = None
 
-if is_windows:
-    import ctypes as c
-
-    api = c.WinDLL("cabinet", use_last_error=True)
-    api.CreateCompressor.argtypes = [c.c_uint32, c.c_void_p, c.POINTER(c.c_void_p)]
-    api.Compress.argtypes = [
-        c.c_void_p,
-        c.c_void_p,
-        c.c_size_t,
-        c.c_void_p,
-        c.c_size_t,
-        c.POINTER(c.c_size_t),
-    ]
-    api.CloseCompressor.argtypes = [c.c_void_p]
-
-    handle = c.c_void_p()
-    if not api.CreateCompressor(4, None, c.byref(handle)):
-        raise c.WinError(c.get_last_error())
-
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=build, prefix="runtime-", suffix=".pending", delete=False
-        ) as output:
-            pending = Path(output.name)
-            output.write(b"SGTRUN01" + bytes(32) + struct.pack("<I", len(files)))
-            for name, path in sorted(files):
-                data = path.read_bytes()
-                encoded = name.encode("utf-8")
-                digest.update(encoded)
-                digest.update(data)
-                if not data:
-                    output.write(struct.pack("<III", len(encoded), 0, 0))
-                    output.write(encoded)
-                    continue
-                needed = c.c_size_t()
-                api.Compress(handle, data, len(data), None, 0, c.byref(needed))
-                compressed = c.create_string_buffer(needed.value)
-                if not api.Compress(
-                    handle, data, len(data), compressed, needed.value, c.byref(needed)
-                ):
-                    raise c.WinError(c.get_last_error())
-                output.write(struct.pack("<III", len(encoded), len(data), needed.value))
+try:
+    with tempfile.NamedTemporaryFile(
+        dir=build, prefix="runtime-", suffix=".pending", delete=False
+    ) as output:
+        pending = Path(output.name)
+        output.write(b"SGTRUN02" + bytes(32) + struct.pack("<I", len(files)))
+        for name, path in sorted(files):
+            data = path.read_bytes()
+            encoded = name.encode("utf-8")
+            digest.update(encoded)
+            digest.update(data)
+            if not data:
+                output.write(struct.pack("<III", len(encoded), 0, 0))
                 output.write(encoded)
-                output.write(compressed.raw[: needed.value])
-            output.seek(8)
-            output.write(digest.digest())
-        os.replace(pending, bundle)
-    finally:
-        api.CloseCompressor(handle)
-        if pending is not None:
-            pending.unlink(missing_ok=True)
+                continue
+            compressed = zlib.compress(data, level=6)
+            output.write(struct.pack("<III", len(encoded), len(data), len(compressed)))
+            output.write(encoded)
+            output.write(compressed)
+        output.seek(8)
+        output.write(digest.digest())
+    os.replace(pending, bundle)
+finally:
+    if pending is not None:
+        pending.unlink(missing_ok=True)
 
+if is_windows:
     (build / "runtime_bundle.rc").write_text(
         '102 RCDATA "' + bundle.as_posix() + '"\n', encoding="utf-8"
     )
 else:
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=build, prefix="runtime-", suffix=".pending", delete=False
-        ) as output:
-            pending = Path(output.name)
-            output.write(b"SGTRUN02" + bytes(32) + struct.pack("<I", len(files)))
-            for name, path in sorted(files):
-                data = path.read_bytes()
-                encoded = name.encode("utf-8")
-                digest.update(encoded)
-                digest.update(data)
-                if not data:
-                    output.write(struct.pack("<III", len(encoded), 0, 0))
-                    output.write(encoded)
-                    continue
-                compressed = zlib.compress(data, level=6)
-                output.write(struct.pack("<III", len(encoded), len(data), len(compressed)))
-                output.write(encoded)
-                output.write(compressed)
-            output.seek(8)
-            output.write(digest.digest())
-        os.replace(pending, bundle)
-    finally:
-        if pending is not None:
-            pending.unlink(missing_ok=True)
-
     asm = (
         '.section .rodata\n'
         '.balign 16\n'
