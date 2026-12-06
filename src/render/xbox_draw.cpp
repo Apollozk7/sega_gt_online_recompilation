@@ -2043,9 +2043,13 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     const auto sampler_for = [&](const TextureUnit& t, bool aniso, bool hd_pbr_mip = false) {
         const unsigned minify = (t.filter >> 16) & 255;
-        // Each Xbox texture stage owns its minification filter. In particular a
-        // point-sampled mask must stay point-sampled beside a filtered base map.
-        aniso = aniso && (hd_pbr_mip || (minify & 1) == 0);
+        // Each Xbox texture stage owns its minification/magnification filters.
+        // Point-sampled masks stay point-sampled, and D3D12 anisotropic filtering
+        // requires linear min/mag/mip filters (non-mipmapped textures stay locked
+        // to mip 0 via min_lod == max_lod == 0).
+        const bool min_linear = hd_pbr_mip || ui_bilinear || !(minify & 1);
+        const bool mag_linear = hd_pbr_mip || ui_bilinear || (t.filter >> 24) == 2;
+        aniso = aniso && min_linear && mag_linear;
         const bool mipmapped = hd_pbr_mip || (minify >= 3 && minify <= 6);
         // Each 2D image or cube face uses U/V. W only addresses slices on a
         // volume. The replay retains its previous volume's W border mode.
@@ -2063,8 +2067,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         auto& sampler = entry->second;
         if (sampler) return sampler;
         SDL_GPUSamplerCreateInfo desc{};
-        desc.min_filter = hd_pbr_mip || ui_bilinear || !(minify & 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-        desc.mag_filter = hd_pbr_mip || ui_bilinear || (t.filter >> 24) == 2 ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        desc.min_filter = min_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        desc.mag_filter = mag_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
         if (hd_pbr_mip)
         {
             desc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
@@ -2073,10 +2077,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         }
         else if (mipmapped)
         {
-            desc.mipmap_mode = minify >= 5 ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+            desc.mipmap_mode = (aniso || minify >= 5) ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
             const int bias = int(t.filter & 0xfff) - int(t.filter & 0x1000);
-            desc.mip_lod_bias = bias / 256.f;
+            desc.mip_lod_bias = std::clamp(bias / 256.f, -16.f, 15.99f);
             desc.max_lod = 15.f;
+        }
+        else if (aniso)
+        {
+            desc.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
         }
         desc.enable_anisotropy = aniso;
         desc.max_anisotropy = aniso ? 16.f : 1.f;

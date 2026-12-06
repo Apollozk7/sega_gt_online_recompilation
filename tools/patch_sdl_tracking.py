@@ -1554,5 +1554,127 @@ if "// SGT D3D12 hardening v3" not in s:
         s = s.replace(old, new, 1)
     p.write_text("// SGT D3D12 hardening v3\n" + s)
 
+# Harden D3D12 v4:
+# Fix upstream SDL 3.4.16 SDLToD3D12_Filter anisotropic bit-OR bug.
+# OR-ing D3D12_ANISOTROPIC_FILTERING_BIT onto D3D12_ENCODE_BASIC_FILTER emits
+# 0x54 (D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT, invalid without D3D12
+# OPTIONS19::AnisoFilterWithPointMipSupported on Win11 23H2 / older runtimes /
+# Radeon) or non-existent enum values (0x50/0x51/0x40/0x41/0x44/0x45), causing
+# void-returning ID3D12Device::CreateSampler to remove the device with
+# DXGI_ERROR_INVALID_CALL (0x887A0001). Always encode standard anisotropic
+# filters, clamp MaxAnisotropy/MipLODBias/LOD bounds, and check for immediate
+# device removal after CreateSampler.
+s = p.read_text()
+if "// SGT D3D12 hardening v4" not in s:
+    filter_old = """static D3D12_FILTER SDLToD3D12_Filter(
+    SDL_GPUFilter minFilter,
+    SDL_GPUFilter magFilter,
+    SDL_GPUSamplerMipmapMode mipmapMode,
+    bool comparisonEnabled,
+    bool anisotropyEnabled)
+{
+    D3D12_FILTER result = D3D12_ENCODE_BASIC_FILTER(
+        (minFilter == SDL_GPU_FILTER_LINEAR) ? 1 : 0,
+        (magFilter == SDL_GPU_FILTER_LINEAR) ? 1 : 0,
+        (mipmapMode == SDL_GPU_SAMPLERMIPMAPMODE_LINEAR) ? 1 : 0,
+        comparisonEnabled ? 1 : 0);
+
+    if (anisotropyEnabled) {
+        result = (D3D12_FILTER)(result | D3D12_ANISOTROPIC_FILTERING_BIT);
+    }
+
+    return result;
+}"""
+    filter_new = """static D3D12_FILTER SDLToD3D12_Filter(
+    SDL_GPUFilter minFilter,
+    SDL_GPUFilter magFilter,
+    SDL_GPUSamplerMipmapMode mipmapMode,
+    bool comparisonEnabled,
+    bool anisotropyEnabled)
+{
+    if (anisotropyEnabled) {
+        return D3D12_ENCODE_ANISOTROPIC_FILTER(
+            comparisonEnabled ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON : D3D12_FILTER_REDUCTION_TYPE_STANDARD);
+    }
+
+    return D3D12_ENCODE_BASIC_FILTER(
+        (minFilter == SDL_GPU_FILTER_LINEAR) ? 1 : 0,
+        (magFilter == SDL_GPU_FILTER_LINEAR) ? 1 : 0,
+        (mipmapMode == SDL_GPU_SAMPLERMIPMAPMODE_LINEAR) ? 1 : 0,
+        comparisonEnabled ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON : D3D12_FILTER_REDUCTION_TYPE_STANDARD);
+}"""
+    sampler_old = """    samplerDesc.MaxAnisotropy = (Uint32)createinfo->max_anisotropy;
+    samplerDesc.ComparisonFunc = SDLToD3D12_CompareOp[createinfo->compare_op];
+    samplerDesc.MinLOD = createinfo->min_lod;
+    samplerDesc.MaxLOD = createinfo->max_lod;
+    samplerDesc.MipLODBias = createinfo->mip_lod_bias;
+    samplerDesc.BorderColor[0] = 0;
+    samplerDesc.BorderColor[1] = 0;
+    samplerDesc.BorderColor[2] = 0;
+    samplerDesc.BorderColor[3] = 0;
+
+    D3D12_INTERNAL_AssignStagingDescriptorHandle(
+        renderer,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        &sampler->handle);
+
+    ID3D12Device_CreateSampler(
+        renderer->device,
+        &samplerDesc,
+        sampler->handle.cpuHandle);"""
+    sampler_new = """    {
+        Uint32 maxAniso = (Uint32)createinfo->max_anisotropy;
+        if (maxAniso < 1) {
+            maxAniso = 1;
+        } else if (maxAniso > 16) {
+            maxAniso = 16;
+        }
+        samplerDesc.MaxAnisotropy = maxAniso;
+    }
+    samplerDesc.ComparisonFunc = SDLToD3D12_CompareOp[createinfo->compare_op];
+    samplerDesc.MinLOD = createinfo->min_lod;
+    samplerDesc.MaxLOD = (createinfo->max_lod < createinfo->min_lod) ? createinfo->min_lod : createinfo->max_lod;
+    samplerDesc.MipLODBias = SDL_clamp(createinfo->mip_lod_bias, -16.0f, 15.99f);
+    samplerDesc.BorderColor[0] = 0;
+    samplerDesc.BorderColor[1] = 0;
+    samplerDesc.BorderColor[2] = 0;
+    samplerDesc.BorderColor[3] = 0;
+
+    D3D12_INTERNAL_AssignStagingDescriptorHandle(
+        renderer,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        &sampler->handle);
+
+    ID3D12Device_CreateSampler(
+        renderer->device,
+        &samplerDesc,
+        sampler->handle.cpuHandle);
+    {
+        const HRESULT removed = ID3D12Device_GetDeviceRemovedReason(renderer->device);
+        if (FAILED(removed)) {
+            char smpMsg[256];
+            SDL_snprintf(
+                smpMsg,
+                sizeof(smpMsg),
+                "ID3D12Device::CreateSampler removed D3D12 device! [filter=0x%X aniso=%u minLod=%.2f maxLod=%.2f bias=%.3f]",
+                (unsigned)samplerDesc.Filter,
+                (unsigned)samplerDesc.MaxAnisotropy,
+                (double)samplerDesc.MinLOD,
+                (double)samplerDesc.MaxLOD,
+                (double)samplerDesc.MipLODBias);
+            D3D12_INTERNAL_SetError(renderer, smpMsg, removed);
+            D3D12_INTERNAL_DestroySampler(sampler);
+            return NULL;
+        }
+    }"""
+    for old, new in [
+        (filter_old, filter_new),
+        (sampler_old, sampler_new),
+    ]:
+        if s.count(old) != 1:
+            raise RuntimeError(f"Unexpected D3D12 hardening v4 anchor (count={s.count(old)}): {old[:70]!r}")
+        s = s.replace(old, new, 1)
+    p.write_text("// SGT D3D12 hardening v4\n" + s)
+
 
 
