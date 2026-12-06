@@ -906,8 +906,10 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
     }
     if (!screen_pipeline) create_screen_pipeline();
     const uint64_t effective_guest_frame = interp.replaying ? interp.replay_guest_frame : guest_frame;
-    const bool has_env_cube = active_stage_env_cube != nullptr && effective_guest_frame >= active_stage_env_cube_frame &&
-                              (effective_guest_frame - active_stage_env_cube_frame) <= 30;
+    const uint64_t env_cube_age = effective_guest_frame >= active_stage_env_cube_frame
+        ? (effective_guest_frame - active_stage_env_cube_frame)
+        : (active_stage_env_cube_frame - effective_guest_frame);
+    const bool has_env_cube = active_stage_env_cube != nullptr && env_cube_age <= 30;
     const auto& m = current_camera.projection;
     const float sx = std::copysign(1.f, m[0]);
     const float sy = std::copysign(1.f, m[5]);
@@ -956,96 +958,6 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
     SDL_PushGPUComputeUniformData(cmd, 0, params, sizeof(params));
     SDL_DispatchGPUCompute(pass, 1, 1, 1);
     SDL_EndGPUComputePass(pass);
-
-    if (const char* diag_dir = SDL_getenv("SGT_DIAG_CS07R"); diag_dir && *diag_dir && stage_lighting.course_id == 26u && !interp.replaying)
-    {
-        static uint64_t last_diag_frame = 0;
-        if (guest_frame >= last_diag_frame + 15u)
-        {
-            last_diag_frame = guest_frame;
-            SDL_GPUTransferBufferCreateInfo tb_info{};
-            tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-            tb_info.size = 64;
-            if (auto* tb = SDL_CreateGPUTransferBuffer(device, &tb_info))
-            {
-                auto* cp = SDL_BeginGPUCopyPass(cmd);
-                SDL_GPUBufferRegion src_reg{stage_ibl_buffer, 0, 64};
-                SDL_GPUTransferBufferLocation dst_loc{tb, 0};
-                SDL_DownloadFromGPUBuffer(cp, &src_reg, &dst_loc);
-                SDL_EndGPUCopyPass(cp);
-                submit_draws();
-                SDL_WaitForGPUIdle(device);
-                if (const auto* f = static_cast<const float*>(SDL_MapGPUTransferBuffer(device, tb, false)))
-                {
-                    std::fprintf(stderr,
-                        "[DIAG_IBL] f=%llu hasCube=%d age=%llu zen=(%.3f,%.3f,%.3f|%.3f) hor=(%.3f,%.3f,%.3f|%.3f) sun=(%.3f,%.3f,%.3f|v=%.2f) gnd=(%.3f,%.3f,%.3f|m=%.1f) sunDiff=(%.2f,%.2f,%.2f) amb=(%.2f,%.2f,%.2f) loc=%u cam=(%.1f,%.1f,%.1f)\n",
-                        (unsigned long long)guest_frame, int(has_env_cube),
-                        (unsigned long long)(effective_guest_frame >= active_stage_env_cube_frame ? (effective_guest_frame - active_stage_env_cube_frame) : 999999ull),
-                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
-                        stage_lighting.sun_diffuse[0], stage_lighting.sun_diffuse[1], stage_lighting.sun_diffuse[2],
-                        stage_lighting.scene_ambient[0], stage_lighting.scene_ambient[1], stage_lighting.scene_ambient[2],
-                        stage_lighting.local_light_count,
-                        current_inv_view[12], current_inv_view[13], current_inv_view[14]);
-                    std::fflush(stderr);
-                    SDL_UnmapGPUTransferBuffer(device, tb);
-                }
-                SDL_ReleaseGPUTransferBuffer(device, tb);
-            }
-            if (has_env_cube && active_stage_env_cube)
-            {
-                // Read back the 64x64 RGB565 cubemap faces and compute mean RGB per face
-                constexpr unsigned side = 64u;
-                SDL_GPUTransferBufferCreateInfo ctb_info{};
-                ctb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-                ctb_info.size = side * side * 2u * 6u;
-                if (auto* ctb = SDL_CreateGPUTransferBuffer(device, &ctb_info))
-                {
-                    auto* ccmd = draw_commands();
-                    auto* cp = SDL_BeginGPUCopyPass(ccmd);
-                    for (unsigned face = 0; face < 6u; ++face)
-                    {
-                        SDL_GPUTextureRegion src_t{};
-                        src_t.texture = active_stage_env_cube;
-                        src_t.layer = face;
-                        src_t.w = side;
-                        src_t.h = side;
-                        src_t.d = 1;
-                        SDL_GPUTextureTransferInfo dst_t{};
-                        dst_t.transfer_buffer = ctb;
-                        dst_t.offset = face * side * side * 2u;
-                        dst_t.pixels_per_row = side;
-                        dst_t.rows_per_layer = side;
-                        SDL_DownloadFromGPUTexture(cp, &src_t, &dst_t);
-                    }
-                    SDL_EndGPUCopyPass(cp);
-                    submit_draws();
-                    SDL_WaitForGPUIdle(device);
-                    if (const auto* px = static_cast<const uint16_t*>(SDL_MapGPUTransferBuffer(device, ctb, false)))
-                    {
-                        std::fprintf(stderr, "[DIAG_CUBE] f=%llu", (unsigned long long)guest_frame);
-                        for (unsigned face = 0; face < 6u; ++face)
-                        {
-                            double rs = 0, gs = 0, bs = 0;
-                            const uint16_t* fp = px + face * side * side;
-                            for (unsigned k = 0; k < side * side; ++k)
-                            {
-                                const uint16_t v = fp[k];
-                                rs += ((v >> 11) & 31u) / 31.0;
-                                gs += ((v >> 5) & 63u) / 63.0;
-                                bs += (v & 31u) / 31.0;
-                            }
-                            const double inv_n = 1.0 / double(side * side);
-                            std::fprintf(stderr, " f%u=(%.2f,%.2f,%.2f)", face, rs * inv_n, gs * inv_n, bs * inv_n);
-                        }
-                        std::fprintf(stderr, "\n");
-                        std::fflush(stderr);
-                        SDL_UnmapGPUTransferBuffer(device, ctb);
-                    }
-                    SDL_ReleaseGPUTransferBuffer(device, ctb);
-                }
-            }
-        }
-    }
 }
 
 void XboxGraphics::record_radial_wheel_hub(unsigned slot, uint32_t motion_layer, float delta_spin,
@@ -2921,6 +2833,12 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
         const float hx = (wi.wmax[0] - wi.wmin[0]) * 0.5f;
         const float hy = (wi.wmax[1] - wi.wmin[1]) * 0.5f;
         const float hz = (wi.wmax[2] - wi.wmin[2]) * 0.5f;
+        // Skip giant fogged sky/cloud dome meshes that escape the !fog_enabled sky filter.
+        if (!d.is_player_car && !parked && (hx > 300.f || hz > 300.f))
+        {
+            wi.valid = false;
+            continue;
+        }
         wi.radius = std::sqrt(hx * hx + hy * hy + hz * hz);
         wi.bounded = true;
     }
@@ -3330,37 +3248,6 @@ void XboxGraphics::render_shadow_maps(SDL_GPUTexture* source, const SceneDepth& 
             }
             SDL_EndGPURenderPass(pass);
             frame_shadows.has_csm = true;
-            if (SDL_getenv("SGT_DIAG_CS07R") && stage_lighting.course_id == 26u && !interp.replaying)
-            {
-                static uint64_t last_sh_frame = 0;
-                if (guest_frame >= last_sh_frame + 30u)
-                {
-                    last_sh_frame = guest_frame;
-                    unsigned non_car = 0;
-                    for (size_t i = 0; i < shadow_casters.size(); ++i)
-                        if (culls[i].valid && !shadow_casters[i].is_car) ++non_car;
-                    std::fprintf(stderr,
-                        "[DIAG_SH] f=%llu cache=%d opq=%zu alp=%zu casters=%zu non_car=%u c0_org=(%.1f,%.1f,%.1f,r=%.1f) plr=(%d,%.1f,%.1f,%.1f,r=%.1f)\n",
-                        (unsigned long long)guest_frame, int(use_course_cache),
-                        course_shadow_cache.opaque_chunks.size(), course_shadow_cache.alpha_chunks.size(),
-                        shadow_casters.size(), non_car,
-                        frame_shadows.sun_origins[0][0], frame_shadows.sun_origins[0][1], frame_shadows.sun_origins[0][2],
-                        frame_shadows.sun_origins[0][3] > 0.f ? 1.f / frame_shadows.sun_origins[0][3] : 0.f,
-                        int(frame_shadows.has_player), frame_shadows.player_origin[0], frame_shadows.player_origin[1], frame_shadows.player_origin[2],
-                        frame_shadows.player_origin[3] > 0.f ? 1.f / frame_shadows.player_origin[3] : 0.f);
-                    unsigned printed = 0;
-                    for (size_t i = 0; i < shadow_casters.size() && printed < 12u; ++i)
-                    {
-                        if (!culls[i].valid || shadow_casters[i].is_car) continue;
-                        const auto& wi = world_info[i];
-                        std::fprintf(stderr, "  [NONCAR %zu] bnd=%d wmin=(%.1f,%.1f,%.1f) wmax=(%.1f,%.1f,%.1f) alpha=%d cnt=%u\n",
-                            i, int(wi.bounded), wi.wmin[0], wi.wmin[1], wi.wmin[2], wi.wmax[0], wi.wmax[1], wi.wmax[2],
-                            int(shadow_casters[i].alpha_tested), shadow_casters[i].count);
-                        ++printed;
-                    }
-                    std::fflush(stderr);
-                }
-            }
         }
         else
         {
@@ -4514,6 +4401,10 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         float clip[4]{};
         for (unsigned col = 0; col < 4; ++col)
             clip[col] = l[0] * m[col] + l[1] * m[4 + col] + l[2] * m[8 + col];
+        if (display_reversed_depth())
+        {
+            clip[2] = clip[3] - clip[2];
+        }
         if (jitter_frame == guest_frame && temporal && temporal->active())
         {
             clip[0] += current_jitter_ndc[0] * clip[3];

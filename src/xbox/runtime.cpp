@@ -2833,29 +2833,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             last_camera_mode = mode;
         }
         if (graphics && c.eip == 0x16fa00)
-        {
-            if (SDL_getenv("SGT_DIAG_CS07R") && c.rd32(0x51fc60u) >= 3u && c.rd32(0x5235ccu) == 26u)
-            {
-                const uint32_t cam = c.rd32(0x4aad78u);
-                if (cam) c.wr32(cam + 0x770u, 0u);
-                static uint64_t diag_vp_count = 0;
-                if ((diag_vp_count++ % 30u) == 0u)
-                {
-                    const uint32_t car = c.rd32(0x4e3f38u);
-                    float cx = 0, cy = 0, cz = 0;
-                    if (car >= 0x10000u && car < 0xf0000000u)
-                    {
-                        cx = c.rdf32(car + 0x130u);
-                        cy = c.rdf32(car + 0x134u);
-                        cz = c.rdf32(car + 0x138u);
-                    }
-                    std::fprintf(stderr, "[DIAG_POS] vp=%llu car=(%.1f,%.1f,%.1f) cam5236d0=(%.1f,%.1f)\n",
-                        (unsigned long long)diag_vp_count, cx, cy, cz, c.rdf32(0x5236d0u), c.rdf32(0x5236d8u));
-                    std::fflush(stderr);
-                }
-            }
             graphics->set_scene_viewport(c, log);
-        }
         if (graphics && c.eip == 0x2cf90) graphics->observe_course_draw(c);
         if (trace_title && graphics && c.eip == 0x70ff0) graphics->observe_menu_draw(c);
         if (trace_title && c.eip == 0x6ee50)
@@ -2890,12 +2868,6 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         // Gathering, Online/System Link, Replays and Attract demos.
         if (c.eip == 0x127760u)
         {
-            if (SDL_getenv("SGT_DIAG_CS07R"))
-            {
-                c.wr32(0x5235ccu, 26u);
-                std::fprintf(stderr, "[DIAG] Forced course 26 (cs_07r) at 0x127760!\n");
-                std::fflush(stderr);
-            }
             const uint32_t flags = c.rd32(0x4e4300u);
             const uint32_t course = c.rd32(0x5235ccu);
             const uint32_t authored = c.rd32(0x523278u);

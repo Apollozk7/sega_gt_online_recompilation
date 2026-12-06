@@ -60,28 +60,42 @@ float linearizeIblDepth(float d)
 
 float3 decodeEnvSample(float3 sdr)
 {
-    float3 lin = decodeSRGB(saturate(sdr));
-    float l = iblLuma(lin);
-    // Gentle inverse-SDR expansion for bright sun/horizon highlights in RGB565 cubemaps.
-    return lin * (1.0 + 0.95 * l * l);
+    // Keep true linear SDR radiance without artificial quadratic gain that turns
+    // unlit white trackside walls/bridges into multi-nit sky emitters.
+    return decodeSRGB(saturate(sdr));
 }
 
-void accumulateCubeSample(float3 d, float3 sampleLin, float l, float3 sunW, float refSkyLuma, bool rejectOccluders,
+float envWallDamp(float3 sampleLin, float l, bool isNight)
+{
+    if (isNight) return 1.0;
+    float maxC = max(sampleLin.r, max(sampleLin.g, sampleLin.b));
+    float minC = min(sampleLin.r, min(sampleLin.g, sampleLin.b));
+    float sat = (maxC - minC) / max(maxC, 1e-4);
+    // Unlit white stadium canopies, concrete walls, and bridges render near-white achromatic
+    // (sRGB ~0.92..0.98 => lin ~0.82..0.96, sat < 0.12) while real sky domes are dimmer or tinted.
+    float whiteWall = smoothstep(0.50, 0.72, l) * (1.0 - smoothstep(0.06, 0.18, sat));
+    return 1.0 - 0.92 * whiteWall;
+}
+
+void accumulateCubeSample(float3 d, float3 sampleLin, float l, float wallDamp, float3 sunW, float refSkyLuma, float skyCeilLuma, bool rejectOccluders,
                           inout float4 zen, inout float4 hor, inout float4 sunS, inout float4 gnd)
 {
     float occGate = rejectOccluders ? smoothstep(refSkyLuma * 0.28, refSkyLuma * 0.68, l) : 1.0;
-    float spikeDamp = rejectOccluders ? (1.0 / (1.0 + max(l - refSkyLuma * 2.2, 0.0) * 1.4)) : 1.0;
+    float spikeDamp = (rejectOccluders ? (1.0 / (1.0 + max(l - refSkyLuma * 1.45, 0.0) * 6.0)) : 1.0) * wallDamp;
+    float3 skyLin = (l > skyCeilLuma && l > 1e-4)
+        ? sampleLin * ((skyCeilLuma + (l - skyCeilLuma) / (1.0 + (l - skyCeilLuma) * 6.0)) / l)
+        : sampleLin;
 
     if (d.y >= 0.42)
     {
-        float w = smoothstep(0.42, 0.85, d.y) * lerp(0.10, 1.0, occGate) * spikeDamp;
-        zen += float4(sampleLin * w, w);
+        float w = smoothstep(0.42, 0.85, d.y) * lerp(0.08, 1.0, occGate) * spikeDamp;
+        zen += float4(skyLin * w, w);
     }
     if (d.y >= 0.14 && d.y <= 0.56)
     {
         float wBand = saturate(1.0 - abs(d.y - 0.32) / 0.22);
         float w = wBand * lerp(0.04, 1.0, occGate) * spikeDamp;
-        hor += float4(sampleLin * w, w);
+        hor += float4(skyLin * w, w);
     }
     if (d.y < -0.18)
     {
@@ -91,8 +105,8 @@ void accumulateCubeSample(float3 d, float3 sampleLin, float l, float3 sunW, floa
     float sunDot = dot(d, sunW);
     if (sunDot > 0.30 && d.y >= 0.14)
     {
-        float w = pow(saturate((sunDot - 0.30) / 0.70), 2.0) * lerp(0.05, 1.0, occGate);
-        sunS += float4(sampleLin * w, w);
+        float w = pow(saturate((sunDot - 0.30) / 0.70), 2.0) * lerp(0.05, 1.0, occGate) * spikeDamp;
+        sunS += float4(skyLin * w, w);
     }
 }
 
@@ -113,7 +127,10 @@ void main(uint3 tid : SV_GroupThreadID)
     float3 d0 = 0, d1 = 0;
     float3 s0 = 0, s1 = 0;
     float l0 = 0, l1 = 0;
+    float wd0 = 1.0, wd1 = 1.0;
     float highSum = 0, highCnt = 0, highMax = 0;
+    float fbSkyLuma = iblLuma(max(fallbackSky.rgb, 0.002));
+    float highSampleCap = isNight ? max(fbSkyLuma * 2.0, 0.12) : max(fbSkyLuma * 1.15, 0.32);
     if (hasCube)
     {
         const float goldenAngle = 2.39996322972865332;
@@ -124,6 +141,7 @@ void main(uint3 tid : SV_GroupThreadID)
         d0 = float3(cos(p0) * r0, y0, sin(p0) * r0);
         s0 = decodeEnvSample(envCube.SampleLevel(linearSampler, d0, 0).rgb);
         l0 = iblLuma(s0);
+        wd0 = envWallDamp(s0, l0, isNight);
 
         uint k1 = k0 + 1u;
         float y1 = 1.0 - 2.0 * (float(k1) + 0.5) / 128.0;
@@ -132,22 +150,24 @@ void main(uint3 tid : SV_GroupThreadID)
         d1 = float3(cos(p1) * r1, y1, sin(p1) * r1);
         s1 = decodeEnvSample(envCube.SampleLevel(linearSampler, d1, 0).rgb);
         l1 = iblLuma(s1);
+        wd1 = envWallDamp(s1, l1, isNight);
 
         if (d0.y >= 0.45)
         {
-            highSum += l0;
-            highCnt += 1.0;
+            highSum += min(l0, highSampleCap) * wd0;
+            highCnt += wd0;
         }
         if (d1.y >= 0.45)
         {
-            highSum += l1;
-            highCnt += 1.0;
+            highSum += min(l1, highSampleCap) * wd1;
+            highCnt += wd1;
         }
-        if (d0.y >= 0.35) highMax = max(highMax, min(l0, 2.5));
-        if (d1.y >= 0.35) highMax = max(highMax, min(l1, 2.5));
+        if (d0.y >= 0.35 && wd0 > 0.5) highMax = max(highMax, min(l0, highSampleCap));
+        if (d1.y >= 0.35 && wd1 > 0.5) highMax = max(highMax, min(l1, highSampleCap));
     }
 
-    // Pass 1A: reduce reference upper-sky luminance so dark grandstand roofs / walls can be rejected.
+    // Pass 1A: reduce reference upper-sky luminance so dark grandstand roofs / walls can be rejected
+    // without letting bright white stadium canopies hijack the threshold and discard real blue sky.
     gZenith[idx] = float4(highSum, highCnt, highMax, 0.0);
     GroupMemoryBarrierWithGroupSync();
 
@@ -161,8 +181,9 @@ void main(uint3 tid : SV_GroupThreadID)
         GroupMemoryBarrierWithGroupSync();
     }
 
-    float avgHighLuma = gZenith[0].y > 0.5 ? (gZenith[0].x / gZenith[0].y) : 0.0;
-    float refSkyLuma = lerp(avgHighLuma, gZenith[0].z, 0.30);
+    float avgHighLuma = gZenith[0].y > 0.5 ? (gZenith[0].x / gZenith[0].y) : fbSkyLuma;
+    float refSkyLuma = min(lerp(avgHighLuma, max(gZenith[0].z, avgHighLuma), 0.20), isNight ? max(fbSkyLuma * 1.8, 0.10) : max(fbSkyLuma * 1.05, 0.28));
+    float skyCeilLuma = isNight ? max(fbSkyLuma * 2.2, 0.14) : max(fbSkyLuma * 1.15, 0.34);
     bool rejectOccluders = !isNight && refSkyLuma > 0.04;
     GroupMemoryBarrierWithGroupSync();
 
@@ -173,8 +194,8 @@ void main(uint3 tid : SV_GroupThreadID)
     float4 gnd = 0;
     if (hasCube)
     {
-        accumulateCubeSample(d0, s0, l0, sunW, refSkyLuma, rejectOccluders, zen, hor, sunS, gnd);
-        accumulateCubeSample(d1, s1, l1, sunW, refSkyLuma, rejectOccluders, zen, hor, sunS, gnd);
+        accumulateCubeSample(d0, s0, l0, wd0, sunW, refSkyLuma, skyCeilLuma, rejectOccluders, zen, hor, sunS, gnd);
+        accumulateCubeSample(d1, s1, l1, wd1, sunW, refSkyLuma, skyCeilLuma, rejectOccluders, zen, hor, sunS, gnd);
     }
 
     gZenith[idx] = zen;
@@ -291,6 +312,9 @@ void main(uint3 tid : SV_GroupThreadID)
         float effAlpha = alpha;
         if (cubeUsable)
         {
+            // When local trackside canopies/walls heavily occlude the cubemap upper hemisphere,
+            // damp the temporal update rate so the established sky dome holds steady through bridges.
+            float cubeSkyCov = saturate((cubeZen.w + cubeHor.w - 3.0) / 14.0);
             zenRgb = cubeZen.rgb / max(cubeZen.w, 1e-4);
             horRgb = cubeHor.rgb / max(cubeHor.w, 1e-4);
             sunRgb = cubeSun.w > 0.05 ? (cubeSun.rgb / cubeSun.w) : lerp(horRgb, zenRgb, 0.35);
@@ -299,6 +323,10 @@ void main(uint3 tid : SV_GroupThreadID)
             gndRgb = lerp(gndL.xxx, gndRgb, 0.72);
             liveValid = 1.0;
             sourceMode = 1.0;
+            if (alpha < 0.999 && prevValid > 0.5)
+            {
+                effAlpha = alpha * lerp(0.08, 1.0, cubeSkyCov);
+            }
         }
         else if (hasScene)
         {
