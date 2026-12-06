@@ -1199,6 +1199,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                 if (const char* env_rtgi = SDL_getenv("SGT_PATH_TRACED_GI"); env_rtgi && *env_rtgi)
                     rtgi_on = env_rtgi[0] != '0';
                 f.rtgi = rtgi_on;
+                if (rtgi_on) f.ssr = false;
             }
             f.shafts = sgt::host::renderer_volumetric_lighting(f.renderer);
             f.gtao = sgt::host::renderer_gtao(f.renderer);

@@ -290,6 +290,10 @@ void present(Field& f, int index)
     }
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
+    if (f.key == "path_traced_gi")
+        f.exclusive_with = "ssr";
+    if (f.key == "ssr")
+        f.exclusive_with = "path_traced_gi";
     if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
         f.depends_on = "enabled";
     if (f.key == "feedback_gain")
@@ -561,6 +565,21 @@ std::vector<Field> restore()
             f.value = "fsr";
         if (f.unavailable)
             f.value = f.initial;
+    }
+    // Path-Traced GI and SSR are mutually exclusive: enabling Path-Traced GI disables SSR.
+    bool rtgi_enabled = false;
+    for (const auto& f : fields)
+    {
+        if (f.section == "graphics" && f.key == "path_traced_gi" && f.value == "true")
+            rtgi_enabled = true;
+    }
+    if (rtgi_enabled)
+    {
+        for (auto& f : fields)
+        {
+            if (f.section == "graphics" && f.key == "ssr")
+                f.value = "false";
+        }
     }
     return fields;
 }
@@ -966,11 +985,14 @@ int verify_launcher()
             field.choices != std::vector<std::string>{"off", "dlss", "fsr", "xess"})
             throw std::runtime_error("Unexpected upscaler choices in launcher");
     }
-    const auto merged = launch_settings({"graphics.pbr=false", "graphics.screen_space_lighting=false", "graphics.ssr=false", "graphics.gran_turismo_7_tonemapping=false"});
+    const auto merged = launch_settings({"graphics.pbr=false", "graphics.screen_space_lighting=false", "graphics.path_traced_gi=false", "graphics.ssr=false", "graphics.gran_turismo_7_tonemapping=false"});
     if (merged.graphics.track_lighting || merged.graphics.headlight_illumination ||
-        merged.graphics.gtao || merged.graphics.ssgi ||
+        merged.graphics.gtao || merged.graphics.ssgi || merged.graphics.path_traced_gi ||
         merged.graphics.dynamic_reflections || merged.graphics.auto_exposure || merged.graphics.fxaa)
         throw std::runtime_error("Merged graphics toggles did not propagate");
+    const auto rtgi_mutex = launch_settings({"graphics.path_traced_gi=true", "graphics.ssr=true"});
+    if (!rtgi_mutex.graphics.path_traced_gi || rtgi_mutex.graphics.ssr || !rtgi_mutex.graphics.dynamic_reflections)
+        throw std::runtime_error("Path-Traced GI did not disable mutually exclusive SSR");
     imported.close();
     std::ifstream baseline(saved_path, std::ios::binary);
     const std::string valid_text{std::istreambuf_iterator<char>(baseline), std::istreambuf_iterator<char>()};

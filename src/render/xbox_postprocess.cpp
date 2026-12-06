@@ -4365,19 +4365,37 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
     const unsigned full_w = width * target_scale(source), full_h = height * target_scale(source);
     const unsigned src_w = (source == active_dlss_scene_color && active_dlss_scene_w) ? active_dlss_scene_w : full_w;
     const unsigned src_h = (source == active_dlss_scene_color && active_dlss_scene_h) ? active_dlss_scene_h : full_h;
-    const bool resolve_baseline = use_ssr && depth_image != scene_depths.end() && source == baseline_source &&
-        depth_image->second.texture == baseline_depth && current_camera.valid &&
+    const bool raw_indirect = (use_ssgi || use_rtgi) && depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
-    const bool ssr_pbr_ready = use_ssr && use_pbr && depth_image != scene_depths.end() &&
+    if (raw_indirect && use_rtgi && !rtgi)
+    {
+        rtgi = std::make_unique<sgt::host::RtgiSystem>(device);
+        if (!rtgi_logged_status)
+        {
+            log << rtgi->status_message() << "\n" << std::flush;
+            rtgi_logged_status = true;
+        }
+    }
+    const bool rtgi_active = raw_indirect && use_rtgi && rtgi && rtgi->supported();
+    const bool indirect = rtgi_active || (use_ssgi && raw_indirect);
+
+    const bool pbr_refl_targets_ready = use_pbr && depth_image != scene_depths.end() &&
         pbr_spec_target && pbr_spec_source == source && pbr_spec_depth == depth_image->second.texture &&
         pbr_spec_width == src_w && pbr_spec_height == src_h &&
         ssr_surface_target && ssr_surface_source == source && ssr_surface_depth == depth_image->second.texture &&
         ssr_surface_width == src_w && ssr_surface_height == src_h &&
         current_camera.valid && current_camera.projection[0] && current_camera.projection[5] &&
         current_camera.projection[11];
-    const bool resolve_ssr = ssr_pbr_ready || resolve_baseline;
+    // Path-Traced GI and SSR are mutually exclusive: RTGI disables SSR and uses DXR 1.1 RT reflections instead.
+    const bool resolve_baseline = use_ssr && !rtgi_active && depth_image != scene_depths.end() && source == baseline_source &&
+        depth_image->second.texture == baseline_depth && current_camera.valid &&
+        current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
+    const bool ssr_pbr_ready = use_ssr && !rtgi_active && pbr_refl_targets_ready;
+    const bool rt_refl_pbr_ready = rtgi_active && pbr_refl_targets_ready;
+    const bool refl_pbr_ready = ssr_pbr_ready || rt_refl_pbr_ready;
+    const bool resolve_ssr = ssr_pbr_ready || resolve_baseline || rt_refl_pbr_ready;
     if (resolve_ssr) ssr_frame = guest_frame;
-    if (!use_ssr && race_depth && check_geometry && ssr_apply.verified)
+    if ((!use_ssr || rtgi_active) && race_depth && check_geometry && ssr_apply.verified)
     {
         ssr_apply.verified = false;
         log << "Race bypassed screen-space reflections.\n" << std::flush;
@@ -4394,19 +4412,6 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         camera_blur.verified = true;
         log << "Moving race camera bypassed motion blur.\n" << std::flush;
     }
-    const bool raw_indirect = (use_ssgi || use_rtgi) && depth_image != scene_depths.end() && current_camera.valid &&
-        current_camera.projection[0] && current_camera.projection[5] && current_camera.projection[11];
-    if (raw_indirect && use_rtgi && !rtgi)
-    {
-        rtgi = std::make_unique<sgt::host::RtgiSystem>(device);
-        if (!rtgi_logged_status)
-        {
-            log << rtgi->status_message() << "\n" << std::flush;
-            rtgi_logged_status = true;
-        }
-    }
-    const bool rtgi_active = raw_indirect && use_rtgi && rtgi && rtgi->supported();
-    const bool indirect = rtgi_active || (use_ssgi && raw_indirect);
     const bool ao = use_gtao && ao_intensity > 0 && depth_image != scene_depths.end() && current_camera.valid &&
         current_camera.projection[0] && current_camera.projection[5];
     if (!use_ssgi && !use_rtgi && race_depth && check_geometry && ssgi_apply.verified)
@@ -5255,14 +5260,21 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 }
             }
         }
-        if (filter == &ssr_apply && !(rtgi_refl_output && ssr_pbr_ready))
+        if (filter == &ssr_apply)
         {
-            sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp = prof_mark;
-            auto* ssr_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
-            input = apply_fidelityfx_ssr(input, source, depth_image->second.texture, depth_image->second.projection,
-                                         ssr_w, ssr_h, w, h, ssr_out, parked, ssr_pbr_ready, resolve_baseline,
-                                         has_scene_velocity, frame_mirror_rect, log, ssr_cp);
-            continue;
+            if (rtgi_active)
+            {
+                if (!rtgi_refl_output || !rt_refl_pbr_ready) continue;
+            }
+            else
+            {
+                sgt::host::ScreenSpaceReflections::PassCheckpoint ssr_cp = prof_mark;
+                auto* ssr_out = pick_color_pool(w, h, input, pre_ao_scene, source, nullptr);
+                input = apply_fidelityfx_ssr(input, source, depth_image->second.texture, depth_image->second.projection,
+                                             ssr_w, ssr_h, w, h, ssr_out, parked, ssr_pbr_ready, resolve_baseline,
+                                             has_scene_velocity, frame_mirror_rect, log, ssr_cp);
+                continue;
+            }
         }
         if (filter == &dof_composite)
         {
@@ -5530,8 +5542,8 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
             const SDL_GPUTextureSamplerBinding inputs[]{
                 {scene, screen_sampler},
                 {depth_image->second.texture, point_sampler()},
-                {ssr_pbr_ready ? pbr_spec_target : scene, point_sampler()},
-                {ssr_pbr_ready ? ssr_surface_target : scene, point_sampler()},
+                {refl_pbr_ready ? pbr_spec_target : scene, point_sampler()},
+                {refl_pbr_ready ? ssr_surface_target : scene, point_sampler()},
                 {resolve_baseline && race_baseline ? race_baseline : scene, point_sampler()},
                 {ao_geometry.output ? ao_geometry.output : scene, point_sampler()},
                 {rtgi_refl_output ? rtgi_refl_output : scene, screen_sampler}};
@@ -5916,7 +5928,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
         {
             const auto& m = current_camera.projection;
             const std::array<float, 4> focal{std::abs(m[0] / m[11]), std::abs(m[5] / m[11]), m[8] / m[11] + vp_ndc_x, m[9] / m[11] + vp_ndc_y};
-            const unsigned ssr_flags = (ssr_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
+            const unsigned ssr_flags = (refl_pbr_ready ? 1u : 0u) | (resolve_baseline ? 2u : 0u) |
                                        (extended_scene_active() ? 4u : 0u) | (parked ? 8u : 0u) |
                                        (rtgi_refl_output ? 16u : 0u);
             const std::array<float, 4> constants[]{

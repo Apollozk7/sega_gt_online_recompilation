@@ -1278,8 +1278,10 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
         result.graphics.track_lighting = result.graphics.pbr;
     if (!seen_flags.count("headlight_illumination"))
         result.graphics.headlight_illumination = result.graphics.pbr;
+    if (result.graphics.path_traced_gi)
+        result.graphics.ssr = false;
     if (!seen_flags.count("dynamic_reflections"))
-        result.graphics.dynamic_reflections = result.graphics.ssr;
+        result.graphics.dynamic_reflections = result.graphics.ssr || result.graphics.path_traced_gi;
     if (!seen_flags.count("auto_exposure"))
         result.graphics.auto_exposure = result.graphics.gran_turismo_7_tonemapping;
     if (!seen_flags.count("game.car_shop_turntable"))
@@ -1574,6 +1576,7 @@ bool renderer_pbr(SDL_Renderer* renderer)
 bool renderer_ssr(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
+           !renderer_path_traced_gi(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.ssr", true);
 }
 
