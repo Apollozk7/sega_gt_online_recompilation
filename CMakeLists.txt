@@ -46,11 +46,17 @@ add_executable(sega_gt_online
     src/app/crash_report.cpp
     src/app/auto_updater.cpp
     src/app/graphics_settings.cpp
+    src/app/settings_parser.cpp
 
     # Original Xbox runtime, kernel services, disc, threads, files, saves, net
     src/xbox/runtime.cpp
+    src/xbox/guest_faults.cpp
     src/xbox/disc.cpp
     src/xbox/native_services.cpp
+    src/xbox/d3d_lighting_services.cpp
+    src/xbox/d3d_device_services.cpp
+    src/xbox/sega_material_services.cpp
+    src/xbox/sega_math_services.cpp
     src/xbox/threads.cpp
     src/xbox/memory.cpp
     src/xbox/files.cpp
@@ -62,12 +68,18 @@ add_executable(sega_gt_online
 
     # GPU renderer, PBR materials, post-processing, upscalers, UI text & icons
     src/render/xbox_graphics.cpp
+    src/render/xbox_command_submission.cpp
+    src/render/xbox_geometry_cache.cpp
+    src/render/xbox_pushbuffer.cpp
     src/render/xbox_postprocess.cpp
+    src/render/xbox_stage_env.cpp
+    src/render/xbox_shadows.cpp
     src/render/xbox_textures.cpp
     src/render/hd_textures.cpp
     src/render/xbox_draw.cpp
     src/render/inferred_materials.cpp
     src/render/xbox_interpolation.cpp
+    src/render/xbox_photo_session.cpp
     src/render/contact_shadows.cpp
     src/render/cortao.cpp
     src/render/rtgi.cpp
@@ -85,13 +97,21 @@ add_executable(sega_gt_online
     src/audio/xbox_audio.cpp
     src/audio/hrtf_tables.cpp
 
-    # Gamepad, DualSense haptics & racing wheel input
+    # Gamepad, DualSense haptics, driving camera & racing wheel input
     src/input/xbox_input.cpp
+    src/input/driving_camera.cpp
+    src/input/xbox_input_verify.cpp
     src/input/wheel_input.cpp
     src/input/wheel_setup.cpp
 
-    # Quality-of-life enhancements & localization
+    # Quality-of-life enhancements, mods & localization
     src/qol/xbox_qol.cpp
+    src/qol/showroom_garage.cpp
+    src/qol/custom_single_race.cpp
+    src/qol/online_parts_mod.cpp
+    src/qol/career_mods.cpp
+    src/qol/parts_dyno_overlay.cpp
+    src/qol/unused_cars_shop.cpp
     src/qol/photo_mode.cpp
     src/qol/paint_studio.cpp
     src/qol/greek_localization.cpp
@@ -101,6 +121,7 @@ target_include_directories(sega_gt_online PRIVATE src)
 target_compile_definitions(sega_gt_online PRIVATE XBE_SHA256="${identity}")
 set_source_files_properties(
     src/xbox/runtime.cpp
+    src/xbox/guest_faults.cpp
     src/xbox/files.cpp
     src/xbox/career_backups.cpp
     src/xbox/threads.cpp
@@ -403,7 +424,6 @@ if(WIN32)
     compile_rt_compute_shader(rtgi_resolve         "${SHADER_SRC_DIR}/rtgi_resolve.comp.hlsl"         DEPENDS ${RTGI_DEPS})
     compile_rt_compute_shader(rtgi_reflect         "${SHADER_SRC_DIR}/rtgi_reflect.comp.hlsl"         DEPENDS ${RTGI_DEPS})
 endif()
-# Screen-space reflections & UI upscaler removed; remaining compute shaders:
 
 add_custom_target(compiled_shaders DEPENDS ${COMPILED_SHADERS})
 add_dependencies(sega_gt_online compiled_shaders)

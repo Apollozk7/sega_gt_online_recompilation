@@ -2,9 +2,9 @@
 #include <SDL3/SDL.h>
 #include <array>
 #include <filesystem>
+#include <istream>
 #include <string>
 #include <tuple>
-#include <istream>
 #include "input/wheel_input.h"
 
 namespace sgt::host
@@ -27,21 +27,8 @@ struct OcclusionSettings
 
     bool operator==(const OcclusionSettings& o) const
     {
-        return std::tie(gtao_bent_normals, gtao_radius, gtao_intensity,
-                        screen_space_shadows_intensity, screen_space_shadows_surface_thickness,
-                        screen_space_shadows_bilinear_threshold, screen_space_shadows_contrast,
-                        screen_space_shadows_samples, screen_space_shadows_hard_samples,
-                        screen_space_shadows_fade_samples, screen_space_shadows_ignore_edge_pixels,
-                        screen_space_shadows_bilinear_sampling_offset,
-                        screen_space_shadows_precision_offset) ==
-               std::tie(o.gtao_bent_normals, o.gtao_radius, o.gtao_intensity,
-                        o.screen_space_shadows_intensity, o.screen_space_shadows_surface_thickness,
-                        o.screen_space_shadows_bilinear_threshold, o.screen_space_shadows_contrast,
-                        o.screen_space_shadows_samples, o.screen_space_shadows_hard_samples,
-                        o.screen_space_shadows_fade_samples,
-                        o.screen_space_shadows_ignore_edge_pixels,
-                        o.screen_space_shadows_bilinear_sampling_offset,
-                        o.screen_space_shadows_precision_offset);
+        return std::tie(gtao_bent_normals, gtao_radius, gtao_intensity, screen_space_shadows_intensity, screen_space_shadows_surface_thickness, screen_space_shadows_bilinear_threshold, screen_space_shadows_contrast, screen_space_shadows_samples, screen_space_shadows_hard_samples, screen_space_shadows_fade_samples, screen_space_shadows_ignore_edge_pixels, screen_space_shadows_bilinear_sampling_offset, screen_space_shadows_precision_offset) ==
+               std::tie(o.gtao_bent_normals, o.gtao_radius, o.gtao_intensity, o.screen_space_shadows_intensity, o.screen_space_shadows_surface_thickness, o.screen_space_shadows_bilinear_threshold, o.screen_space_shadows_contrast, o.screen_space_shadows_samples, o.screen_space_shadows_hard_samples, o.screen_space_shadows_fade_samples, o.screen_space_shadows_ignore_edge_pixels, o.screen_space_shadows_bilinear_sampling_offset, o.screen_space_shadows_precision_offset);
     }
 
     bool operator!=(const OcclusionSettings& o) const
@@ -52,8 +39,6 @@ struct OcclusionSettings
 
 struct GameplaySettings
 {
-
-
     int ai_difficulty = -1; // -1 follows event progression; 0..4 are authored skill tiers.
     int race_extra_laps = 0; // 0..20 extra laps added to offline circuit races.
     bool goods_preview_360_rotation = true;
@@ -154,18 +139,17 @@ struct GraphicsSettings
         return backend == "auto" ? nullptr : backend.c_str();
     }
 
-    SDL_GPUDevice* create_gpu() const;
     SDL_Renderer* create_renderer(SDL_Window*) const;
 };
 
 // Ctrl+G is a temporary comparison override; individual settings are retained.
 void request_graphics_toggle();
+
+// Graphics & display renderer property queries.
 bool renderer_graphics_upgrades(SDL_Renderer*);
 unsigned renderer_resolution_multiplier(SDL_Renderer*);
 unsigned renderer_race_frame_limit(SDL_Renderer*);
 bool renderer_anisotropic_filtering(SDL_Renderer*);
-bool renderer_widescreen(SDL_Renderer*);
-bool renderer_hd(SDL_Renderer*);
 bool renderer_widescreen_ui_layout(SDL_Renderer*);
 float renderer_camera_aspect(SDL_Renderer*);
 bool renderer_hdr(SDL_Renderer*);
@@ -173,6 +157,8 @@ bool renderer_fxaa(SDL_Renderer*);
 bool renderer_motion_blur(SDL_Renderer*);
 bool renderer_depth_of_field(SDL_Renderer*);
 bool renderer_hd_textures(SDL_Renderer*);
+bool renderer_pbr(SDL_Renderer*);
+bool renderer_gtao(SDL_Renderer*);
 bool renderer_shadows(SDL_Renderer*);
 bool renderer_ssr(SDL_Renderer*);
 bool renderer_ssgi(SDL_Renderer*);
@@ -180,23 +166,14 @@ bool renderer_path_traced_gi(SDL_Renderer*);
 bool renderer_volumetric_lighting(SDL_Renderer*);
 bool renderer_bloom(SDL_Renderer*);
 bool renderer_gt7_tonemapping(SDL_Renderer*);
-bool renderer_material_detail(SDL_Renderer*);
 bool renderer_cas(SDL_Renderer*);
-bool renderer_headlight_projector(SDL_Renderer*);
-bool renderer_ggx_multiscattering(SDL_Renderer*);
-bool renderer_histogram_exposure(SDL_Renderer*);
-bool renderer_distributed_reflection_filtering(SDL_Renderer*);
 bool renderer_track_lighting(SDL_Renderer*);
 bool renderer_headlight_illumination(SDL_Renderer*);
-bool renderer_headlight_shadows(SDL_Renderer*);
 bool renderer_dynamic_reflections(SDL_Renderer*);
-bool renderer_reflection_parallax(SDL_Renderer*);
-bool renderer_environment_lighting(SDL_Renderer*);
 bool renderer_auto_exposure(SDL_Renderer*);
-bool renderer_specular_antialiasing(SDL_Renderer*);
-bool renderer_temporal_gtao(SDL_Renderer*);
+OcclusionSettings renderer_occlusion_settings(SDL_Renderer*);
 
-unsigned renderer_ai_skill(SDL_Renderer*, unsigned event_skill);
+// Camera, QoL & mod renderer property queries.
 bool renderer_goods_preview_360_rotation(SDL_Renderer*);
 bool renderer_driving_camera_orbit(SDL_Renderer*);
 int renderer_camera_fov(SDL_Renderer*);
@@ -224,14 +201,11 @@ int renderer_career_grid_size(SDL_Renderer*);
 std::string renderer_career_prize_multiplier(SDL_Renderer*);
 std::string renderer_randomizer_seed(SDL_Renderer*);
 bool renderer_speedometer_mph(SDL_Renderer*);
-bool renderer_pbr(SDL_Renderer*);
-bool renderer_gtao(SDL_Renderer*);
-bool renderer_screen_space_shadows(SDL_Renderer*);
-OcclusionSettings renderer_occlusion_settings(SDL_Renderer*);
-void verify_hdr_output(SDL_Renderer*);
 
 // Missing default file uses defaults; an explicitly requested path must exist.
-inline constexpr std::array<const char*, 7> xbox_languages{"english", "japanese", "german", "french", "spanish", "italian", "greek"};
+inline constexpr std::array<const char*, 7> xbox_languages{
+    "english", "japanese", "german", "french", "spanish", "italian", "greek"};
+
 struct PcSettings
 {
     GraphicsSettings graphics;
@@ -240,14 +214,16 @@ struct PcSettings
     unsigned console_language = 1;
     std::filesystem::path iso;
     std::string system_link_peer;
-    std::string online_directory, online_directory_key, online_name = "Player";
+    std::string online_directory;
+    std::string online_directory_key;
+    std::string online_name = "Player";
 };
 
 PcSettings load_pc_settings(const std::filesystem::path&, bool required, bool migrate = true);
-PcSettings parse_pc_settings(std::istream&, const std::filesystem::path&, bool legacy = false);
+PcSettings parse_pc_settings(std::istream&, const std::filesystem::path&, bool migrate = false);
+
 // Poll/debounce the per-renderer settings watcher at safe frame boundaries.
 void poll_graphics_settings(SDL_Renderer*);
-std::filesystem::path renderer_settings_file(SDL_Renderer*);
 bool apply_window_mode(SDL_Window* window, const std::string& mode);
 void toggle_window_fullscreen(SDL_Window* window, SDL_Renderer* renderer);
 } // namespace sgt::host

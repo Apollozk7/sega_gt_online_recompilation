@@ -109,4 +109,9 @@ inline bool texture_filter_supported(uint32_t filter)
     return (filter & 0xe000) == 0x2000 && minify >= 1 && minify <= 6 && (magnify == 1 || magnify == 2);
 }
 
+inline std::string filter_pipeline_key(const char* name, SDL_GPUTextureFormat format, unsigned num_targets)
+{
+    return std::string(name) + "|" + std::to_string(unsigned(format)) + "|" + std::to_string(num_targets);
+}
+
 } // namespace sgt::render

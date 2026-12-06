@@ -106,7 +106,7 @@ public:
     // Synthesize a 16-slot spline-following starting grid when total_cars exceeds a course's baked table (0x10d4c0).
     void prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, std::ostream& log);
 
-    // Called from D3DDevice_SetTransform(WORLD) in xbox_platform.cpp to rotate the
+    // Called from D3DDevice_SetTransform(WORLD) in native_services.cpp to rotate the
     // showroom turntable assembly (car, platform, railing/fence, signs, reflection, shadow)
     // in lockstep while keeping the surrounding room walls and ceiling stationary.
     void apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr, uint32_t caller_16f8a0);

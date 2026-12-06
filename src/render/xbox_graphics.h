@@ -1,4 +1,17 @@
 #pragma once
+// XboxGraphics — NV2A GPU emulator & modern PBR/post-processing renderer.
+// Implementation is split by subsystem across src/render/:
+//   xbox_graphics.cpp           Device lifecycle, display/HDR/present, render targets, readbacks, write barriers
+//   xbox_command_submission.cpp Command buffer submission, draw stream uploads, strip/polygon indices, fences
+//   xbox_geometry_cache.cpp     Vertex attribute fetch, packed strip expansion, static GPU cache, draw entry points
+//   xbox_pushbuffer.cpp         NV2A pushbuffer command decoder, render/texture/combiner state, locks & tiles
+//   xbox_draw.cpp               Draw pipeline resolution, PBR material inference, textured mesh rendering
+//   xbox_textures.cpp           Swizzled/DXT/palette texture decoding, mipmaps, HD texture pack lookup
+//   xbox_stage_env.cpp          Visibility queries, stage/sky IBL lighting, camera sampling, upscaler & warmup
+//   xbox_shadows.cpp            Shadow map pipelines, course static shadow cache, CSM, dynamic headlights
+//   xbox_postprocess.cpp        Exposure metering, bloom, DoF, FidelityFX SSR, AO/SSGI/shafts, tone map, FG
+//   xbox_interpolation.cpp      60 Hz -> high-FPS frame recording & matrix/vertex interpolation replay
+//   xbox_photo_session.cpp      Photo Mode session lifecycle, guest camera hook, clean PNG capture
 #include "cpu.h"
 #include "app/crash_report.h"
 #include "app/frame_stats.h"
@@ -1797,122 +1810,16 @@ public:
     CombinerCacheKey pending_combiner_key{};
     uint32_t pending_combiner_in_dirty = 0;
     uint32_t pending_combiner_prev_abcd = 0, pending_combiner_prev_efg = 0;
-    bool apply_combiner_cache(unsigned slot, const CombinerCacheKey& key, uint32_t& dev_flags, uint32_t& dirty)
-    {
-        const auto& e = combiner_cache[slot];
-        if (!e.valid || !(e.key == key)) return false;
-        for (unsigned s = 0; s < 8; ++s)
-        {
-            set_combiner_word(combiners[s].rgb_inputs, e.rgb_in[s]);
-            set_combiner_word(combiners[s].alpha_inputs, e.alpha_in[s]);
-            set_combiner_word(combiners[s].rgb_outputs, e.rgb_out[s]);
-            set_combiner_word(combiners[s].alpha_outputs, e.alpha_out[s]);
-        }
-        set_combiner_word(combiner_control, e.out_combiner_control);
-        if (e.touched_final)
-        {
-            set_combiner_word(final_abcd, e.out_final_abcd);
-            set_combiner_word(final_efg, e.out_final_efg);
-        }
-        dev_flags = e.out_dev_flags;
-        dirty = (dirty & ~e.out_dirty_clear) | e.out_dirty_or;
-        return true;
-    }
-    void begin_combiner_capture(unsigned slot, const CombinerCacheKey& key, uint32_t in_dirty)
-    {
-        pending_combiner_capture = true;
-        pending_combiner_slot = slot;
-        pending_combiner_key = key;
-        pending_combiner_in_dirty = in_dirty;
-        pending_combiner_prev_abcd = final_abcd;
-        pending_combiner_prev_efg = final_efg;
-    }
-    void finish_combiner_capture(uint32_t out_dev_flags, uint32_t out_dirty)
-    {
-        if (!pending_combiner_capture) return;
-        pending_combiner_capture = false;
-        auto& e = combiner_cache[pending_combiner_slot];
-        e.valid = true;
-        e.key = pending_combiner_key;
-        for (unsigned s = 0; s < 8; ++s)
-        {
-            e.rgb_in[s] = combiners[s].rgb_inputs;
-            e.alpha_in[s] = combiners[s].alpha_inputs;
-            e.rgb_out[s] = combiners[s].rgb_outputs;
-            e.alpha_out[s] = combiners[s].alpha_outputs;
-        }
-        e.out_combiner_control = combiner_control;
-        e.touched_final = (final_abcd != pending_combiner_prev_abcd) || (final_efg != pending_combiner_prev_efg);
-        e.out_final_abcd = final_abcd;
-        e.out_final_efg = final_efg;
-        e.out_dev_flags = out_dev_flags;
-        e.out_dirty_or = out_dirty & ~pending_combiner_in_dirty;
-        e.out_dirty_clear = pending_combiner_in_dirty & ~out_dirty;
-    }
+    bool apply_combiner_cache(unsigned slot, const CombinerCacheKey& key, uint32_t& dev_flags, uint32_t& dirty);
+    void begin_combiner_capture(unsigned slot, const CombinerCacheKey& key, uint32_t in_dirty);
+    void finish_combiner_capture(uint32_t out_dev_flags, uint32_t out_dirty);
     void record_light_color_call() { if (profile_end_ms) ++profile_light_color_calls; }
     void record_inverse_transform() { if (profile_end_ms) ++profile_inverse_transforms; }
     void record_transform(bool product)
     {
         if (profile_end_ms) ++(product ? profile_transform_products : profile_transform_packets);
     }
-    explicit XboxGraphics(SDL_Renderer* host)
-        : renderer(host), device(SDL_GetGPURendererDevice(host)), frame_stats(host),
-          hdr_output(sgt::host::renderer_hdr(host)),
-          float_scene(hdr_output || SDL_GPUTextureSupportsFormat(
-              device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
-              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)),
-          rgba_target_format(float_scene ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM),
-          render_scale(sgt::host::renderer_resolution_multiplier(host)),
-          anisotropic_filtering(sgt::host::renderer_anisotropic_filtering(host)), use_mirror(sgt::host::renderer_graphics_upgrades(host)),
-          use_exposure(sgt::host::renderer_auto_exposure(host)), use_fxaa(sgt::host::renderer_fxaa(host)), use_tonemap(sgt::host::renderer_gt7_tonemapping(host)),
-          use_cas(sgt::host::renderer_cas(host)), use_bloom(sgt::host::renderer_bloom(host)), use_motion_blur(sgt::host::renderer_motion_blur(host)), use_dof(sgt::host::renderer_depth_of_field(host)),
-          mirror_scale(unsigned(SDL_GetNumberProperty(SDL_GetRendererProperties(host), "sgt.mirror_resolution_multiplier", 1)))
-    {
-        update_hdr_display();
-        active_camera_aspect.store(sgt::host::renderer_camera_aspect(host), std::memory_order_relaxed);
-        active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(host), std::memory_order_relaxed);
-        const auto settings = SDL_GetRendererProperties(host);
-        high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
-        use_hd_textures = sgt::host::renderer_hd_textures(host);
-        if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
-            use_hd_textures = env_hd[0] != '0';
-        hd_texture_pack.initialize();
-        temporal_provider = SDL_GetStringProperty(settings, "sgt.upscaler", "off");
-        if (temporal_provider == "auto")
-            temporal_provider = SDL_GetBooleanProperty(settings, "sgt.dlss.enabled", true) ? "dlss" : "off";
-        if (std::string_view(SDL_GetGPUDeviceDriver(device)) != "direct3d12") temporal_provider = "off";
-        temporal_mode = SDL_GetStringProperty(settings, ("sgt." + temporal_provider + ".mode").c_str(), "quality");
-        const auto properties = SDL_GetGPUDeviceProperties(device);
-        begin_occlusion = reinterpret_cast<BeginOcclusion>(SDL_GetPointerProperty(properties, "sgt.d3d12.begin_occlusion", nullptr));
-        resolve_occlusion = reinterpret_cast<ResolveOcclusion>(SDL_GetPointerProperty(properties, "sgt.d3d12.resolve_occlusion", nullptr));
-        if (!resolve_occlusion || SDL_getenv("SGT_REFERENCE_VISIBILITY")) begin_occlusion = nullptr;
-        mark_submission = reinterpret_cast<MarkSubmission>(SDL_GetPointerProperty(properties, "sgt.d3d12.mark_submission", nullptr));
-        signal_queue = reinterpret_cast<SignalQueue>(SDL_GetPointerProperty(properties, "sgt.d3d12.signal_queue", nullptr));
-        share_vertex_uniform = reinterpret_cast<ShareVertexUniform>(SDL_GetPointerProperty(properties, "sgt.d3d12.share_vertex_uniform", nullptr));
-        // Only use persistently-mapped draw/static buffers when the GPU supports D3D12_HEAP_TYPE_GPU_UPLOAD (ReBAR).
-        // Without it, SGT_CreateMappedDrawBuffer falls back to D3D12_HEAP_TYPE_UPLOAD (system RAM over PCIe),
-        // which forces every vertex fetch, index fetch, and draw_table/draw_lights shader read across the PCIe bus.
-        const bool has_gpu_upload_heap = SDL_GetBooleanProperty(properties, "sgt.d3d12.gpu_upload_heap", false) &&
-            !SDL_getenv("SGT_FORCE_NO_GPU_UPLOAD_HEAP");
-        if (has_gpu_upload_heap)
-        {
-            create_mapped_draw = reinterpret_cast<CreateDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.create_draw_buffer", nullptr));
-            map_mapped_draw = reinterpret_cast<MapDrawBuffer>(SDL_GetPointerProperty(properties, "sgt.d3d12.map_draw_buffer", nullptr));
-        }
-        dedicated_vram_mb = sgt::host::d3d12_dedicated_vram_mb();
-        low_vram = (dedicated_vram_mb > 0 && dedicated_vram_mb <= 4096) || SDL_getenv("SGT_LOW_VRAM") != nullptr;
-        if (low_vram)
-        {
-            static_packed_capacity = 786432;             // 24 MiB of 32B StaticVertex
-            static_expanded_capacity = 16u * 1024u * 1024u; // 16 MiB of packed DrawVertex
-            static_ib_capacity = 3u * 1024u * 1024u;     // 6 MiB of uint16_t indices
-            sun_cascade_size = 1024;                     // 2048x2048 atlas (16 MB vs 64 MB)
-            player_shadow_size = 1024;                   // 1024x1024 (4 MB vs 16 MB)
-            point_shadow_size = 768;                     // 2304x1536 atlas (13.5 MB vs 54 MB)
-        }
-        prev_use_mirror = use_mirror;
-        start_pipeline_warmup();
-    }
+    explicit XboxGraphics(SDL_Renderer* host);
     bool prev_use_mirror = true;
     void release_enhanced_resources();
     XboxInterpolationState interp{};

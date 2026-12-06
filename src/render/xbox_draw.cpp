@@ -4204,7 +4204,6 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !points && !projected_texture && !preview && !showroom_floor_pass &&
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480)
     {
-        const uint32_t scene_id = cpu.rd32(0x51fc60);
         if ((scene_id < 3u || indexed_mesh.owner == 0) && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX)
         {
             const auto& mv = model_view[0];
@@ -4226,9 +4225,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         ((!surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480) || active_split_vp != nullptr) &&
         (!blend.enable_blend || alpha_test))
     {
-        const uint32_t scene_id = cpu.rd32(0x51fc60);
-        const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
-        const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
+        const bool is_sky = !indexed_car && course_scene && !fog_enabled;
+        const bool baked_static_course = !indexed_car && course_scene && course_shadow_cache.valid &&
             course_shadow_cache.has_baked_material(indexed_material);
         const auto& mv = model_view[0];
         const float view_det = active_split_vp ? active_split_vp->camera.view_det
@@ -4404,9 +4402,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 && surface_clip.h >= 480 &&
         (!blend.enable_blend || alpha_test || showroom_floor_tile_pass) && count >= 3)
     {
-        const uint32_t scene_id = cpu.rd32(0x51fc60);
-        const bool is_sky = !indexed_car && is_course_scene(scene_id) && !fog_enabled;
-        const bool baked_static_course = !indexed_car && is_course_scene(scene_id) && course_shadow_cache.valid &&
+        const bool is_sky = !indexed_car && course_scene && !fog_enabled;
+        const bool baked_static_course = !indexed_car && course_scene && course_shadow_cache.valid &&
             course_shadow_cache.has_baked_material(indexed_material);
         const auto& mv = model_view[0];
         const float view_det = current_camera.view_det;

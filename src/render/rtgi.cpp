@@ -44,6 +44,10 @@ constexpr uint32_t kPassesPerFrame = 5u;      // Trace, Temporal, Spatial, Resol
 constexpr uint32_t kDescriptorsPerFrame = kDescriptorsPerPass * kPassesPerFrame;
 constexpr uint32_t kTotalHeapDescriptors = kDescriptorsPerFrame * kFrameRing;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // D3D12 CBV requires 256-byte alignment padding
+#endif
 struct alignas(256) RtgiConstantsGpu
 {
     std::array<float, 4> projection;
@@ -74,6 +78,9 @@ struct alignas(256) RtgiConstantsGpu
     std::array<RtgiLocalLight, 4> local_lights;
     std::array<RtgiHeadlight, 6> headlights;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 struct RtInstanceMetaGpu
 {
