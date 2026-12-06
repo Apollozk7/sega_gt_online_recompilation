@@ -1875,7 +1875,10 @@ public:
     XboxInterpolationState interp{};
     float interp_blur_scale = 1.0f;
     bool interp_recording_active() const { return (interp.enabled || interp.photo_recording_frame) && interp.scene_active && !interp.replaying && interp.current != nullptr; }
-    bool is_interp_active() const { return interp.enabled && interp.scene_active && !interp.ready.empty(); }
+    bool is_interp_active() const { return !interp.photo_active && interp.enabled && interp.scene_active && !interp.ready.empty(); }
+    bool is_photo_active() const { return interp.photo_active; }
+    bool is_photo_rerender_in_flight() const { return interp.photo_active && interp.photo_rerender_in_flight; }
+    void note_photo_guest_camera_applied() { interp.photo_guest_cam_applied = true; }
     bool is_guest_surface_recordable(SDL_GPUTexture* target) const;
     void update_interpolation_policy(bool from_main_thread, std::ostream* log = nullptr);
     void begin_interp_recording();
@@ -1905,7 +1908,10 @@ public:
     sgt::host::PhotoMode* photo_mode = nullptr;
     XboxAudio* photo_audio = nullptr;
     const std::atomic_bool* quit_flag = nullptr;
-    void run_photo_mode_loop(XboxFrameRecording& rec, std::ostream& log);
+    void begin_photo_mode_session(Cpu& cpu, std::unique_ptr<XboxFrameRecording> rec, std::ostream& log);
+    void drive_photo_mode_loop(Cpu& cpu, std::ostream& log, bool present_immediately);
+    void end_photo_mode_session(Cpu* cpu);
+    void apply_photo_guest_hook(Cpu& cpu);
     void present_photo_display(bool capture_clean_photo, std::ostream& log);
 
     XboxQol* qol = nullptr;

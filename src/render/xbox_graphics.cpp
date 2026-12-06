@@ -1053,19 +1053,59 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         {
             std::unique_ptr<XboxFrameRecording> photo_rec = std::move(interp.current);
             interp.photo_recording_frame = false;
-            interp.scene_active = interp.enabled && frame_is_3d;
-            if (photo_rec)
+            if (interp.photo_active && interp.photo_rerender_in_flight)
             {
-                if (frame_is_3d && photo_mode)
+                interp.photo_rerender_in_flight = false;
+                if (photo_rec)
                 {
-                    populate_interp_frame_metadata(*photo_rec, surfaces[slot]);
-                    run_photo_mode_loop(*photo_rec, log);
+                    if (frame_is_3d)
+                    {
+                        populate_interp_frame_metadata(*photo_rec, surfaces[slot]);
+                        photo_rec->photo_guest_cam_applied = interp.photo_guest_cam_applied;
+                        if (interp.photo_rec)
+                        {
+                            interp.pool.push_back(std::move(interp.photo_rec));
+                        }
+                        interp.photo_rec = std::move(photo_rec);
+                        interp.photo_rec->uploaded = false;
+                    }
+                    else
+                    {
+                        interp.pool.push_back(std::move(photo_rec));
+                    }
                 }
-                interp.pool.push_back(std::move(photo_rec));
+                interp.photo_has_rendered_cam = true;
+                interp.photo_rendered_view = interp.photo_requested_view;
+                interp.photo_rendered_proj = interp.photo_requested_proj;
+                drive_photo_mode_loop(cpu, log, true);
+                if (!interp.photo_active)
+                {
+                    interp.scene_active = interp.enabled && frame_is_3d;
+                    if (interp.enabled && interp.scene_active && !interp.current)
+                    {
+                        begin_interp_recording();
+                    }
+                }
             }
-            if (interp.enabled && interp.scene_active)
+            else
             {
-                begin_interp_recording();
+                interp.scene_active = interp.enabled && frame_is_3d;
+                if (photo_rec)
+                {
+                    if (frame_is_3d && photo_mode)
+                    {
+                        populate_interp_frame_metadata(*photo_rec, surfaces[slot]);
+                        begin_photo_mode_session(cpu, std::move(photo_rec), log);
+                    }
+                    else
+                    {
+                        interp.pool.push_back(std::move(photo_rec));
+                    }
+                }
+                if (!interp.photo_active && interp.enabled && interp.scene_active && !interp.current)
+                {
+                    begin_interp_recording();
+                }
             }
         }
         else
@@ -1073,7 +1113,13 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
             finish_interp_recording(surfaces[slot], log, frame_is_3d);
             if (photo_mode && photo_mode->consume_enter_request() && frame_is_3d && !interp.ready.empty())
             {
-                run_photo_mode_loop(*interp.ready.back(), log);
+                std::unique_ptr<XboxFrameRecording> photo_rec = std::move(interp.ready.back());
+                interp.ready.pop_back();
+                begin_photo_mode_session(cpu, std::move(photo_rec), log);
+            }
+            if (!interp.photo_active && interp.enabled && interp.scene_active && !interp.current)
+            {
+                begin_interp_recording();
             }
         }
         draw_unused_catalog_name = false;
@@ -6134,7 +6180,7 @@ void XboxGraphics::process_commands(Cpu& cpu, std::ostream& log, uint32_t put)
                 {
                     const unsigned vblank_interval = (value >> 5) & 3u;
                     present(cpu, (value >> 5) & ~15u, log);
-                    if (vblank_interval) pending_flip_interval = vblank_interval;
+                    if (vblank_interval && !interp.photo_active) pending_flip_interval = vblank_interval;
                 }
                 else if (value) cpu.stop(cpu.eip, "Xbox GPU software trap");
                 break;

@@ -109,6 +109,7 @@ struct XboxInterpClearOp
     float clear_depth = 1.0f;
     uint8_t clear_stencil = 0;
     bool partial = false;
+    bool is_mirror = false;
     SDL_Rect clear_rect{};
     bool clears_scene = false;
     bool clears_baseline = false;
@@ -328,6 +329,7 @@ struct XboxFrameRecording
     bool uploaded = false;
     bool presented_once = false;
     float last_shown_t = -1.0f;
+    bool photo_guest_cam_applied = false;
 
     // Last recorded filter_scene source for mapping subsequent draw/quad samplers.
     SDL_GPUTexture* recorded_filter_source = nullptr;
@@ -371,6 +373,7 @@ struct XboxFrameRecording
         uploaded = false;
         presented_once = false;
         last_shown_t = -1.0f;
+        photo_guest_cam_applied = false;
         recorded_filter_source = nullptr;
         recorded_filter_rev = 0;
     }
@@ -479,8 +482,34 @@ struct XboxInterpolationState
     // Settings poll timer during replay.
     Uint64 next_settings_poll = 0;
 
-    // Photo Mode state.
+    // Photo Mode state (persists across frozen guest re-render passes for live culling).
+    struct PhotoGuestSavedState
+    {
+        bool saved = false;
+        uint32_t actor_addr = 0;
+        std::array<uint32_t, 56> actor_dwords{};
+        std::array<uint32_t, 3> cam_pos_dwords{};
+        std::array<uint32_t, 3> cam_ang_dwords{};
+        uint32_t active_override_actor = 0;
+        uint32_t saved_idle_timer = 0;
+        uint32_t saved_state_counter = 0;
+        uint32_t car_vis_actor = 0;
+        uint32_t car_vis_orig_mode = 0;
+    };
+
     bool photo_recording_frame = false;
     bool photo_active = false;
     bool photo_grade_applied = false;
+    bool photo_rerender_in_flight = false;
+    bool photo_guest_cam_applied = false;
+    bool photo_has_rendered_cam = false;
+    bool photo_pending_capture = false;
+    uint64_t photo_last_present_ns = 0;
+    std::array<float, 16> photo_rendered_view{};
+    std::array<float, 16> photo_rendered_proj{};
+    std::array<float, 16> photo_requested_view{};
+    std::array<float, 16> photo_requested_proj{};
+    std::array<XboxFrameRecording::CarWorld, 16> photo_saved_car_worlds{};
+    std::unique_ptr<XboxFrameRecording> photo_rec;
+    PhotoGuestSavedState photo_saved{};
 };

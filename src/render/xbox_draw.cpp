@@ -5430,6 +5430,7 @@ void XboxGraphics::clear_region(uint32_t mask, int aux_target)
         cop.clear_depth = unpack_clear_depth();
         cop.clear_stencil = uint8_t(clear_zstencil);
         cop.partial = true;
+        cop.is_mirror = mirror_active || (mirror_view.w && SDL_RectsEqual(&clear_rect, &mirror_view));
         cop.clear_rect = clear_rect;
         record_interp_clear(cop);
     }

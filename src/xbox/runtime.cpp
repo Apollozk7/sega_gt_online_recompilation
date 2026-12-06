@@ -3750,9 +3750,17 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
              c.eip == 0x117e66 || c.eip == 0x1192a1 || c.eip == 0x1195bf || c.eip == 0x1252b0 ||
              c.eip == 0x128e40))
             input->qol->observe(c, input->is_unused_selected(), input->unused_showroom, log);
-        if (input && (c.eip == 0x15655 || c.eip == 0x17657 || c.eip == 0x2260b || c.eip == 0x22658 || c.eip == 0x2fe10))
+        const bool photo_rerender = graphics && graphics->is_photo_rerender_in_flight();
+        if (photo_rerender &&
+            (c.eip == 0x2fe10u || c.eip == 0x2fe40u || c.eip == 0x2fea4u || c.eip == 0x411f0u ||
+             c.eip == 0x6a3edu || c.eip == 0x6f180u || c.eip == 0x6fe80u ||
+             c.eip == 0xaad90u || c.eip == 0xaae71u || c.eip == 0xaaed4u))
+        {
+            graphics->apply_photo_guest_hook(c);
+        }
+        if (!photo_rerender && input && (c.eip == 0x15655 || c.eip == 0x17657 || c.eip == 0x2260b || c.eip == 0x22658 || c.eip == 0x2fe10))
             input->camera(c, virtual_memory, log);
-        if (input && (c.eip == 0x411f0 || c.eip == 0x6a3ed))
+        if (!photo_rerender && input && (c.eip == 0x411f0 || c.eip == 0x6a3ed))
             input->car_visibility(c, log);
     };
     FastDispatchTable fast_dispatch;
@@ -3761,10 +3769,10 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     }, &fast_dispatch);
     if (graphics) fast_dispatch.add_tag(0x2078f0, 2);
     for (uint32_t pc : {
-        0x1461au, 0x15655u, 0x17657u, 0x2260bu, 0x22658u, 0x2cf90u, 0x2fa90u, 0x2fe10u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x376c0u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
+        0x1461au, 0x15655u, 0x17657u, 0x2260bu, 0x22658u, 0x2cf90u, 0x2fa90u, 0x2fe10u, 0x2fe40u, 0x2fea4u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x376c0u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
         0x3fd90u, 0x40180u, 0x40600u, 0x411f0u,
         0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x880b8u, 0x895ddu, 0x8b5d1u, 0x8b631u, 0x8b6c6u, 0x8cd60u, 0x8d120u, 0x8d4c5u, 0x8d6ebu, 0x8e6fau, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
-        0xa46c0u, 0xa9c60u, 0xb10f0u, 0xb2f00u, 0xb3322u, 0xb336cu, 0xb33a8u, 0xb354du, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u, 0xc62d8u,
+        0xa46c0u, 0xa9c60u, 0xaad90u, 0xaae71u, 0xaaed4u, 0xb10f0u, 0xb2f00u, 0xb3322u, 0xb336cu, 0xb33a8u, 0xb354du, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xc0fc0u, 0xc40f0u, 0xc62d8u,
         0x1149d0u, 0x114c90u, 0x114cf9u, 0x1151b0u, 0x116ba0u, 0x117e66u, 0x1192a1u, 0x1195bfu, 0x11f40cu, 0x1252b0u, 0x127760u, 0x128e40u, 0x149bb0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);
     if (trace_title || race_cheat || fixed_quick_grid || profile_race || check_local || check_options ||
@@ -3894,7 +3902,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         {
             if (const unsigned flip_interval = graphics->take_flip_interval())
             {
-                if (!profile_race)
+                if (!profile_race && !graphics->is_photo_active())
                 {
                     const uint64_t target = last_flip_vblank + flip_interval;
                     if (vblank_count < target)
@@ -4084,7 +4092,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             c.eip = c.pop32();
             c.r[4] += 20;
             c.r[0] = 0;
-            if (!c.rd32(device + 0x1dc0)) threads.wait(c, device + 0x1dbc);
+            if (!c.rd32(device + 0x1dc0) && !(graphics && graphics->is_photo_active())) threads.wait(c, device + 0x1dbc);
             if (!saw_vblank_wait)
             {
                 log << "Xbox D3D waited for the PAL vertical blank.\n" << std::flush;
