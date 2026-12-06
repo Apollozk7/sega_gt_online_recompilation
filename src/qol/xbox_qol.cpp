@@ -204,6 +204,7 @@ XboxQol::XboxQol(SDL_Renderer* renderer, bool automated)
     {
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
+        settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
     }
 }
 
@@ -235,6 +236,7 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
         settings.remember_menus = host::renderer_qol(renderer, "remember_menu_selections");
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
+        settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
     }
 
     const bool active_input = report_has_activity(port0_report);
@@ -975,6 +977,15 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     if (c.eip == 0x1151b0 || c.eip == 0x116ba0 || c.eip == 0x117e66 || c.eip == 0x128e40)
     {
         observe_online_upgrade_parts(c, log);
+        return;
+    }
+
+    // 2c. Unrestricted upgrades mod: mask per-car Parts Shop restriction flags (bits 0..2 at slot+0x0b)
+    // across parts_shop_category_catalog (0x1149d0) and restore cleanly on return.
+    if (c.eip == 0x1149d0 || c.eip == 0x114c90 || c.eip == 0x114cf9 ||
+        c.eip == 0x1192a1 || c.eip == 0x1195bf)
+    {
+        observe_unrestricted_upgrades(c);
         return;
     }
 
@@ -1940,5 +1951,52 @@ void XboxQol::observe_online_upgrade_parts(Cpu& c, std::ostream& log)
         }
         (void)log;
         return;
+    }
+}
+
+void XboxQol::observe_unrestricted_upgrades(Cpu& c)
+{
+    // Restore original per-car restriction flags on any return from parts_shop_category_catalog (0x1149d0).
+    if (c.eip == 0x114cf9 || c.eip == 0x1192a1 || c.eip == 0x1195bf)
+    {
+        if (unrestricted_upgrades_overridden)
+        {
+            c.wr8(unrestricted_upgrades_flags_addr, unrestricted_upgrades_saved_flags);
+            unrestricted_upgrades_overridden = false;
+        }
+        return;
+    }
+
+    // 0x114c90 calls 0x1149d0 via an in-page jump when dialog state is 0xf and shop mode != 3.
+    if (c.eip == 0x114c90)
+    {
+        if (c.rd32(c.r[1] - 0x204u) == 3u || c.rd32(c.r[1] - 0x20cu) != 0xfu)
+            return;
+    }
+
+    bool enabled = false;
+    {
+        std::lock_guard guard(lock);
+        enabled = settings.unrestricted_upgrades;
+    }
+    if (!enabled || unrestricted_upgrades_overridden)
+        return;
+
+    // Active garage slot flags byte (0x004e448c + slot * 0x2a0 + 0x0b):
+    // bit 0 = Parts Shop locked to Overhaul/Goods (Bugatti Veyron),
+    // bit 1 = Bolt-on Turbo blocked for NA car, bit 2 = Weight Reduction blocked.
+    // Factory turbo / NA Tune exclusivity (+0xf2 & 0x10, +0x231, +0x237) stays untouched.
+    const uint16_t slot = c.rd16(0x004e448au);
+    if (slot >= 351u)
+        return;
+
+    const uint32_t flags_addr = 0x004e448cu + uint32_t(slot) * 0x2a0u + 0x0bu;
+    const uint8_t orig_flags = c.rd8(flags_addr);
+    if ((orig_flags & 0x07u) != 0)
+    {
+        unrestricted_upgrades_flags_addr = flags_addr;
+        unrestricted_upgrades_saved_flags = orig_flags;
+        unrestricted_upgrades_overridden = true;
+        c.wr8(flags_addr, static_cast<uint8_t>(orig_flags & ~0x07u));
     }
 }

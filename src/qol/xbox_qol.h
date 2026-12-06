@@ -136,6 +136,7 @@ private:
         bool remember_menus = false;
         bool custom_single_race_opponents = false;
         bool enable_online_upgrade_parts = true;
+        bool unrestricted_upgrades = false;
     };
 
     struct CustomRaceSlot
@@ -249,6 +250,11 @@ private:
     bool online_parts_mask_overridden = false;
     uint32_t online_parts_saved_mask = 0;
 
+    // Unrestricted Parts Shop upgrades mod state (emulation thread).
+    bool unrestricted_upgrades_overridden = false;
+    uint32_t unrestricted_upgrades_flags_addr = 0;
+    uint8_t unrestricted_upgrades_saved_flags = 0;
+
     void ensure_maker_table(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
     void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
@@ -257,6 +263,7 @@ private:
     void update_showroom_comparison(Cpu& c, uint32_t shop_obj);
     void observe_custom_single_race(Cpu& c, std::ostream& log);
     void observe_online_upgrade_parts(Cpu& c, std::ostream& log);
+    void observe_unrestricted_upgrades(Cpu& c);
     void apply_online_upgrade_parts_message_pointers(Cpu& c, bool enable);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
     void refresh_overlay_locked(uint64_t now_ms);

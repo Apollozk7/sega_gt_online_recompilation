@@ -42,6 +42,7 @@ constexpr GameplayFlag qol_flags[]{
     {"garage_sorting_favourites", &GameplaySettings::garage_sorting_favourites},
     {"quick_race_retry", &GameplaySettings::quick_race_retry},
     {"custom_single_race_opponents", &GameplaySettings::custom_single_race_opponents},
+    {"unrestricted_upgrades", &GameplaySettings::unrestricted_upgrades},
     {"remember_menu_selections", &GameplaySettings::remember_menu_selections},
     {"ps5_controller_prompts", &GameplaySettings::ps5_controller_prompts},
     {"showroom_inspection_controls", &GameplaySettings::showroom_inspection_controls},
@@ -1804,6 +1805,12 @@ bool renderer_enable_online_upgrade_parts(SDL_Renderer* renderer)
 {
     return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
                                   "sgt.enable_online_upgrade_parts", true);
+}
+
+bool renderer_unrestricted_upgrades(SDL_Renderer* renderer)
+{
+    return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
+                                  "sgt.unrestricted_upgrades", false);
 }
 
 bool renderer_speedometer_mph(SDL_Renderer* renderer)

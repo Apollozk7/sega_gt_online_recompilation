@@ -77,6 +77,7 @@ struct GameplaySettings
     bool garage_sorting_favourites = true;
     bool quick_race_retry = true;
     bool custom_single_race_opponents = false;
+    bool unrestricted_upgrades = false;
     bool remember_menu_selections = true;
     bool ps5_controller_prompts = true;
     bool showroom_inspection_controls = true;
@@ -199,6 +200,7 @@ bool renderer_hide_car_scene_ui_on_idle(SDL_Renderer*);
 bool renderer_enable_unused_cars(SDL_Renderer*);
 bool renderer_enable_online_prize_cars(SDL_Renderer*);
 bool renderer_enable_online_upgrade_parts(SDL_Renderer*);
+bool renderer_unrestricted_upgrades(SDL_Renderer*);
 bool renderer_speedometer_mph(SDL_Renderer*);
 bool renderer_pbr(SDL_Renderer*);
 bool renderer_gtao(SDL_Renderer*);
