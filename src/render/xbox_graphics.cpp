@@ -1439,6 +1439,10 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                          std::string("vs ") + drive_str(cmp.active_drive), 0);
             }
         }
+        if (f.graphics.paint_studio)
+        {
+            f.graphics.paint_studio->draw_overlay(f.renderer, f.graphics.is_photo_active());
+        }
         if (f.hdr_capture && f.texture)
         {
             // Read the composed floating-point SDL backbuffer, including the HUD.

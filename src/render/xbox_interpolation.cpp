@@ -1327,6 +1327,10 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
                          std::string("vs ") + drive_str(cmp.active_drive), 0);
             }
         }
+        if (g.paint_studio)
+        {
+            g.paint_studio->draw_overlay(g.renderer, g.is_photo_active());
+        }
         sgt::host::capture_requested_photo(g.renderer);
         g.configure_frame_generation_for_present(f.texture != nullptr);
         if (!SDL_RenderPresent(g.renderer))

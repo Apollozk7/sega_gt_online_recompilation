@@ -186,11 +186,14 @@ const Presentation presentation[]{
     {"game", "custom_single_race_opponents", mods_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "unrestricted_upgrades", mods_section, L"Unrestricted upgrades", "Remove per-car Parts Shop locks (Weight Reduction, Bolt-on Turbo, Bugatti Veyron)"},
+    {"game", "custom_paint_studio", mods_section, L"Custom paint studio", "Repaint owned cars in the Garage with custom colors and PBR finishes ($1,500 per respray)"},
     {"game", "all_cars_buyable", mods_section, L"All cars buyable", "Make prize-only, stage-locked, Chronicle and Live cars buyable in their retail showrooms"},
     {"game", "randomize_car_prices", mods_section, L"Randomize car prices", "Shuffle showroom and sell prices across all cars using the seed"},
     {"game", "randomize_prize_cars", mods_section, L"Randomize prize cars", "Shuffle the 31 Career prize cars across Official & Event races, or pick any retail car"},
     {"game", "randomize_career_rivals", mods_section, L"Randomize career rivals", "Replace AI opponents in Career Official and Event races (class-matched or any car)"},
-    {"game", "randomizer_seed", mods_section, L"Randomizer seed", "Shared seed for car price, prize car and rival randomizers (blank = default)"},
+    {"game", "random_starter_car", mods_section, L"Random starter car", "Start a new Career already owning a random car (Starter tier <= $20k or Any car)"},
+    {"game", "starting_cash", mods_section, L"Starting cash", "Starting credits for a new Career"},
+    {"game", "randomizer_seed", mods_section, L"Randomizer seed", "Shared seed for price, prize, rival and starter car randomizers (blank = default)"},
     {"game", "developer_cheats", mods_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
@@ -337,6 +340,10 @@ void present(Field& f, int index)
         f.choices = {"off", "shuffle", "any"};
     if (f.key == "randomize_career_rivals")
         f.choices = {"off", "class", "any"};
+    if (f.key == "random_starter_car")
+        f.choices = {"off", "starter", "any"};
+    if (f.key == "starting_cash")
+        f.choices = {"13000", "25000", "50000", "100000", "250000", "1000000"};
     if (f.key == "language")
         f.choices.assign(xbox_languages.begin(), xbox_languages.end());
     if (f.key == "mirror_resolution_multiplier")
@@ -646,6 +653,17 @@ std::wstring segment_label(const Field& f, const std::string& value)
         return value == "shuffle" ? L"Shuffle" : value == "any" ? L"Any car" : L"Off";
     if (f.key == "randomize_career_rivals")
         return value == "class" ? L"Class-matched" : value == "any" ? L"Any car" : L"Off";
+    if (f.key == "random_starter_car")
+        return value == "starter" ? L"Starter tier" : value == "any" ? L"Any car" : L"Off";
+    if (f.key == "starting_cash")
+    {
+        if (value == "13000") return L"Original ($13,000)";
+        if (value == "25000") return L"$25,000";
+        if (value == "50000") return L"$50,000";
+        if (value == "100000") return L"$100,000";
+        if (value == "250000") return L"$250,000";
+        if (value == "1000000") return L"$1,000,000";
+    }
     if (value == "ultra_performance")
         return L"Ultra Performance";
     auto label = wide(value);
@@ -988,9 +1006,12 @@ int verify_launcher()
         parsed.graphics.gameplay.camera_look_to_apex != 15)
         throw std::runtime_error("Launcher lost the camera tuning settings");
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
-    if (!parsed.graphics.gameplay.all_cars_buyable || !parsed.graphics.gameplay.randomize_car_prices ||
+    if (!parsed.graphics.gameplay.custom_paint_studio ||
+        !parsed.graphics.gameplay.all_cars_buyable || !parsed.graphics.gameplay.randomize_car_prices ||
         parsed.graphics.gameplay.randomize_prize_cars != "any" ||
         parsed.graphics.gameplay.randomize_career_rivals != "any" ||
+        parsed.graphics.gameplay.random_starter_car != "any" ||
+        parsed.graphics.gameplay.starting_cash != 1000000 ||
         parsed.graphics.gameplay.randomizer_seed != "SEGA_2002")
         throw std::runtime_error("Launcher lost the career randomizer settings");
     for (const auto& field : profile)
@@ -1101,6 +1122,8 @@ int verify_launcher()
                                                {"game.race_extra_laps=2", "game.race_extra_laps=3"},
                                                {"game.randomize_prize_cars=invalid"},
                                                {"game.randomize_career_rivals=invalid"},
+                                               {"game.random_starter_car=invalid"},
+                                               {"game.starting_cash=9999"},
                                                {"game.randomizer_seed=bad!seed"},
                                                {"game.randomizer_seed=this_seed_is_way_too_long"},
                                                {"game.skip_intro=true", "game.skip_intro=false"}})

@@ -3664,17 +3664,52 @@ uint32_t begin_material_draw(Cpu& cpu, XboxFiles& files, XboxGraphics* graphics,
         cpu.r[2] = cpu.rd32(material + 4) ^ cpu.rd32(0x628d14);
         changed = (cpu.r[2] & 14) != 0;
     }
+    const auto custom_paint = graphics ? graphics->resolve_custom_car_paint(cpu, material) : sgt::host::ResolvedPaint{};
+    if (custom_paint.active)
+    {
+        changed = true;
+    }
     if (changed)
     {
+        std::array<uint32_t, 12> saved_material_words{};
+        if (custom_paint.active)
+        {
+            for (uint32_t i = 0; i < 12u; ++i)
+            {
+                saved_material_words[i] = cpu.rd32(material + 0x34u + i * 4u);
+            }
+            const auto wr_f32 = [&](uint32_t addr, float v)
+            {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                cpu.wr32(addr, bits);
+            };
+            wr_f32(material + 0x34u, custom_paint.r);
+            wr_f32(material + 0x38u, custom_paint.g);
+            wr_f32(material + 0x3cu, custom_paint.b);
+            wr_f32(material + 0x44u, custom_paint.amb_r);
+            wr_f32(material + 0x48u, custom_paint.amb_g);
+            wr_f32(material + 0x4cu, custom_paint.amb_b);
+            wr_f32(material + 0x54u, custom_paint.spec_r);
+            wr_f32(material + 0x58u, custom_paint.spec_g);
+            wr_f32(material + 0x5cu, custom_paint.spec_b);
+        }
         cpu.r[0] = material + 0x34;
         cpu.push32(cpu.r[0]);
         cpu.push32(0x171e71);
         cpu.eip = 0x205ab0;
         if (graphics) graphics->consume_commands_inline(cpu, log);
         const auto next = set_material(cpu, files, graphics, input, audio, log);
+        if (custom_paint.active)
+        {
+            for (uint32_t i = 0; i < 12u; ++i)
+            {
+                cpu.wr32(material + 0x34u + i * 4u, saved_material_words[i]);
+            }
+        }
         if (next != 0x171e71) return next;
         cpu.r[1] = cpu.rd32(material + 0x1c);
-        cpu.wr32(0x628cdc, cpu.r[1]);
+        cpu.wr32(0x628cdc, custom_paint.active ? 0xdeadbeefu : cpu.r[1]);
         cpu.r[2] = cpu.rd32(material + 0x20);
         cpu.wr32(0x628cc4, cpu.r[2]);
         cpu.r[0] = cpu.rd32(material + 0x24);

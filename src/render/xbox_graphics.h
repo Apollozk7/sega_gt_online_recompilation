@@ -12,6 +12,7 @@
 #include "render/hd_textures.h"
 #include "render/xbox_interpolation.h"
 #include "render/xbox_stage_lighting.h"
+#include "qol/paint_studio.h"
 #include <SDL3/SDL.h>
 #include <array>
 #include <atomic>
@@ -1525,6 +1526,34 @@ public:
         deferred_motion_material = 0;
         deferred_motion_mesh = {};
     }
+    sgt::host::ResolvedPaint resolve_custom_car_paint(const Cpu& cpu, uint32_t material) const
+    {
+        if (!paint_studio || !paint_studio->enabled() || !material)
+        {
+            return {};
+        }
+        if ((cpu.rd8(material + 0xe0u) & 1u) == 0u)
+        {
+            return {};
+        }
+        bool is_car = false;
+        XboxCarMesh mesh{};
+        if (deferred_motion_stack && cpu.fs_base == deferred_motion_thread && deferred_motion_material == material)
+        {
+            is_car = true;
+            mesh = deferred_motion_mesh;
+        }
+        else if (active_car_stack && cpu.fs_base == active_car_thread && cpu.r[4] < active_car_stack)
+        {
+            is_car = true;
+            mesh = active_car_mesh;
+        }
+        if (!is_car || mesh.rotating_wheel() || mesh.corner != UINT32_MAX)
+        {
+            return {};
+        }
+        return paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), mesh.owner);
+    }
     uint32_t read_completion(Cpu& cpu, std::ostream& log);
     void retire_visibility(Cpu&, std::ostream&, bool wait);
     void record_busy_visibility() { if (profile_end_ms) ++profile_busy_reports; }
@@ -1920,6 +1949,7 @@ public:
     void record_interp_quad_strip(const XboxInterpQuadStripOp& op, const void* quads_data, uint32_t quad_count);
 
     sgt::host::PhotoMode* photo_mode = nullptr;
+    sgt::host::PaintStudio* paint_studio = nullptr;
     XboxAudio* photo_audio = nullptr;
     const std::atomic_bool* quit_flag = nullptr;
     void begin_photo_mode_session(Cpu& cpu, std::unique_ptr<XboxFrameRecording> rec, std::ostream& log);

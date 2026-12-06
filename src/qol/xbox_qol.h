@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <map>
 #include <mutex>
@@ -12,6 +13,10 @@
 
 struct SDL_Renderer;
 class XboxVirtualMemory;
+namespace sgt::host
+{
+class PaintStudio;
+}
 
 struct XboxQolComparison
 {
@@ -48,6 +53,7 @@ public:
     };
 
     explicit XboxQol(SDL_Renderer* renderer = nullptr, bool automated = false);
+    sgt::host::PaintStudio* paint_studio = nullptr;
 
     // Called from main thread inside XboxInput::sample() with raw port 0 report.
     void sample_host(const std::array<uint8_t, 18>& port0_report, bool window_focused);
@@ -57,6 +63,7 @@ public:
 
     // Guest observer entry points (emulation thread).
     void observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log);
+    void on_new_career_initialized(Cpu& c, const std::function<void(uint16_t)>& init_stock_car, std::ostream& log);
 
     // Patch or restore Parts Shop / Garage tier names and descriptions in the Xbox UTF-16 message table (0x0045b6a8).
     void sync_online_upgrade_parts_messages(Cpu& c, XboxVirtualMemory& memory, unsigned console_language, std::ostream& log);
@@ -137,9 +144,12 @@ private:
         bool custom_single_race_opponents = false;
         bool enable_online_upgrade_parts = true;
         bool unrestricted_upgrades = false;
+        bool custom_paint_studio = false;
         bool randomize_car_prices = false;
         std::string randomize_prize_cars = "off";
         std::string randomize_career_rivals = "off";
+        std::string random_starter_car = "off";
+        int starting_cash = 13000;
         std::string randomizer_seed;
     };
 

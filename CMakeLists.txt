@@ -93,6 +93,7 @@ add_executable(sega_gt_online
     # Quality-of-life enhancements & localization
     src/qol/xbox_qol.cpp
     src/qol/photo_mode.cpp
+    src/qol/paint_studio.cpp
     src/qol/greek_localization.cpp
 )
 

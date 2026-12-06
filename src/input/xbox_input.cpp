@@ -3,6 +3,7 @@
 #include "input/driver_camera.h"
 #include "render/xbox_graphics.h"
 #include "xbox/memory.h"
+#include "qol/paint_studio.h"
 #include "qol/photo_mode.h"
 #include "qol/xbox_qol.h"
 #include "qol/greek_localization.h"
@@ -403,6 +404,12 @@ void XboxInput::sample()
         {
             photo_mode->sample_gamepad(report, focused);
             photo_mode->mask_guest_input(report);
+        }
+        if (i == 0 && paint_studio)
+        {
+            const bool photo_active = photo_mode && photo_mode->is_active();
+            paint_studio->sample_gamepad(report, focused, photo_active);
+            paint_studio->mask_guest_input(report, photo_active);
         }
         if (report != pad.report) { pad.report = report; ++pad.packet; }
     }

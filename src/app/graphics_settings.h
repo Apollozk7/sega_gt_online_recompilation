@@ -78,10 +78,15 @@ struct GameplaySettings
     bool quick_race_retry = true;
     bool custom_single_race_opponents = false;
     bool unrestricted_upgrades = false;
+    bool custom_paint_studio = false;
     bool all_cars_buyable = false;
     bool randomize_car_prices = false;
     std::string randomize_prize_cars = "off";
     std::string randomize_career_rivals = "off";
+    std::string random_starter_car = "off";
+    int starting_cash = 13000;
+    int career_grid_size = 6; // 6 (original), 8, 10, 12, 14 or 16 cars in Career circuit races.
+    std::string career_prize_multiplier = "1x"; // 1x (original), 1.5x, 2x, 2.5x or 3x Career cash prizes.
     std::string randomizer_seed;
     bool remember_menu_selections = true;
     bool ps5_controller_prompts = true;
@@ -208,10 +213,15 @@ bool renderer_enable_unused_cars(SDL_Renderer*);
 bool renderer_enable_online_prize_cars(SDL_Renderer*);
 bool renderer_enable_online_upgrade_parts(SDL_Renderer*);
 bool renderer_unrestricted_upgrades(SDL_Renderer*);
+bool renderer_custom_paint_studio(SDL_Renderer*);
 bool renderer_all_cars_buyable(SDL_Renderer*);
 bool renderer_randomize_car_prices(SDL_Renderer*);
 std::string renderer_randomize_prize_cars(SDL_Renderer*);
 std::string renderer_randomize_career_rivals(SDL_Renderer*);
+std::string renderer_random_starter_car(SDL_Renderer*);
+int renderer_starting_cash(SDL_Renderer*);
+int renderer_career_grid_size(SDL_Renderer*);
+std::string renderer_career_prize_multiplier(SDL_Renderer*);
 std::string renderer_randomizer_seed(SDL_Renderer*);
 bool renderer_speedometer_mph(SDL_Renderer*);
 bool renderer_pbr(SDL_Renderer*);

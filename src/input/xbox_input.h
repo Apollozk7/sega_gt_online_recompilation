@@ -14,6 +14,7 @@ class XboxQol;
 namespace sgt::host
 {
 class GameInput;
+class PaintStudio;
 class PhotoMode;
 }
 void verify_xbox_input(std::ostream& log);
@@ -84,6 +85,7 @@ public:
     explicit XboxInput(sgt::host::GameInput& input, SDL_Renderer* renderer = nullptr, bool verify_camera = false) : input(input), renderer(renderer), verify_camera(verify_camera) {}
     XboxQol* qol = nullptr;
     sgt::host::PhotoMode* photo_mode = nullptr;
+    sgt::host::PaintStudio* paint_studio = nullptr;
     std::pair<bool, bool> backup_controls();
     bool retried_results = false;
     void race_results(Cpu& cpu, std::ostream& log);

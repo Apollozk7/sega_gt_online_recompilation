@@ -1,4 +1,5 @@
 #include "qol/xbox_qol.h"
+#include "qol/paint_studio.h"
 #include "input/game_input.h"
 #include "app/graphics_settings.h"
 #include "app/package_paths.h"
@@ -6,11 +7,13 @@
 #include "xbox/memory.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <numeric>
 #include <ostream>
+#include <random>
 #include <sstream>
 #include <string_view>
 #ifdef _WIN32
@@ -207,9 +210,12 @@ XboxQol::XboxQol(SDL_Renderer* renderer, bool automated)
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
         settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
+        settings.custom_paint_studio = host::renderer_custom_paint_studio(renderer);
         settings.randomize_car_prices = host::renderer_randomize_car_prices(renderer);
         settings.randomize_prize_cars = host::renderer_randomize_prize_cars(renderer);
         settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
+        settings.random_starter_car = host::renderer_random_starter_car(renderer);
+        settings.starting_cash = host::renderer_starting_cash(renderer);
         settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
     }
 }
@@ -243,15 +249,22 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
         settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
+        settings.custom_paint_studio = host::renderer_custom_paint_studio(renderer);
         settings.randomize_car_prices = host::renderer_randomize_car_prices(renderer);
         settings.randomize_prize_cars = host::renderer_randomize_prize_cars(renderer);
         settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
+        settings.random_starter_car = host::renderer_random_starter_car(renderer);
+        settings.starting_cash = host::renderer_starting_cash(renderer);
         settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
+        if (paint_studio)
+        {
+            paint_studio->set_enabled(settings.custom_paint_studio);
+        }
     }
 
     const bool active_input = report_has_activity(port0_report);
     const bool wake_btn = report_has_wake_button(port0_report);
-    if (active_input) last_activity_ms = now;
+    if (active_input || (paint_studio && paint_studio->is_open())) last_activity_ms = now;
 
     // 1. Car-scene Idle UI fade (Main Menu, Career Garage, My Garage, New Car Shop, Dealer Sell).
     const bool idle_screen = !automated && settings.hide_idle_ui && focused &&
@@ -511,6 +524,13 @@ void XboxQol::refresh_overlay_locked(uint64_t now)
 
     overlay.hint.clear();
     if (overlay.ui_alpha <= 0.01f) return;
+    if (paint_studio && paint_studio->is_open())
+    {
+        overlay.garage_bar.clear();
+        overlay.garage_favourite = false;
+        overlay.comparison.visible = false;
+        return;
+    }
 
     const std::string btn_x = prompt_label("X", "Square", "U");
     const std::string btn_y = prompt_label("Y", "Triangle", "I");
@@ -547,6 +567,19 @@ void XboxQol::refresh_overlay_locked(uint64_t now)
     else if (in_retry_prompt)
     {
         overlay.hint = "[" + btn_x + "] Quick retry";
+    }
+
+    if (paint_studio && settings.custom_paint_studio && !in_showroom_controls && !in_sell)
+    {
+        const std::string paint_hint = paint_studio->garage_hint();
+        if (!paint_hint.empty())
+        {
+            if (!overlay.hint.empty())
+            {
+                overlay.hint += "   ";
+            }
+            overlay.hint += paint_hint;
+        }
     }
 }
 
@@ -981,6 +1014,31 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     // 2. Showroom & Dealer Sell camera hook (0x2fa90).
     if (c.eip == 0x2fa90)
     {
+        if (paint_studio)
+        {
+            const uint32_t debit = paint_studio->consume_pending_debit_units();
+            if (debit > 0u)
+            {
+                const uint32_t cur = c.rd32(0x4e4328u);
+                c.wr32(0x4e4328u, cur >= debit ? (cur - debit) : 0u);
+            }
+            if (c.rd32(0x51fc60u) >= 3u)
+            {
+                const uint16_t count = c.rd16(0x4e4488u);
+                const uint16_t slot = c.rd16(0x4e448au);
+                bool matches = false;
+                uint16_t model = 0xffffu;
+                if (count > 0u && count <= 351u && slot < count)
+                {
+                    model = c.rd16(0x4e4712u + uint32_t(slot) * 0x2a0u);
+                    if (model < 175u && c.rd32(0x523338u) == uint32_t(model))
+                    {
+                        matches = std::memcmp(c.host(0x51fc68u), c.host(0x4e448cu + uint32_t(slot) * 0x2a0u), 0x200u) == 0;
+                    }
+                }
+                paint_studio->update_race_player_car(matches, slot, model);
+            }
+        }
         update_showroom_camera(c);
         return;
     }
@@ -1100,6 +1158,10 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     // 5. New Car Shop initial load (0x4bf80 called from 0x5038c): restore per-maker model & paint.
     if (c.eip == 0x4bf80 && c.rd32(c.r[4]) == 0x5038cu)
     {
+        if (paint_studio)
+        {
+            paint_studio->update_shop_suppression(now);
+        }
         const uint32_t shop = c.r[1];
         if (unused_showroom == shop) return;
         bool remember = false;
@@ -1145,6 +1207,10 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     // 6. New Car Shop interactive showroom (0x4dd80).
     if (c.eip == 0x4dd80)
     {
+        if (paint_studio)
+        {
+            paint_studio->update_shop_suppression(now);
+        }
         const uint32_t shop = c.r[1];
         const uint32_t phase = c.rd32(shop + 0x498u);
         if (phase >= 1 && phase <= 7)
@@ -1247,6 +1313,20 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                     apply_garage_sort(c, order_addr, row_addr, sell);
                 update_garage_hud(c, order_addr, row_addr, true);
             }
+            if (paint_studio)
+            {
+                const uint16_t count = c.rd16(0x4e4488u);
+                if (count > 0u)
+                {
+                    const uint32_t row = (std::min)(c.rd32(row_addr), uint32_t(count - 1u));
+                    const uint16_t hl_slot = c.rd16(order_addr + row * 2u);
+                    if (hl_slot < count)
+                    {
+                        const uint16_t model = c.rd16(0x4e4712u + uint32_t(hl_slot) * 0x2a0u);
+                        paint_studio->update_garage_context(false, hl_slot, model, c.rd32(0x4e4328u), now);
+                    }
+                }
+            }
         }
         return;
     }
@@ -1287,6 +1367,17 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                 last_garage_hub_row = UINT32_MAX;
                 if (remember && saved_row < 5)
                     c.wr32(garage + 0x14u, saved_row);
+            }
+            if (paint_studio && count > 0u && active_slot < count)
+            {
+                const uint32_t debit = paint_studio->consume_pending_debit_units();
+                if (debit > 0u)
+                {
+                    const uint32_t cur = c.rd32(0x4e4328u);
+                    c.wr32(0x4e4328u, cur >= debit ? (cur - debit) : 0u);
+                }
+                const uint16_t model = c.rd16(0x4e4712u + uint32_t(active_slot) * 0x2a0u);
+                paint_studio->update_garage_context(true, active_slot, model, c.rd32(0x4e4328u), now);
             }
             const uint32_t row = c.rd32(garage + 0x14u);
             if (remember && row < 5 && row != last_garage_hub_row)
@@ -1345,6 +1436,23 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                     apply_garage_sort(c, order_addr, row_addr, garage);
                 update_garage_hud(c, order_addr, row_addr, false);
             }
+            if (paint_studio && count > 0u)
+            {
+                const uint32_t debit = paint_studio->consume_pending_debit_units();
+                if (debit > 0u)
+                {
+                    const uint32_t cur = c.rd32(0x4e4328u);
+                    c.wr32(0x4e4328u, cur >= debit ? (cur - debit) : 0u);
+                }
+                const uint32_t row = (std::min)(c.rd32(row_addr), uint32_t(count - 1u));
+                const uint16_t hl_slot = c.rd16(order_addr + row * 2u);
+                const uint16_t use_slot = (hl_slot < count) ? hl_slot : active_slot;
+                if (use_slot < count)
+                {
+                    const uint16_t model = c.rd16(0x4e4712u + uint32_t(use_slot) * 0x2a0u);
+                    paint_studio->update_garage_context(true, use_slot, model, c.rd32(0x4e4328u), now);
+                }
+            }
         }
         return;
     }
@@ -1372,10 +1480,27 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     if (c.eip == 0xc40f0)
     {
         const uint32_t hub = c.r[1];
-        if (c.rd32(hub + 0x20u) == 17 && !c.rd8(hub + 0x12u))
+        const bool hub_ready = (c.rd32(hub + 0x20u) == 17 && !c.rd8(hub + 0x12u));
+        if (hub_ready)
         {
             std::lock_guard guard(lock);
             idle_eligible_ms = now;
+        }
+        if (paint_studio)
+        {
+            const uint32_t debit = paint_studio->consume_pending_debit_units();
+            if (debit > 0u)
+            {
+                const uint32_t cur = c.rd32(0x4e4328u);
+                c.wr32(0x4e4328u, cur >= debit ? (cur - debit) : 0u);
+            }
+            const uint16_t count = c.rd16(0x4e4488u);
+            const uint16_t active_slot = c.rd16(0x4e448au);
+            if (count > 0u && active_slot < count)
+            {
+                const uint16_t model = c.rd16(0x4e4712u + uint32_t(active_slot) * 0x2a0u);
+                paint_studio->update_garage_context(hub_ready, active_slot, model, c.rd32(0x4e4328u), now);
+            }
         }
         return;
     }
@@ -2386,4 +2511,103 @@ void XboxQol::observe_career_rivals(Cpu& c, std::ostream& log)
             log << ".\n" << std::flush;
         }
     }
+}
+
+void XboxQol::on_new_career_initialized(Cpu& c, const std::function<void(uint16_t)>& init_stock_car, std::ostream& log)
+{
+    std::string starter_mode;
+    int starting_cash = 13000;
+    std::string seed_text;
+    {
+        std::lock_guard guard(lock);
+        starter_mode = settings.random_starter_car;
+        starting_cash = settings.starting_cash;
+        seed_text = settings.randomizer_seed;
+    }
+
+    // Apply custom starting cash (career money at 0x4e4328 is stored in 1/100 credit units).
+    if (starting_cash != 13000 && starting_cash > 0)
+    {
+        const uint32_t units = uint32_t(starting_cash) * 100u;
+        c.wr32(0x4e4328u, units);
+        log << "New Career starting cash set to $" << starting_cash << ".\n" << std::flush;
+    }
+
+    if (starter_mode == "off")
+    {
+        return;
+    }
+
+    ensure_randomizer_catalog(c);
+    if (!randomizer_prices_backed_up)
+    {
+        for (uint32_t i = 0; i < 175u; ++i)
+        {
+            randomizer_orig_prices[i] = c.rd16(0x40c808u + i * 2u);
+        }
+        randomizer_prices_backed_up = true;
+    }
+
+    std::vector<uint16_t> pool;
+    pool.reserve(randomizer_retail_models.size());
+    for (const uint16_t m : randomizer_retail_models)
+    {
+        if (m >= 175u)
+        {
+            continue;
+        }
+        if (starter_mode == "starter")
+        {
+            // Starter tier: retail cars with original dealer price <= $20,000 (units of $10 -> <= 2000).
+            const uint16_t orig_price = randomizer_orig_prices[m];
+            if (orig_price > 0u && orig_price <= 2000u)
+            {
+                pool.push_back(m);
+            }
+        }
+        else
+        {
+            pool.push_back(m);
+        }
+    }
+    if (pool.empty())
+    {
+        pool = randomizer_retail_models;
+    }
+    if (pool.empty())
+    {
+        return;
+    }
+
+    uint64_t state = 0;
+    if (!seed_text.empty())
+    {
+        state = hash_randomizer_seed(seed_text) ^ 0x5354415254455231ull;
+    }
+    else
+    {
+        std::random_device rd;
+        const uint64_t now_ns = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        state = (uint64_t(rd()) << 32) ^ uint64_t(rd()) ^ now_ns ^ 0x5354415254455231ull;
+    }
+
+    SplitMix64 rng(state);
+    const uint16_t model = pool[size_t(rng.next_bound(uint32_t(pool.size())))];
+    const uint32_t paint_count = (std::max)(1u, uint32_t(c.rd8(0x40c648u + uint32_t(model))));
+    const uint16_t paint = uint16_t(rng.next_bound(paint_count));
+
+    // Populate garage slot 0 (0x4e448c, stride 0x2a0) identically to 0x4c446..0x4c4f1.
+    std::memset(c.host(0x4e448cu), 0, 0x2a0u);
+    c.wr16(0x4e4710u, paint);
+    c.wr16(0x4e4712u, model);
+    c.wr16(0x4e4714u, 0u);
+    if (init_stock_car)
+    {
+        init_stock_car(model);
+    }
+    std::memcpy(c.host(0x51fc68u), c.host(0x4e448cu), 0x284u);
+    c.wr16(0x4e448au, 0u); // selected_slot = 0
+    c.wr16(0x4e4488u, 1u); // car_count = 1
+    log << "New Career random starter car (" << starter_mode << "): model " << model
+        << ", paint " << paint << " (seed=" << (seed_text.empty() ? "random" : seed_text) << ").\n" << std::flush;
 }

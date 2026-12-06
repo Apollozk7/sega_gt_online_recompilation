@@ -1317,6 +1317,14 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
                 if (inferred.confidence) reviewed_texture = response.inputs.texture;
                 constants.pbr = {p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness};
+                if (paint_studio && indexed_car && p.surface == sgt::host::PbrSurface::Paint)
+                {
+                    const auto cp = paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), indexed_mesh.owner);
+                    if (cp.active)
+                    {
+                        constants.pbr = {cp.roughness, cp.metallic, cp.clear_coat, cp.clear_coat_roughness};
+                    }
+                }
                 // The Xbox showroom floor is alpha-blended over an upside-down planar mirror copy
                 // of the car. Use calibrated polished tile roughness and alpha-weighted PBR/SSR
                 // MRTs so walls and overhead lights reflect cleanly at grazing angles without
@@ -4444,16 +4452,32 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     }
                     if (mat_ok)
                     {
-                        const float dr = cpu.rdf32(indexed_material + 0x34u);
-                        const float dg = cpu.rdf32(indexed_material + 0x38u);
-                        const float db = cpu.rdf32(indexed_material + 0x3cu);
-                        if (std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db) &&
-                            (dr > 0.01f || dg > 0.01f || db > 0.01f))
+                        bool used_custom_paint = false;
+                        if (paint_studio && indexed_car && (cpu.rd8(indexed_material + 0xe0u) & 1u) != 0u)
                         {
-                            alb_r = srgb_lin(dr);
-                            alb_g = srgb_lin(dg);
-                            alb_b = srgb_lin(db);
-                            has_mat = true;
+                            const auto cp = paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), indexed_mesh.owner);
+                            if (cp.active)
+                            {
+                                alb_r = srgb_lin(cp.r);
+                                alb_g = srgb_lin(cp.g);
+                                alb_b = srgb_lin(cp.b);
+                                has_mat = true;
+                                used_custom_paint = true;
+                            }
+                        }
+                        if (!used_custom_paint)
+                        {
+                            const float dr = cpu.rdf32(indexed_material + 0x34u);
+                            const float dg = cpu.rdf32(indexed_material + 0x38u);
+                            const float db = cpu.rdf32(indexed_material + 0x3cu);
+                            if (std::isfinite(dr) && std::isfinite(dg) && std::isfinite(db) &&
+                                (dr > 0.01f || dg > 0.01f || db > 0.01f))
+                            {
+                                alb_r = srgb_lin(dr);
+                                alb_g = srgb_lin(dg);
+                                alb_b = srgb_lin(db);
+                                has_mat = true;
+                            }
                         }
                         // D3DMATERIAL8 layout at +0x34: Diffuse(+0x34), Ambient(+0x44), Specular(+0x54), Emissive(+0x64).
                         const float er = cpu.rdf32(indexed_material + 0x64u);
