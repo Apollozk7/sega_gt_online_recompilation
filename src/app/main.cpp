@@ -131,11 +131,12 @@ void run(const host::PcSettings& settings, std::ostream& log, bool verify_materi
     }
     const auto& graphics = settings.graphics;
     host::apply_wheel_settings(graphics.wheel);
+    const bool hidden_window = verify_materials || SDL_getenv("SGT_HIDDEN_WINDOW") != nullptr;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow("Sega GT Online", 960, graphics.widescreen ? 540 : 720,
-                         verify_materials ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
+                         hidden_window ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
     if (!window) throw std::runtime_error(SDL_GetError());
-    if (!verify_materials && graphics.window_mode != "windowed")
+    if (!hidden_window && graphics.window_mode != "windowed")
     {
         if (!host::apply_window_mode(window.get(), graphics.window_mode))
             std::fprintf(stderr, "Cannot apply display mode '%s': %s\n", graphics.window_mode.c_str(), SDL_GetError());

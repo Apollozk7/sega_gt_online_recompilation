@@ -128,7 +128,8 @@ Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
 | **Every mode** | Full SEGA GT 2002 career, Quick Battle (1–4P split-screen & Watch), Chronicle, Gathering, Time Attack, and Replay Studio |
 | **Restored Xbox Live content** | All 9 Xbox Live prize cars and 7 online upgrade parts integrated into Career by default (both toggleable) |
 | **Mods (optional, default off)** | Extra race laps (`+1` to `+20` for offline circuit races with 2-digit HUD support), Quick Battle 6-car opponent picker, 11 cut disc cars (*Unreleased & Unfinished* maker), unrestricted Parts Shop upgrades, and race cheats |
-| **Cameras & showroom** | Hood camera, 360° right-stick orbit, showroom inspect/zoom/hide-UI, 360° parts preview, garage sorting & favourites |
+| **Camera & FOV (live)** | Adjustable driving FOV (`40°–85°`), dynamic speed FOV (`+0°–15°`), chase camera distance (`-2.0 m` to `+3.0 m`), height (`-0.4 m` to `+1.2 m`), yaw stiffness (original loose to rigid), look-to-apex (`0°–15°`), hood camera, and 360° right-stick orbit |
+| **Showroom & garage** | Showroom inspect/zoom/hide-UI, stock spec comparison, 360° parts preview, garage sorting & favourites |
 | **QoL & multiplayer** | Live `km/h` ↔ `MPH` toggle, quick retry, AI difficulty, Skip Intro, rotating save backups, Sega GT 2002 save import, UDP System Link (up to 6 PCs, port `37680`), and 7 languages (6 original + Greek) |
 
 ---

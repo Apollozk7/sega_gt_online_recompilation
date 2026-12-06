@@ -213,6 +213,7 @@ struct XboxInterpDrawOp
     bool has_mv_lighting = false;
     bool has_unlit_pbr = false;
     bool want_velocity = false;
+    mutable int8_t proj980_match = -1; // -1 = unchecked, 0 = custom proj, 1 = matches curr_proj980
     float motion_layer = 0.0f;
     std::array<float, 16> curr_mv{};
     std::array<float, 16> prev_mv{};

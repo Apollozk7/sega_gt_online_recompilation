@@ -491,22 +491,29 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         !planar_base && !points && !projected_texture && !check_geometry;
     std::array<uint32_t, 7> resolved_pipeline_key{};
     const bool static_packed_vb_draw = direct && direct->static_vb;
+    const uint32_t table_cull_op = (!points && draw_raster.cull_mode != SDL_GPU_CULLMODE_NONE)
+        ? (((draw_raster.cull_mode == SDL_GPU_CULLMODE_BACK) == (draw_raster.front_face == SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE)) ? 1u : 2u)
+        : 0u;
+    const bool opaque_no_discard = (!alpha_test || alpha_compare == SDL_GPU_COMPAREOP_ALWAYS) && !points;
     const auto pipeline_for = [&](bool normal_input, bool wheel_mask = false, bool expanded = false, bool baseline = false, bool table = false, bool refl_table = false, bool spec_rt = false, bool velocity_out = false, bool ssr_rt = false, bool spec_write = false, bool ssr_write = false) -> SDL_GPUGraphicsPipeline*
     {
         auto key = pipeline_key;
         const bool color_input = packed_color && !expanded;
         const bool static_packed_input = static_packed_vb_draw && !expanded && (normal_input || color_input);
         const bool draw_table_vs = table || refl_table;
+        const bool table_opaque_ez = opaque_no_discard && (table || (refl_table && material.is_reflections)) && !baseline && !wheel_mask;
         if (table)
         {
             key[0] &= ~(0x7fu << 8);
             key[4] &= ~0xffffu;
+            key[4] |= table_cull_op | (uint32_t(table_opaque_ez) << 2);
             key[4] |= 1u << 23;
             if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
         }
         else if (refl_table)
         {
             key[4] &= ~0xffffu;
+            key[4] |= table_cull_op | (uint32_t(table_opaque_ez) << 2);
             key[4] |= 1u << 23;
             if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
         }
@@ -568,6 +575,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (baseline) fragment_name = "xbox_reflections_baseline";
         std::string resolved_fragment = fragment_name;
         if (velocity_out && !wheel_mask && !baseline && !spec_write) resolved_fragment += "_vel";
+        if (table_opaque_ez) resolved_fragment += "_opaque";
         const unsigned fs_samplers = table ? 16 : wheel_mask ? 0 : material.sampler_count;
         const unsigned fs_uniforms = draw_table_vs ? 0 : (relight ? 2 : 1);
         const unsigned fs_storage = (table || refl_table) ? 3 : 0;
@@ -669,8 +677,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         p.rasterizer_state.enable_depth_clip = depth_clip_enabled;
         if (draw_table_vs)
         {
-            p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-            p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            p.rasterizer_state.cull_mode = table_cull_op == 0u ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
+            p.rasterizer_state.front_face = table_cull_op == 2u ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
             if (vs_const_depth_bias)
             {
                 p.rasterizer_state.enable_depth_bias = false;

@@ -1814,7 +1814,7 @@ XboxGraphics::~XboxGraphics()
     xbox_ssr.reset();
     cortao.reset();
     if (ssr_prepare_pipeline) SDL_ReleaseGPUComputePipeline(device, ssr_prepare_pipeline);
-    for (auto* texture : {ssr_prep_depth, ssr_prep_normals, ssr_prep_material, ssr_prep_baseline, ssr_zero_velocity})
+    for (auto* texture : {ssr_prep_depth, ssr_prep_normals[0], ssr_prep_normals[1], ssr_prep_material[0], ssr_prep_material[1], ssr_prep_baseline, ssr_zero_velocity})
         if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : temporal_textures)
         if (texture) SDL_ReleaseGPUTexture(device, texture);
@@ -1846,6 +1846,7 @@ XboxGraphics::~XboxGraphics()
     if (dof_near_bokeh) SDL_ReleaseGPUTexture(device, dof_near_bokeh);
     if (dof_near_smooth) SDL_ReleaseGPUTexture(device, dof_near_smooth);
     if (motion_tile_compute) SDL_ReleaseGPUComputePipeline(device, motion_tile_compute);
+    if (gt7_cas_fused_compute) SDL_ReleaseGPUComputePipeline(device, gt7_cas_fused_compute);
     for (auto* texture : filter_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : pre_dlss_color_pool) if (texture) SDL_ReleaseGPUTexture(device, texture);
     for (auto* texture : bloom_down) if (texture) SDL_ReleaseGPUTexture(device, texture);
@@ -1900,7 +1901,7 @@ void XboxGraphics::release_enhanced_resources()
     cortao.reset();
     xbox_ssr_width = xbox_ssr_height = 0;
     ssr_history_frame = 0;
-    for (auto** tex : {&ssr_prep_depth, &ssr_prep_normals, &ssr_prep_material, &ssr_prep_baseline, &ssr_zero_velocity})
+    for (auto** tex : {&ssr_prep_depth, &ssr_prep_normals[0], &ssr_prep_normals[1], &ssr_prep_material[0], &ssr_prep_material[1], &ssr_prep_baseline, &ssr_zero_velocity})
     {
         if (*tex)
         {
@@ -1908,6 +1909,7 @@ void XboxGraphics::release_enhanced_resources()
             *tex = nullptr;
         }
     }
+    ssr_prep_index = 0;
     for (auto*& tex : temporal_textures)
     {
         if (tex)

@@ -923,8 +923,9 @@ class XboxGraphics
     uint64_t ssr_history_frame = 0;
     SDL_GPUComputePipeline* ssr_prepare_pipeline = nullptr;
     SDL_GPUTexture* ssr_prep_depth = nullptr;
-    SDL_GPUTexture* ssr_prep_normals = nullptr;
-    SDL_GPUTexture* ssr_prep_material = nullptr;
+    SDL_GPUTexture* ssr_prep_normals[2]{};
+    SDL_GPUTexture* ssr_prep_material[2]{};
+    unsigned ssr_prep_index = 0;
     SDL_GPUTexture* ssr_prep_baseline = nullptr;
     SDL_GPUTexture* ssr_zero_velocity = nullptr;
     SDL_GPUTexture* scene_velocity = nullptr;
@@ -1068,6 +1069,8 @@ class XboxGraphics
     SDL_GPUSampler* ensure_shadow_compare_sampler();
     const char* last_gpu_pass = "init";
     std::map<uint32_t, SDL_GPUGraphicsPipeline*> shadow_depth_pipelines;
+    uint32_t shadow_depth_last_key = UINT32_MAX;
+    SDL_GPUGraphicsPipeline* shadow_depth_last_pipeline = nullptr;
     std::vector<ShadowCasterDraw> shadow_casters;
     SDL_GPUTexture* shadow_casters_target = nullptr;
     struct SplitShadowViewport
@@ -1195,6 +1198,7 @@ class XboxGraphics
     SDL_GPUTexture* player_car_dof_target = nullptr;
     DofState resolve_scene_dof(SDL_GPUTexture* source, bool parked) const;
     SDL_GPUComputePipeline* motion_tile_compute = nullptr;
+    SDL_GPUComputePipeline* gt7_cas_fused_compute = nullptr;
     std::array<SDL_GPUTexture*, 3> filter_color_pool{};
     unsigned filter_color_pool_w = 0, filter_color_pool_h = 0;
     std::array<SDL_GPUTexture*, 3> pre_dlss_color_pool{};

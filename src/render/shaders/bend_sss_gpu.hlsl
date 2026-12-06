@@ -262,7 +262,7 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
 
 	// Common shared data
 	groupshared float DepthData[READ_COUNT * WAVE_SIZE];
-	groupshared bool LdsEarlyOut;
+	groupshared uint LdsAnyValid;
 
 	// Generate the shadow
 	//	Call this function from a compute shader with thread dimensions: numthreads[WAVE_SIZE, 1, 1]
@@ -296,8 +296,59 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
 		bool skip_pixel = false;
 		float2 write_xy = floor(pixel_xy);
 		int2 write_coord = int2(write_xy);
+		bool in_bounds = all(write_coord >= 0) && all(write_coord < outSize);
 
-		[unroll] for (i = 0; i < READ_COUNT; i++)
+		// Read slice 0 first so all-sky / out-of-bounds wavefronts skip remaining depth reads,
+		// LDS writes, gradient fetches, and the 60-sample raymarch with zero subgroup assumptions.
+		{
+			int2 read_coord = int2(floor(pixel_xy));
+			float minor_axis = x_axis_major ? pixel_xy.y : pixel_xy.x;
+			const float edge_skip = 1e20;
+			float bilinear = frac(minor_axis) - 0.5;
+			int bias = bilinear > 0 ? 1 : -1;
+			int2 offset_xy = int2(x_axis_major ? 0 : bias, x_axis_major ? bias : 0);
+
+			float2 depths;
+			depths.x = ReadBendDepthFast(inParameters, depthTex, read_coord, outSize, depthSize, depthStep);
+			depths.y = ReadBendDepthFast(inParameters, depthTex, read_coord + offset_xy, outSize, depthSize, depthStep);
+
+			float far_depth_delta = abs(inParameters.FarDepthValue - depths.x);
+			depth_thickness_scale[0] = max(far_depth_delta, 1e-6);
+			bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[0] * inParameters.BilinearThreshold;
+			is_edge = use_point_filter;
+
+			if (inParameters.BilinearSamplingOffsetMode)
+			{
+				bilinear = use_point_filter ? 0 : bilinear;
+				sampling_depth[0] = lerp(depths.x, depths.y, abs(bilinear));
+				shadowing_depth[0] = (inParameters.IgnoreEdgePixels && use_point_filter) ? edge_skip : sampling_depth[0];
+			}
+			else
+			{
+				sampling_depth[0] = depths.x;
+				float edge_depth = inParameters.IgnoreEdgePixels ? edge_skip : depths.x;
+				float shadow_depth = depths.x + abs(depths.x - depths.y) * z_sign;
+				shadowing_depth[0] = use_point_filter ? edge_depth : shadow_depth;
+			}
+			sample_distance[0] = pixel_distance;
+			pixel_xy += xy_delta * direction;
+		}
+
+		bool is_sky = (z_sign > 0 ? (sampling_depth[0] >= inParameters.FarDepthValue) : (sampling_depth[0] <= inParameters.FarDepthValue));
+		if (inGroupThreadID.x == 0)
+			LdsAnyValid = 0u;
+		GroupMemoryBarrierWithGroupSync();
+		if (in_bounds && !is_sky)
+			InterlockedOr(LdsAnyValid, 1u);
+		GroupMemoryBarrierWithGroupSync();
+		if (LdsAnyValid == 0u)
+		{
+			if (in_bounds)
+				inParameters.OutputTexture[write_coord] = 1;
+			return;
+		}
+
+		[unroll] for (i = 1; i < READ_COUNT; i++)
 		{
 			// We sample depth twice per pixel per sample, and interpolate with an edge detect filter
 			// Interpolation should only occur on the minor axis of the ray - major axis coordinates should be at pixel centers
@@ -325,9 +376,6 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
 
 			// If depth variance is more than a specific threshold, then just use point filtering
 			bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * inParameters.BilinearThreshold;
-
-			// Store for debug output when inParameters.DebugOutputEdgeMask is true
-			if (i == 0) is_edge = use_point_filter;
 
 			if (inParameters.BilinearSamplingOffsetMode)
 			{
@@ -357,42 +405,6 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
 			pixel_xy += xy_delta * direction;
 		}
 
-		// Using early out, and no debug mode is enabled?
-		if (inParameters.UseEarlyOut && (inParameters.DebugOutputWaveIndex == false && inParameters.DebugOutputThreadIndex == false && inParameters.DebugOutputEdgeMask == false))
-		{
-			// read the depth of the pixel we are shadowing, and early-out
-			// The compiler will typically rearrange this code to put it directly after the first depth read
-			skip_pixel = EarlyOutPixel(inParameters, (int2)write_xy, sampling_depth[0]);
-
-			// are all threads in this wave out of bounds?
-			bool early_out = WaveActiveAnyTrue(!skip_pixel) == false;
-
-			// WaveGetLaneCount returns the hardware wave size
-			if (WaveGetLaneCount() == WAVE_SIZE)
-			{
-				// Optimal case:
-				// If each wavefront is just a single wave, then we can trivially early-out.
-				if (early_out == true)
-					return;
-			}
-			else
-			{
-				// This wavefront is made up of multiple small waves, so we need to coordinate them for all to early-out together.
-				// Doing this can make the worst case (all pixels drawn) a bit more expensive (~15%), but the best-case (all early-out) is typically 2-3x better.
-				LdsEarlyOut = true;
-
-				GroupMemoryBarrierWithGroupSync();
-
-				[branch] if (early_out == false)
-					LdsEarlyOut = false;
-
-				GroupMemoryBarrierWithGroupSync();
-
-				[branch] if (LdsEarlyOut)
-					return;
-			}
-		}
-
 		// Write the shadow depths to LDS
 		[unroll] for (i = 0; i < READ_COUNT; i++)
 		{
@@ -416,10 +428,8 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
 
 		// Out-of-bounds and sky pixels can skip gradient reads and the entire raymarch loop
 		// now that their DepthData contribution is visible to neighboring threads.
-		bool in_bounds = all(write_coord >= 0) && all(write_coord < outSize);
 		if (skip_pixel || !in_bounds)
 			return;
-		bool is_sky = (z_sign > 0 ? (sampling_depth[0] >= inParameters.FarDepthValue) : (sampling_depth[0] <= inParameters.FarDepthValue));
 		if (is_sky)
 		{
 			inParameters.OutputTexture[write_coord] = 1;
@@ -435,7 +445,9 @@ float ReadBendDepthFast(DispatchParameters p, Texture2D<float> depthTex, int2 ba
         // Device depth is affine across a planar receiver. Reject samples on its
         // local tangent plane so long, grazing walls cannot shadow themselves.
         float center_depth = sampling_depth[0];
-        float receiver_depth = ReadBendDepthFast(inParameters, depthTex, write_coord, outSize, depthSize, depthStep);
+        float receiver_depth = inParameters.BilinearSamplingOffsetMode
+            ? ReadBendDepthFast(inParameters, depthTex, write_coord, outSize, depthSize, depthStep)
+            : sampling_depth[0];
         // A four-pixel baseline reduces depth-rounding error; choose the
         // smaller slope to avoid crossing silhouettes into unrelated surfaces.
         float negX = receiver_depth - ReadBendDepthFast(inParameters, depthTex, write_coord - int2(4, 0), outSize, depthSize, depthStep);

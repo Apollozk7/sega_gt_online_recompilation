@@ -2563,22 +2563,32 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     {
                         // Verify whether this draw uses the standard camera proj980 or a custom projection
                         // (e.g. skybox / custom near-far / showroom overlay) so t < 1 and t = 1 are seamless.
-                        const auto expected_curr_comp = row_to_nv2a(mv_curr_r * curr_proj980_m);
-                        bool matches_proj980 = true;
-                        for (unsigned row : {0u, 1u, 3u})
+                        // Cached once per recording since mv_curr, curr_comp, and curr_proj980 are invariant across sub-frames.
+                        bool matches_proj980;
+                        if (op.proj980_match >= 0)
                         {
-                            for (unsigned k = 0; k < 4u; ++k)
+                            matches_proj980 = op.proj980_match != 0;
+                        }
+                        else
+                        {
+                            const auto expected_curr_comp = row_to_nv2a(mv_curr_r * curr_proj980_m);
+                            matches_proj980 = true;
+                            for (unsigned row : {0u, 1u, 3u})
                             {
-                                const float a = expected_curr_comp[row * 4u + k];
-                                const float b = op.curr_comp[row * 4u + k];
-                                const float tol = 0.005f * (std::max)(1.0f, (std::max)(std::fabs(a), std::fabs(b)));
-                                if (std::fabs(a - b) > tol)
+                                for (unsigned k = 0; k < 4u; ++k)
                                 {
-                                    matches_proj980 = false;
-                                    break;
+                                    const float a = expected_curr_comp[row * 4u + k];
+                                    const float b = op.curr_comp[row * 4u + k];
+                                    const float tol = 0.005f * (std::max)(1.0f, (std::max)(std::fabs(a), std::fabs(b)));
+                                    if (std::fabs(a - b) > tol)
+                                    {
+                                        matches_proj980 = false;
+                                        break;
+                                    }
                                 }
+                                if (!matches_proj980) break;
                             }
-                            if (!matches_proj980) break;
+                            op.proj980_match = matches_proj980 ? 1 : 0;
                         }
 
                         if (matches_proj980)

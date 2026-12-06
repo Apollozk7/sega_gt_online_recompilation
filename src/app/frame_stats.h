@@ -151,6 +151,12 @@ public:
                 displayed_fps, fg_tag, frame_ms, cpu_ms);
         if (window_)
             SDL_SetWindowTitle(window_, title);
+        static const bool log_telemetry = SDL_getenv("SGT_LOG_TELEMETRY") != nullptr;
+        if (log_telemetry)
+        {
+            std::printf("TELEMETRY: %s\n", title);
+            std::fflush(stdout);
+        }
         window_start_ = now;
         frames_ = 0;
         cpu_start_ = cpu;

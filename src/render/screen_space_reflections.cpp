@@ -164,15 +164,14 @@ struct ScreenSpaceReflections::Impl
                            *prefilter = nullptr, *temporal = nullptr;
     SDL_GPUGraphicsPipeline* composite = nullptr;
     SDL_GPUSampler *point = nullptr, *linear = nullptr;
-    SDL_GPUTexture *hierarchy = nullptr, *noise = nullptr, *raw = nullptr, *reprojected = nullptr,
+    SDL_GPUTexture *hierarchy[2]{};
+    SDL_GPUTexture *noise = nullptr, *raw = nullptr, *reprojected = nullptr,
                    *variance = nullptr, *spatial = nullptr, *spatial_variance = nullptr,
                    *output = nullptr, *hit_confidence = nullptr;
     SDL_GPUTexture* hiz_scratch[3]{};
     SDL_GPUTexture* hiz_dummy[4]{};
     SDL_GPUTexture *radiance_history[2]{}, *variance_history[2]{}, *samples_history[2]{},
         *average_history[2]{};
-    SDL_GPUTexture *depth_history = nullptr, *normal_history = nullptr,
-                   *material_history = nullptr;
 
     Impl(SDL_GPUDevice* d, unsigned w, unsigned h) : device(d), width(w), height(h)
     {
@@ -227,7 +226,7 @@ struct ScreenSpaceReflections::Impl
         SDL_EndGPUComputePass(pass);
     }
 
-    void dispatch_hiz(SDL_GPUCommandBuffer* c, SDL_GPUTexture* src, unsigned src_w, unsigned src_h,
+    void dispatch_hiz(SDL_GPUCommandBuffer* c, SDL_GPUTexture* dst_hierarchy, SDL_GPUTexture* src, unsigned src_w, unsigned src_h,
                       unsigned base_mip, unsigned mip_count, bool seed, SDL_GPUTexture* scratch_out)
     {
         Constants hc{};
@@ -241,7 +240,7 @@ struct ScreenSpaceReflections::Impl
         {
             if (i < mip_count)
             {
-                targets[i].texture = hierarchy;
+                targets[i].texture = dst_hierarchy;
                 targets[i].mip_level = base_mip + i;
             }
             else
@@ -278,7 +277,8 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     const auto rgba = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     const auto r_half = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
     const auto r_depth = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-    p.hierarchy = p.texture(w, h, r_depth, p.levels);
+    p.hierarchy[0] = p.texture(w, h, r_depth, p.levels);
+    p.hierarchy[1] = p.texture(w, h, r_depth, p.levels);
     p.hiz_scratch[0] = p.texture(std::max(1u, w >> 4u), std::max(1u, h >> 4u), r_depth);
     p.hiz_scratch[1] = p.texture(std::max(1u, w >> 9u), std::max(1u, h >> 9u), r_depth);
     p.hiz_scratch[2] = p.texture(1, 1, r_depth);
@@ -294,9 +294,6 @@ ScreenSpaceReflections::ScreenSpaceReflections(SDL_GPUDevice* d, unsigned w, uns
     p.spatial_variance = p.texture(w, h, r_half);
     if (own_output)
         p.output = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 1, true);
-    p.depth_history = p.texture(w, h, r_depth);
-    p.normal_history = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-    p.material_history = p.texture(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     for (unsigned i = 0; i < 2; ++i)
     {
         p.radiance_history[i] = p.texture(w, h, rgba);
@@ -399,7 +396,9 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
                                                const PassCheckpoint& checkpoint,
                                                unsigned out_width, unsigned out_height,
                                                SDL_GPUTexture* external_output,
-                                               SDL_GPUTextureFormat external_output_format)
+                                               SDL_GPUTextureFormat external_output_format,
+                                               SDL_GPUTexture* prev_normals,
+                                               SDL_GPUTexture* prev_material)
 {
     auto mark = [&](const char* label)
     {
@@ -428,6 +427,8 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     const bool live_xbox = camera.projection[3] > 1.5f;
     u.temporal_controls = {live_xbox ? 0.f : 1.f, camera.motion_z_scale,
                            camera.camera_static ? 1.f : 0.f, 0.f};
+    const unsigned next = p.index ^ 1;
+    SDL_GPUTexture* const cur_hierarchy = p.hierarchy[next];
     // Build the full conservative Hi-Z pyramid in 2-3 multi-mip LDS passes (5 mips/pass, 0 copies).
     {
         unsigned mip = 0;
@@ -440,7 +441,7 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
             const unsigned count = std::min(5u, p.levels - mip);
             const bool more = (mip + count) < p.levels;
             SDL_GPUTexture* next_scratch = more ? p.hiz_scratch[scratch_idx++] : nullptr;
-            p.dispatch_hiz(c, src, src_w, src_h, mip, count, mip == 0, next_scratch);
+            p.dispatch_hiz(c, cur_hierarchy, src, src_w, src_h, mip, count, mip == 0, next_scratch);
             const unsigned last_mip = mip + count - 1u;
             src = next_scratch;
             src_w = std::max(1u, p.width >> last_mip);
@@ -450,26 +451,18 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
     }
     mark("ssr.depth_hiz");
     u.source_mip = 0;
-    p.dispatch(c, p.intersect, {color, p.hierarchy, normals, material, baseline, p.noise},
+    p.dispatch(c, p.intersect, {color, cur_hierarchy, normals, material, baseline, p.noise},
                {p.raw, p.hit_confidence}, u, p.width, p.height);
     mark("ssr.intersect");
-    unsigned next = p.index ^ 1;
-    // On the first frame, initialize every history SRV before AMD's neighborhood reads.
+    // On the first frame, initialize radiance/variance history before AMD's neighborhood reads.
     if (!p.history)
     {
         auto* copy_pass = SDL_BeginGPUCopyPass(c);
-        auto copy_full = [&](SDL_GPUTexture* s, SDL_GPUTexture* d)
-        {
-            SDL_GPUTextureLocation from{};
-            from.texture = s;
-            SDL_GPUTextureLocation to{};
-            to.texture = d;
-            SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, p.width, p.height, 1, false);
-        };
-        copy_full(p.raw, p.radiance_history[p.index]);
-        copy_full(normals, p.normal_history);
-        copy_full(material, p.material_history);
-        copy_full(p.hierarchy, p.depth_history);
+        SDL_GPUTextureLocation from{};
+        from.texture = p.raw;
+        SDL_GPUTextureLocation to{};
+        to.texture = p.radiance_history[p.index];
+        SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, p.width, p.height, 1, false);
         SDL_EndGPUCopyPass(copy_pass);
         for (auto* t :
              {p.variance_history[p.index], p.samples_history[p.index], p.average_history[p.index]})
@@ -484,16 +477,19 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
         }
         mark("ssr.init_history");
     }
+    SDL_GPUTexture* const prev_hierarchy = p.history ? p.hierarchy[p.index] : cur_hierarchy;
+    SDL_GPUTexture* const hist_material = (p.history && prev_material) ? prev_material : material;
+    SDL_GPUTexture* const hist_normals = (p.history && prev_normals) ? prev_normals : normals;
     p.dispatch(
         c, p.reproject,
-        {p.hierarchy, material, normals, p.depth_history, p.material_history, p.normal_history,
+        {cur_hierarchy, material, normals, prev_hierarchy, hist_material, hist_normals,
          p.raw, p.radiance_history[p.index], velocity, p.average_history[p.index],
          p.variance_history[p.index], p.samples_history[p.index], p.noise},
         {p.reprojected, p.average_history[next], p.variance, p.samples_history[next]}, u, p.width, p.height);
     mark("ssr.reproject");
     p.dispatch(
         c, p.prefilter,
-        {p.hierarchy, material, normals, p.average_history[next], p.raw, p.variance,
+        {cur_hierarchy, material, normals, p.average_history[next], p.raw, p.variance,
          p.samples_history[next]},
         {p.spatial, p.spatial_variance}, u, p.width, p.height);
     mark("ssr.prefilter");
@@ -502,22 +498,6 @@ SDL_GPUTexture* ScreenSpaceReflections::render(SDL_GPUCommandBuffer* c, SDL_GPUT
                 p.samples_history[next], p.hit_confidence},
                {p.radiance_history[next], p.variance_history[next]}, u, p.width, p.height);
     mark("ssr.temporal");
-    {
-        auto* copy_pass = SDL_BeginGPUCopyPass(c);
-        auto copy_full = [&](SDL_GPUTexture* s, SDL_GPUTexture* d)
-        {
-            SDL_GPUTextureLocation from{};
-            from.texture = s;
-            SDL_GPUTextureLocation to{};
-            to.texture = d;
-            SDL_CopyGPUTextureToTexture(copy_pass, &from, &to, p.width, p.height, 1, false);
-        };
-        copy_full(p.hierarchy, p.depth_history);
-        copy_full(normals, p.normal_history);
-        copy_full(material, p.material_history);
-        SDL_EndGPUCopyPass(copy_pass);
-    }
-    mark("ssr.history_copies");
     SDL_GPUTexture* composite_out = external_output ? external_output : p.output;
     SDL_GPUGraphicsPipeline* composite_pipeline =
         (external_output && external_output_format != SDL_GPU_TEXTUREFORMAT_INVALID)

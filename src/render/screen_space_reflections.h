@@ -34,7 +34,9 @@ public:
                            const ReflectionCamera&, const PassCheckpoint& checkpoint = {},
                            unsigned out_width = 0, unsigned out_height = 0,
                            SDL_GPUTexture* external_output = nullptr,
-                           SDL_GPUTextureFormat external_output_format = SDL_GPU_TEXTUREFORMAT_INVALID);
+                           SDL_GPUTextureFormat external_output_format = SDL_GPU_TEXTUREFORMAT_INVALID,
+                           SDL_GPUTexture* prev_normals = nullptr,
+                           SDL_GPUTexture* prev_material = nullptr);
 
 private:
     struct Impl;
