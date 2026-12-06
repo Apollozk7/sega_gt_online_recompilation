@@ -43,6 +43,8 @@ constexpr GameplayFlag qol_flags[]{
     {"quick_race_retry", &GameplaySettings::quick_race_retry},
     {"custom_single_race_opponents", &GameplaySettings::custom_single_race_opponents},
     {"unrestricted_upgrades", &GameplaySettings::unrestricted_upgrades},
+    {"all_cars_buyable", &GameplaySettings::all_cars_buyable},
+    {"randomize_car_prices", &GameplaySettings::randomize_car_prices},
     {"remember_menu_selections", &GameplaySettings::remember_menu_selections},
     {"ps5_controller_prompts", &GameplaySettings::ps5_controller_prompts},
     {"showroom_inspection_controls", &GameplaySettings::showroom_inspection_controls},
@@ -66,6 +68,16 @@ bool apply_camera_tuning(SDL_PropertiesID props, const GameplaySettings& game)
            SDL_SetFloatProperty(props, "sgt.camera_chase_height", game.camera_chase_height) &&
            SDL_SetNumberProperty(props, "sgt.camera_chase_stiffness", game.camera_chase_stiffness) &&
            SDL_SetNumberProperty(props, "sgt.camera_look_to_apex", game.camera_look_to_apex);
+}
+
+bool apply_randomizer_settings(SDL_PropertiesID props, const GameplaySettings& game)
+{
+    return SDL_SetStringProperty(props, "sgt.randomize_prize_cars",
+                                 game.randomize_prize_cars.c_str()) &&
+           SDL_SetStringProperty(props, "sgt.randomize_career_rivals",
+                                 game.randomize_career_rivals.c_str()) &&
+           SDL_SetStringProperty(props, "sgt.randomizer_seed",
+                                 game.randomizer_seed.c_str());
 }
 
 std::string trim(std::string s)
@@ -689,6 +701,14 @@ void poll_graphics_settings(SDL_Renderer* renderer)
         }
         if (!apply_qol(props, next.gameplay))
             throw std::runtime_error(SDL_GetError());
+        if (next.gameplay.randomize_prize_cars != previous.gameplay.randomize_prize_cars ||
+            next.gameplay.randomize_career_rivals != previous.gameplay.randomize_career_rivals ||
+            next.gameplay.randomizer_seed != previous.gameplay.randomizer_seed)
+        {
+            if (!apply_randomizer_settings(props, next.gameplay))
+                throw std::runtime_error(SDL_GetError());
+            std::puts("Settings: career randomizer updated.");
+        }
         if (next.gameplay.speedometer_mph != previous.gameplay.speedometer_mph)
         {
             std::printf("Settings: speedometer units updated (%s).\n", next.gameplay.speedometer_mph ? "MPH" : "km/h");
@@ -805,6 +825,38 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
                             }))
                 fail("online_name must be 1 to 16 letters, digits, spaces, - or _");
             result.online_name = raw_value;
+            continue;
+        }
+        if (section == "game" && key == "randomize_prize_cars")
+        {
+            if (!seen_flags.insert("game.randomize_prize_cars").second)
+                fail("Duplicate randomize_prize_cars");
+            if (value != "off" && value != "shuffle" && value != "any")
+                fail("randomize_prize_cars must be off, shuffle or any");
+            result.graphics.gameplay.randomize_prize_cars = value;
+            continue;
+        }
+        if (section == "game" && key == "randomize_career_rivals")
+        {
+            if (!seen_flags.insert("game.randomize_career_rivals").second)
+                fail("Duplicate randomize_career_rivals");
+            if (value != "off" && value != "class" && value != "any")
+                fail("randomize_career_rivals must be off, class or any");
+            result.graphics.gameplay.randomize_career_rivals = value;
+            continue;
+        }
+        if (section == "game" && key == "randomizer_seed")
+        {
+            if (!seen_flags.insert("game.randomizer_seed").second)
+                fail("Duplicate randomizer_seed");
+            if (raw_value.size() > 16 ||
+                std::any_of(raw_value.begin(), raw_value.end(),
+                            [](unsigned char c)
+                            {
+                                return !std::isalnum(c) && c != ' ' && c != '-' && c != '_';
+                            }))
+                fail("randomizer_seed must be up to 16 letters, digits, spaces, - or _");
+            result.graphics.gameplay.randomizer_seed = raw_value;
             continue;
         }
         if (section == "game" && key == "aspect_ratio")
@@ -1460,7 +1512,8 @@ SDL_Renderer* GraphicsSettings::create_renderer(SDL_Window* window) const
                                 gameplay.enable_online_prize_cars) ||
         !SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer),
                                 "sgt.enable_online_upgrade_parts",
-                                gameplay.enable_online_upgrade_parts))
+                                gameplay.enable_online_upgrade_parts) ||
+        !apply_randomizer_settings(SDL_GetRendererProperties(renderer), gameplay))
     {
         const std::string message = SDL_GetError();
         SDL_DestroyRenderer(renderer);
@@ -1830,6 +1883,39 @@ bool renderer_unrestricted_upgrades(SDL_Renderer* renderer)
 {
     return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
                                   "sgt.unrestricted_upgrades", false);
+}
+
+bool renderer_all_cars_buyable(SDL_Renderer* renderer)
+{
+    return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
+                                  "sgt.all_cars_buyable", false);
+}
+
+bool renderer_randomize_car_prices(SDL_Renderer* renderer)
+{
+    return SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer),
+                                  "sgt.randomize_car_prices", false);
+}
+
+std::string renderer_randomize_prize_cars(SDL_Renderer* renderer)
+{
+    const char* value = SDL_GetStringProperty(SDL_GetRendererProperties(renderer),
+                                              "sgt.randomize_prize_cars", "off");
+    return value ? std::string(value) : std::string("off");
+}
+
+std::string renderer_randomize_career_rivals(SDL_Renderer* renderer)
+{
+    const char* value = SDL_GetStringProperty(SDL_GetRendererProperties(renderer),
+                                              "sgt.randomize_career_rivals", "off");
+    return value ? std::string(value) : std::string("off");
+}
+
+std::string renderer_randomizer_seed(SDL_Renderer* renderer)
+{
+    const char* value = SDL_GetStringProperty(SDL_GetRendererProperties(renderer),
+                                              "sgt.randomizer_seed", "");
+    return value ? std::string(value) : std::string();
 }
 
 bool renderer_speedometer_mph(SDL_Renderer* renderer)

@@ -2,6 +2,7 @@
 #include "input/game_input.h"
 #include "app/graphics_settings.h"
 #include "app/package_paths.h"
+#include "xbox/career_state.h"
 #include "xbox/memory.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <numeric>
 #include <ostream>
 #include <sstream>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -205,6 +207,10 @@ XboxQol::XboxQol(SDL_Renderer* renderer, bool automated)
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
         settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
+        settings.randomize_car_prices = host::renderer_randomize_car_prices(renderer);
+        settings.randomize_prize_cars = host::renderer_randomize_prize_cars(renderer);
+        settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
+        settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
     }
 }
 
@@ -237,6 +243,10 @@ void XboxQol::sample_host(const std::array<uint8_t, 18>& port0_report, bool wind
         settings.custom_single_race_opponents = host::renderer_qol(renderer, "custom_single_race_opponents");
         settings.enable_online_upgrade_parts = host::renderer_enable_online_upgrade_parts(renderer);
         settings.unrestricted_upgrades = host::renderer_unrestricted_upgrades(renderer);
+        settings.randomize_car_prices = host::renderer_randomize_car_prices(renderer);
+        settings.randomize_prize_cars = host::renderer_randomize_prize_cars(renderer);
+        settings.randomize_career_rivals = host::renderer_randomize_career_rivals(renderer);
+        settings.randomizer_seed = host::renderer_randomizer_seed(renderer);
     }
 
     const bool active_input = report_has_activity(port0_report);
@@ -987,6 +997,23 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
     {
         observe_unrestricted_upgrades(c);
         return;
+    }
+
+    // 2d. Career Randomizer: sync car prices (0x42ede0) and prize cars (0x43adf4) on shop/garage/prize screens,
+    // and randomize Career Official/Event AI rivals right after 0x127f10 / 0x133c00 populate the grid.
+    if (c.eip == 0x136eab || c.eip == 0x137e18)
+    {
+        observe_career_rivals(c, log);
+        return;
+    }
+    if (c.eip == 0x112ee0 || c.eip == 0x1284f0 || c.eip == 0x1354a0)
+    {
+        sync_career_randomizer(c, log);
+        return;
+    }
+    if (c.eip == 0x4bf80 || c.eip == 0x4c7c0 || c.eip == 0x4dd80 || c.eip == 0x50650 || c.eip == 0xc40f0)
+    {
+        sync_career_randomizer(c, log);
     }
 
     // 3. Track recent driven car when starting a race (0x1252b0 phase 0).
@@ -1998,5 +2025,363 @@ void XboxQol::observe_unrestricted_upgrades(Cpu& c)
         unrestricted_upgrades_saved_flags = orig_flags;
         unrestricted_upgrades_overridden = true;
         c.wr8(flags_addr, static_cast<uint8_t>(orig_flags & ~0x07u));
+    }
+}
+
+namespace
+{
+uint64_t hash_randomizer_seed(const std::string& seed_text)
+{
+    const std::string_view key = seed_text.empty()
+                                     ? std::string_view("SEGA_GT_ONLINE_RANDO_V1")
+                                     : std::string_view(seed_text);
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char ch : key)
+    {
+        h ^= uint64_t(ch);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+struct SplitMix64
+{
+    uint64_t state;
+
+    explicit SplitMix64(uint64_t seed)
+        : state(seed)
+    {
+    }
+
+    uint64_t next()
+    {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    }
+
+    uint32_t next_bound(uint32_t n)
+    {
+        return n > 1u ? uint32_t(next() % uint64_t(n)) : 0u;
+    }
+};
+
+template <typename Container>
+void deterministic_shuffle(Container& items, SplitMix64& rng)
+{
+    if (items.size() < 2u)
+        return;
+    for (size_t i = items.size() - 1u; i > 0u; --i)
+    {
+        const size_t j = size_t(rng.next_bound(uint32_t(i + 1u)));
+        std::swap(items[i], items[j]);
+    }
+}
+} // namespace
+
+void XboxQol::ensure_randomizer_catalog(Cpu& c)
+{
+    if (randomizer_catalog_built)
+        return;
+
+    std::array<bool, 175> seen{};
+    randomizer_starter_buyable.fill(false);
+    randomizer_retail_models.clear();
+    randomizer_retail_models.reserve(164);
+
+    // Original 29-manufacturer catalog at 0x416920 (stride 0x584):
+    // models at +6, lock/visibility flags at +0x2c4.
+    for (unsigned maker = 0; maker < 29u; ++maker)
+    {
+        const uint32_t base = 0x416920u + maker * 0x584u;
+        for (unsigned i = 0; i < 351u; ++i)
+        {
+            const uint16_t model = c.rd16(base + 6u + i * 2u);
+            if (model == 0xffffu)
+                break;
+            if (model >= 175u)
+                continue;
+            const uint16_t flags = c.rd16(base + 0x2c4u + i * 2u);
+            if ((flags & 0x01f0u) == 0u)
+                randomizer_starter_buyable[model] = true;
+            if (!seen[model])
+            {
+                seen[model] = true;
+                randomizer_retail_models.push_back(model);
+            }
+        }
+    }
+    std::sort(randomizer_retail_models.begin(), randomizer_retail_models.end());
+    randomizer_catalog_built = true;
+}
+
+void XboxQol::sync_career_randomizer(Cpu& c, std::ostream& log)
+{
+    bool want_prices = false;
+    std::string want_prizes;
+    std::string want_seed;
+    {
+        std::lock_guard guard(lock);
+        want_prices = settings.randomize_car_prices;
+        want_prizes = settings.randomize_prize_cars;
+        want_seed = settings.randomizer_seed;
+    }
+
+    const bool prices_dirty = (want_prices != randomizer_prices_patched) ||
+                              (want_prices && want_seed != randomizer_prices_applied_seed);
+    const bool prizes_dirty = (want_prizes != randomizer_prizes_applied_mode) ||
+                              (want_prizes != "off" && want_seed != randomizer_prizes_applied_seed);
+    if (!prices_dirty && !prizes_dirty)
+        return;
+
+    ensure_randomizer_catalog(c);
+    const uint64_t base_seed = hash_randomizer_seed(want_seed);
+    const std::string display_seed = want_seed.empty() ? std::string("default") : want_seed;
+
+    // 1. Car price randomizer (spec table 0x42ede0 -> 0x42dd78, +0x14 uint16_t in $10 displayed units / 1000 internal).
+    if (prices_dirty)
+    {
+        const uint32_t spec_base = c.rd32(0x42ede0u);
+        if (spec_base != 0u)
+        {
+            if (!randomizer_prices_backed_up)
+            {
+                for (unsigned m = 0; m < 175u; ++m)
+                    randomizer_orig_prices[m] = c.rd16(spec_base + m * 0x18u + 0x14u);
+                randomizer_prices_backed_up = true;
+            }
+            if (!want_prices)
+            {
+                for (unsigned m = 0; m < 175u; ++m)
+                    c.wr16(spec_base + m * 0x18u + 0x14u, randomizer_orig_prices[m]);
+                randomizer_prices_patched = false;
+                randomizer_prices_applied_seed.clear();
+                log << "Restored original car prices.\n" << std::flush;
+            }
+            else
+            {
+                auto shuffled = randomizer_orig_prices;
+                SplitMix64 rng(base_seed ^ 0x50524943455331ull);
+                deterministic_shuffle(shuffled, rng);
+
+                // Guarantee at least 6 always-buyable retail cars stay <= $13,000 (price_k <= 1300)
+                // so a new career save can never soft-lock on Day 1.
+                constexpr uint16_t k_starter_budget = 1300u;
+                constexpr unsigned k_min_starters = 6u;
+                auto count_starters = [&]()
+                {
+                    unsigned count = 0;
+                    for (unsigned m = 0; m < 175u; ++m)
+                        if (randomizer_starter_buyable[m] && shuffled[m] <= k_starter_budget)
+                            ++count;
+                    return count;
+                };
+                while (count_starters() < k_min_starters)
+                {
+                    std::vector<unsigned> cheap_other;
+                    std::vector<unsigned> pricey_starter;
+                    for (unsigned m = 0; m < 175u; ++m)
+                    {
+                        if (!randomizer_starter_buyable[m] && shuffled[m] <= k_starter_budget)
+                            cheap_other.push_back(m);
+                        else if (randomizer_starter_buyable[m] && shuffled[m] > k_starter_budget)
+                            pricey_starter.push_back(m);
+                    }
+                    if (cheap_other.empty() || pricey_starter.empty())
+                        break;
+                    const unsigned a = cheap_other[rng.next_bound(uint32_t(cheap_other.size()))];
+                    const unsigned b = pricey_starter[rng.next_bound(uint32_t(pricey_starter.size()))];
+                    std::swap(shuffled[a], shuffled[b]);
+                }
+
+                for (unsigned m = 0; m < 175u; ++m)
+                    c.wr16(spec_base + m * 0x18u + 0x14u, shuffled[m]);
+                randomizer_prices_patched = true;
+                randomizer_prices_applied_seed = want_seed;
+                log << "Randomized 175 car prices (seed=\"" << display_seed << "\", "
+                    << count_starters() << " starter cars <= $13,000).\n" << std::flush;
+            }
+        }
+    }
+
+    // 2. Career prize car randomizer (31-entry int16_t table at 0x43adf4 used by 0x1284f0 preview & 0x1354a0 award).
+    if (prizes_dirty)
+    {
+        if (!randomizer_prizes_backed_up)
+        {
+            for (unsigned i = 0; i < 31u; ++i)
+                randomizer_orig_prizes[i] = int16_t(c.rd16(0x43adf4u + i * 2u));
+            randomizer_prizes_backed_up = true;
+        }
+        if (want_prizes == "off")
+        {
+            for (unsigned i = 0; i < 31u; ++i)
+                c.wr16(0x43adf4u + i * 2u, uint16_t(randomizer_orig_prizes[i]));
+            randomizer_prizes_patched = false;
+            randomizer_prizes_applied_mode = "off";
+            randomizer_prizes_applied_seed.clear();
+            log << "Restored original Career prize cars.\n" << std::flush;
+        }
+        else if (want_prizes == "shuffle")
+        {
+            auto shuffled = randomizer_orig_prizes;
+            SplitMix64 rng(base_seed ^ 0x5052495a455331ull);
+            deterministic_shuffle(shuffled, rng);
+            for (unsigned i = 0; i < 31u; ++i)
+                c.wr16(0x43adf4u + i * 2u, uint16_t(shuffled[i]));
+            randomizer_prizes_patched = true;
+            randomizer_prizes_applied_mode = "shuffle";
+            randomizer_prizes_applied_seed = want_seed;
+            log << "Shuffled 31 Career prize cars (seed=\"" << display_seed << "\").\n" << std::flush;
+        }
+        else if (want_prizes == "any")
+        {
+            auto pool = randomizer_retail_models;
+            SplitMix64 rng(base_seed ^ 0x5052495a45414e59ull);
+            deterministic_shuffle(pool, rng);
+            const unsigned count = (std::min)(31u, unsigned(pool.size()));
+            for (unsigned i = 0; i < count; ++i)
+                c.wr16(0x43adf4u + i * 2u, pool[i]);
+            randomizer_prizes_patched = true;
+            randomizer_prizes_applied_mode = "any";
+            randomizer_prizes_applied_seed = want_seed;
+            log << "Randomized 31 Career prize cars from full retail roster (seed=\"" << display_seed
+                << "\").\n" << std::flush;
+        }
+    }
+}
+
+void XboxQol::observe_career_rivals(Cpu& c, std::ostream& log)
+{
+    std::string mode;
+    std::string seed_text;
+    {
+        std::lock_guard guard(lock);
+        mode = settings.randomize_career_rivals;
+        seed_text = settings.randomizer_seed;
+    }
+    if (mode == "off")
+        return;
+
+    ensure_randomizer_catalog(c);
+    if (randomizer_retail_models.empty())
+        return;
+
+    const uint32_t human_cars = c.rd32(0x523270u);
+    const uint32_t total_cars = c.rd32(0x523274u);
+    const uint32_t event_id = c.rd32(0x5236e4u);
+    const uint32_t days = c.rd16(0x4e432cu);
+    const uint32_t license = c.rd8(0x4e4332u);
+    const uint32_t player_model = c.rd32(0x523338u);
+
+    uint64_t race_seed = hash_randomizer_seed(seed_text) ^ 0x524956414c5331ull;
+    race_seed ^= uint64_t(event_id + 1u) * 0x9e3779b97f4a7c15ull;
+    race_seed ^= uint64_t(days + 1u) * 0xbf58476d1ce4e5b9ull;
+    race_seed ^= uint64_t(license + 1u) * 0x94d049bb133111ebull;
+    race_seed ^= uint64_t(player_model + 1u) * 0x517cc1b727220a95ull;
+    SplitMix64 rng(race_seed);
+
+    auto pick_rival = [&](uint32_t orig_model, std::set<uint16_t>& used) -> uint16_t
+    {
+        std::vector<uint16_t> candidates;
+        if (mode == "class")
+        {
+            unsigned target_cls = sgt::stock_car_class(orig_model);
+            if (target_cls == 0u)
+                target_cls = sgt::stock_car_class(player_model);
+            for (const uint16_t m : randomizer_retail_models)
+                if (m != player_model && !used.count(m) && sgt::stock_car_class(m) == target_cls)
+                    candidates.push_back(m);
+            if (candidates.empty())
+            {
+                for (const uint16_t m : randomizer_retail_models)
+                {
+                    const unsigned cls = sgt::stock_car_class(m);
+                    if (m != player_model && !used.count(m) && cls != 0u &&
+                        std::abs(int(cls) - int(target_cls)) <= 1)
+                        candidates.push_back(m);
+                }
+            }
+        }
+        if (candidates.empty())
+        {
+            for (const uint16_t m : randomizer_retail_models)
+                if (m != player_model && !used.count(m))
+                    candidates.push_back(m);
+        }
+        if (candidates.empty())
+            return uint16_t(orig_model < 175u ? orig_model : 0u);
+        const uint16_t chosen = candidates[rng.next_bound(uint32_t(candidates.size()))];
+        used.insert(chosen);
+        return chosen;
+    };
+
+    auto pick_paint = [&](uint16_t model) -> uint32_t
+    {
+        const uint32_t count = (std::max)(1u, uint32_t(c.rd8(0x40c648u + uint32_t(model))));
+        return rng.next_bound(count);
+    };
+
+    // Standard multi-car Official or Event circuit race grid (DAT_00523338[1..N-1]).
+    if (human_cars == 1u && total_cars >= 2u && total_cars <= 6u)
+    {
+        std::set<uint16_t> used;
+        log << "Randomized Career rivals (" << mode << ", event=" << event_id << "):";
+        for (uint32_t i = 1u; i < total_cars; ++i)
+        {
+            const uint32_t orig = c.rd32(0x523338u + i * 4u);
+            const uint16_t chosen = pick_rival(orig, used);
+            const uint32_t paint = pick_paint(chosen);
+            c.wr32(0x523338u + i * 4u, uint32_t(chosen));
+            c.wr32(0x523378u + i * 4u, paint);
+            log << " " << chosen << "/" << paint;
+        }
+        log << ".\n" << std::flush;
+        return;
+    }
+
+    // Event Drag / Zero-Yon ladder (0x133c00 case 2 -> 0x12bba0 populates DAT_0051fb90[0..count-1]).
+    if (c.eip == 0x137e18u && total_cars == 1u)
+    {
+        const int ladder_count = int(int8_t(c.rd8(0x51fc54u)));
+        if (ladder_count >= 1 && ladder_count <= 16)
+        {
+            std::set<uint16_t> used;
+            struct LadderEntry
+            {
+                uint16_t model;
+                uint32_t paint;
+                uint16_t rating;
+            };
+            const uint32_t spec_base = c.rd32(0x42ede0u);
+            std::vector<LadderEntry> entries;
+            entries.reserve(size_t(ladder_count));
+            for (int i = 0; i < ladder_count; ++i)
+            {
+                const uint32_t orig = c.rd32(0x51fb90u + uint32_t(i) * 4u);
+                const uint16_t chosen = pick_rival(orig, used);
+                const uint32_t paint = pick_paint(chosen);
+                const uint16_t rating = spec_base ? c.rd16(spec_base + uint32_t(chosen) * 0x18u + 0x16u) : 0u;
+                entries.push_back({chosen, paint, rating});
+            }
+            if (mode == "class" && spec_base != 0u)
+            {
+                // Lower benchmark rating = faster car; sort descending so ladder ramps up smoothly like 0x12bba0.
+                std::sort(entries.begin(), entries.end(),
+                          [](const LadderEntry& a, const LadderEntry& b)
+                          {
+                              return a.rating > b.rating;
+                          });
+            }
+            log << "Randomized Career Event ladder rivals (" << mode << ", event=" << event_id << "):";
+            for (int i = 0; i < ladder_count; ++i)
+            {
+                c.wr32(0x51fb90u + uint32_t(i) * 4u, uint32_t(entries[size_t(i)].model));
+                c.wr32(0x51fbd0u + uint32_t(i) * 4u, entries[size_t(i)].paint);
+                log << " " << entries[size_t(i)].model << "/" << entries[size_t(i)].paint;
+            }
+            log << ".\n" << std::flush;
+        }
     }
 }

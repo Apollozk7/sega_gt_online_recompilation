@@ -186,6 +186,11 @@ const Presentation presentation[]{
     {"game", "custom_single_race_opponents", mods_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
     {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
     {"game", "unrestricted_upgrades", mods_section, L"Unrestricted upgrades", "Remove per-car Parts Shop locks (Weight Reduction, Bolt-on Turbo, Bugatti Veyron)"},
+    {"game", "all_cars_buyable", mods_section, L"All cars buyable", "Make prize-only, stage-locked, Chronicle and Live cars buyable in their retail showrooms"},
+    {"game", "randomize_car_prices", mods_section, L"Randomize car prices", "Shuffle showroom and sell prices across all cars using the seed"},
+    {"game", "randomize_prize_cars", mods_section, L"Randomize prize cars", "Shuffle the 31 Career prize cars across Official & Event races, or pick any retail car"},
+    {"game", "randomize_career_rivals", mods_section, L"Randomize career rivals", "Replace AI opponents in Career Official and Event races (class-matched or any car)"},
+    {"game", "randomizer_seed", mods_section, L"Randomizer seed", "Shared seed for car price, prize car and rival randomizers (blank = default)"},
     {"game", "developer_cheats", mods_section, L"Race cheats", "F9 to finish, F10 to win after GO"},
     {"game", "language", interface_section, L"Language", "Menu and audio language"},
     {"game", "high_quality_fonts", interface_section, L"HD fonts", "4x crisp UI text"},
@@ -328,6 +333,10 @@ void present(Field& f, int index)
         f.depends_on = "force_feedback";
     if (f.key == "ai_difficulty")
         f.choices = {"auto", "1", "2", "3", "4", "5"};
+    if (f.key == "randomize_prize_cars")
+        f.choices = {"off", "shuffle", "any"};
+    if (f.key == "randomize_career_rivals")
+        f.choices = {"off", "class", "any"};
     if (f.key == "language")
         f.choices.assign(xbox_languages.begin(), xbox_languages.end());
     if (f.key == "mirror_resolution_multiplier")
@@ -401,6 +410,11 @@ void present(Field& f, int index)
     f.secret = f.key == "online_directory_key";
     if (f.key == "online_name")
         f.text_limit = 16;
+    if (f.key == "randomizer_seed")
+    {
+        f.text_limit = 16;
+        f.placeholder = L"Default (or enter seed)";
+    }
     if (f.key == "race_frame_limit")
     {
         f.text_limit = 4;
@@ -628,6 +642,10 @@ std::wstring segment_label(const Field& f, const std::string& value)
         return L"FSR";
     if (value == "xess")
         return L"XeSS";
+    if (f.key == "randomize_prize_cars")
+        return value == "shuffle" ? L"Shuffle" : value == "any" ? L"Any car" : L"Off";
+    if (f.key == "randomize_career_rivals")
+        return value == "class" ? L"Class-matched" : value == "any" ? L"Any car" : L"Off";
     if (value == "ultra_performance")
         return L"Ultra Performance";
     auto label = wide(value);
@@ -931,6 +949,7 @@ int verify_launcher()
         else if (field.key == "online_name") field.value = "Test Driver";
         else if (field.key == "online_directory") field.value = "http://localhost:27986";
         else if (field.key == "online_directory_key") field.value = "key with spaces";
+        else if (field.key == "randomizer_seed") field.value = "SEGA_2002";
         else if (field.key == "race_frame_limit") field.value = "144";
         if (field.value == field.initial)
             throw std::runtime_error("Launcher command check needs a second value for " + field.key);
@@ -969,6 +988,11 @@ int verify_launcher()
         parsed.graphics.gameplay.camera_look_to_apex != 15)
         throw std::runtime_error("Launcher lost the camera tuning settings");
     if (parsed.system_link_peer != "127.0.0.1:37681, 127.0.0.1:37682") throw std::runtime_error("Launcher lost the System Link peers");
+    if (!parsed.graphics.gameplay.all_cars_buyable || !parsed.graphics.gameplay.randomize_car_prices ||
+        parsed.graphics.gameplay.randomize_prize_cars != "any" ||
+        parsed.graphics.gameplay.randomize_career_rivals != "any" ||
+        parsed.graphics.gameplay.randomizer_seed != "SEGA_2002")
+        throw std::runtime_error("Launcher lost the career randomizer settings");
     for (const auto& field : profile)
     {
         if (field.section == "graphics" && (field.key == "vsync" || field.key == "race_frame_limit" || field.key == "window_mode") &&
@@ -1075,6 +1099,10 @@ int verify_launcher()
                                                {"game.race_extra_laps=3.5"},
                                                {"game.race_extra_laps=2laps"},
                                                {"game.race_extra_laps=2", "game.race_extra_laps=3"},
+                                               {"game.randomize_prize_cars=invalid"},
+                                               {"game.randomize_career_rivals=invalid"},
+                                               {"game.randomizer_seed=bad!seed"},
+                                               {"game.randomizer_seed=this_seed_is_way_too_long"},
                                                {"game.skip_intro=true", "game.skip_intro=false"}})
     {
         bool rejected = false;

@@ -137,6 +137,10 @@ private:
         bool custom_single_race_opponents = false;
         bool enable_online_upgrade_parts = true;
         bool unrestricted_upgrades = false;
+        bool randomize_car_prices = false;
+        std::string randomize_prize_cars = "off";
+        std::string randomize_career_rivals = "off";
+        std::string randomizer_seed;
     };
 
     struct CustomRaceSlot
@@ -255,7 +259,22 @@ private:
     uint32_t unrestricted_upgrades_flags_addr = 0;
     uint8_t unrestricted_upgrades_saved_flags = 0;
 
+    // Career Randomizer state (emulation thread).
+    bool randomizer_catalog_built = false;
+    std::vector<uint16_t> randomizer_retail_models;
+    std::array<bool, 175> randomizer_starter_buyable{};
+    bool randomizer_prices_backed_up = false;
+    std::array<uint16_t, 175> randomizer_orig_prices{};
+    bool randomizer_prices_patched = false;
+    std::string randomizer_prices_applied_seed;
+    bool randomizer_prizes_backed_up = false;
+    std::array<int16_t, 31> randomizer_orig_prizes{};
+    bool randomizer_prizes_patched = false;
+    std::string randomizer_prizes_applied_mode = "off";
+    std::string randomizer_prizes_applied_seed;
+
     void ensure_maker_table(Cpu& c);
+    void ensure_randomizer_catalog(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
     void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
     void update_garage_hud(Cpu& c, uint32_t order_addr, uint32_t row_addr, bool is_dealer_sell);
@@ -264,6 +283,8 @@ private:
     void observe_custom_single_race(Cpu& c, std::ostream& log);
     void observe_online_upgrade_parts(Cpu& c, std::ostream& log);
     void observe_unrestricted_upgrades(Cpu& c);
+    void sync_career_randomizer(Cpu& c, std::ostream& log);
+    void observe_career_rivals(Cpu& c, std::ostream& log);
     void apply_online_upgrade_parts_message_pointers(Cpu& c, bool enable);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
     void refresh_overlay_locked(uint64_t now_ms);

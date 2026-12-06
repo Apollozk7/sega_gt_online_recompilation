@@ -288,6 +288,7 @@ void XboxInput::sample()
         backups_enabled = sgt::host::renderer_qol(renderer, "save_backup_rotation");
         unused_cars = sgt::host::renderer_enable_unused_cars(renderer);
         online_prize_cars = sgt::host::renderer_enable_online_prize_cars(renderer);
+        all_cars_buyable = sgt::host::renderer_all_cars_buyable(renderer);
         hood_enabled = sgt::host::renderer_qol(renderer, "hood_camera");
         orbit_enabled = sgt::host::renderer_driving_camera_orbit(renderer);
         camera_fov = sgt::host::renderer_camera_fov(renderer);
@@ -981,11 +982,54 @@ void XboxInput::car_shop(Cpu& c, std::ostream& log)
         if (!unused_selected)
         {
             bool unlock_online = true;
+            bool unlock_all = false;
             {
                 std::lock_guard guard(lock);
                 unlock_online = online_prize_cars;
+                unlock_all = all_cars_buyable;
             }
-            if (unlock_online)
+            if (unlock_all)
+            {
+                // Rebuild the private showroom catalog copy from the full retail manufacturer table
+                // (0x416920) so prize-only (0x0020), hidden prize (0x0040), stage-locked (0x0010),
+                // Chronicle (0x0080) and Xbox Live (0x0100) cars are all buyable without mutating
+                // retail tables or save data.
+                const auto shop = c.r[1], list = c.rd32(shop + 0x324u);
+                const uint32_t maker = c.rd32(shop + 0x2e0u);
+                if (list && maker < 29u)
+                {
+                    const uint32_t src_base = 0x416920u + maker * 0x584u;
+                    const uint16_t owned_total = c.rd16(0x4e4488u);
+                    unsigned out = 0;
+                    unsigned unlocked = 0;
+                    for (unsigned i = 0; i < 351u; ++i)
+                    {
+                        const uint16_t model = c.rd16(src_base + 6u + 2u * i);
+                        if (model == 0xffffu)
+                            break;
+                        const uint16_t orig_flags = c.rd16(src_base + 0x2c4u + 2u * i);
+                        if (orig_flags & 0x01f0u)
+                            ++unlocked;
+                        const uint16_t buyable_flags = uint16_t((orig_flags & ~0x01f0u) | 0x0001u);
+                        c.wr16(list + 6u + 2u * out, model);
+                        c.wr16(list + 0x2c4u + 2u * out, buyable_flags);
+                        unsigned count = 0;
+                        for (unsigned j = 0; j < owned_total; ++j)
+                            count += c.rd16(0x4e4712u + 0x2a0u * j) == model;
+                        c.wr8(shop + 0x328u + out, uint8_t(count));
+                        ++out;
+                    }
+                    for (unsigned i = out; i < 351u; ++i)
+                    {
+                        c.wr16(list + 6u + 2u * i, 0xffffu);
+                        c.wr16(list + 0x2c4u + 2u * i, 0u);
+                        c.wr8(shop + 0x328u + i, 0u);
+                    }
+                    if (unlocked)
+                        log << "All cars buyable unlocked " << unlocked << " special/prize car(s) in maker " << maker << " showroom.\n" << std::flush;
+                }
+            }
+            else if (unlock_online)
             {
                 // Clear flag 0x0100 (Xbox Live competition download lock, 0x4c217/0x56d70) on the
                 // private showroom catalog copy so the 9 Live prize cars are buyable inside their
