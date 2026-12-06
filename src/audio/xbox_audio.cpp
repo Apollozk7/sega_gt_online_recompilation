@@ -537,6 +537,42 @@ int q23(float sample)
 {
     return int(std::clamp(sample, -1.f, 8388607.f / 8388608.f) * 8388608.f);
 }
+
+bool read_submix_bins(const Cpu& cpu, uint32_t settings, bool spatial, uint8_t& count,
+                      std::array<uint8_t, 8>& bins, std::ostream& log)
+{
+    const unsigned slots = cpu.rd32(settings + 0x24);
+    if (spatial)
+    {
+        constexpr uint8_t spatial_bins[]{6, 8, 7, 9, 10};
+        if (slots == 5 && !std::memcmp(cpu.host(settings + 0x28), spatial_bins, 5))
+        {
+            count = 5;
+            std::copy_n(spatial_bins, 5, bins.begin());
+            return true;
+        }
+    }
+    else if (slots >= 1 && slots <= 8)
+    {
+        std::array<uint8_t, 8> read{};
+        for (unsigned i = 0; i < slots; ++i)
+            read[i] = cpu.rd8(settings + 0x28 + i);
+        const bool effect_pair = slots == 2 && read[0] >= 11 && read[0] <= 15 && read[1] == 26;
+        const bool direct_speakers = slots <= 6 &&
+            std::all_of(read.begin(), read.begin() + slots, [](uint8_t bin) { return bin < 6; });
+        if (effect_pair || direct_speakers)
+        {
+            count = uint8_t(slots);
+            bins = read;
+            return true;
+        }
+    }
+    log << "Unsupported DirectSound mix-in output bins: spatial=" << spatial << ", slots=" << slots << ", bins";
+    for (unsigned i = 0; i < (std::min)(8u, slots); ++i)
+        log << ' ' << unsigned(cpu.rd8(settings + 0x28 + i));
+    log << '\n' << std::flush;
+    return false;
+}
 }
 
 void SDLCALL XboxAudio::supply(void* user, SDL_AudioStream* stream, int additional, int)
@@ -773,10 +809,11 @@ void XboxAudio::update_submix(Cpu& cpu, uint32_t client, Submix& mix, std::ostre
             : cpu.rd32(client + 0x3c);
         if (shelves) cpu.stop(0x229ca6, "DirectSound non-bypass dry/reverb source filters");
     }
+    if (!read_submix_bins(cpu, settings, mix.spatial, mix.bin_count, mix.bins, log))
+        cpu.stop(cpu.eip, "DirectSound mix-in output bins");
     const auto q = voice_attenuation(cpu, client);
-    const unsigned count = mix.spatial ? 5 : 2;
-    for (unsigned i = 0; i < count; ++i)
-        mix.gain[i] = bin_gain(q[i], mixbin_headroom[cpu.rd8(settings + 0x28 + i)]);
+    for (unsigned i = 0; i < mix.bin_count; ++i)
+        mix.gain[i] = bin_gain(q[i], mixbin_headroom[mix.bins[i]]);
 }
 
 void XboxAudio::render_submixes(Cpu& cpu, std::ostream& log)
@@ -905,6 +942,7 @@ void XboxAudio::render_submixes(Cpu& cpu, std::ostream& log)
         std::array<std::array<float, 32>, 4> dry{};
         std::array<float, 32> wet{}, delayed{};
         std::array<std::array<float, 32>, 4> front_bins{};
+        std::array<std::array<float, 32>, 6> direct_speakers{};
         for (auto& entry : submixes)
         {
             auto& mix = entry.second;
@@ -948,8 +986,24 @@ void XboxAudio::render_submixes(Cpu& cpu, std::ostream& log)
             }
             else
             {
-                auto& bus = mix.first_bin == 11 ? delayed : front_bins[mix.first_bin - 12];
-                for (unsigned i = 0; i < 32; ++i) bus[i] += mix.mono[i] * mix.gain[0];
+                for (unsigned slot = 0; slot < mix.bin_count; ++slot)
+                {
+                    const uint8_t bin = mix.bins[slot];
+                    const float gain = mix.gain[slot];
+                    if (bin < 6)
+                    {
+                        for (unsigned i = 0; i < 32; ++i) direct_speakers[bin][i] += mix.mono[i] * gain;
+                    }
+                    else if (bin == 11)
+                    {
+                        for (unsigned i = 0; i < 32; ++i) delayed[i] += mix.mono[i] * gain;
+                    }
+                    else if (bin >= 12 && bin <= 15)
+                    {
+                        auto& bus = front_bins[bin - 12];
+                        for (unsigned i = 0; i < 32; ++i) bus[i] += mix.mono[i] * gain;
+                    }
+                }
             }
         }
         sgt::host::EchoProcessor::Block private552{}, front{};
@@ -990,7 +1044,8 @@ void XboxAudio::render_submixes(Cpu& cpu, std::ostream& log)
             float left = 0.f, right = 0.f;
             for (unsigned ch = 0; ch < 6; ++ch)
             {
-                const float sample = speakers[ch][i] / 8388608.f;
+                const int mixed = std::clamp(speakers[ch][i] + q23(direct_speakers[ch][i]), -8388608, 8388607);
+                const float sample = mixed / 8388608.f;
                 left += sample * speaker_stereo_weights[ch][0];
                 right += sample * speaker_stereo_weights[ch][1];
             }
@@ -1644,11 +1699,9 @@ uint32_t XboxAudio::buffer(Cpu& cpu, std::ostream& log)
                 if (voices.find(parent_client) == voices.end() || cpu.rd32(parent_client + 0x80) != parent_settings)
                     return cpu.stop(cpu.eip, "DirectSound child attached to an unknown mix-in voice");
                 const bool spatial = (cpu.rd32(parent_settings + 8) & 0x10) != 0;
-                const unsigned slots = cpu.rd32(parent_settings + 0x24);
-                const uint8_t spatial_bins[]{6, 8, 7, 9, 10};
-                const auto first_bin = cpu.rd8(parent_settings + 0x28);
-                if ((spatial && (slots != 5 || std::memcmp(cpu.host(parent_settings + 0x28), spatial_bins, 5))) ||
-                    (!spatial && (slots != 2 || first_bin < 11 || first_bin > 15 || cpu.rd8(parent_settings + 0x29) != 26)))
+                uint8_t bin_count = 0;
+                std::array<uint8_t, 8> bins{};
+                if (!read_submix_bins(cpu, parent_settings, spatial, bin_count, bins, log))
                     return cpu.stop(cpu.eip, "DirectSound mix-in output bins");
                 create_mix_output = !mix_output;
                 if (!v.mix_stream)
@@ -1664,7 +1717,8 @@ uint32_t XboxAudio::buffer(Cpu& cpu, std::ostream& log)
                 v.parent = parent_client;
                 auto& mix = submixes[parent_client];
                 mix.spatial = spatial;
-                mix.first_bin = first_bin;
+                mix.bin_count = bin_count;
+                mix.bins = bins;
                 update_submix(cpu, parent_client, mix, log);
             }
             else if (!v.carrier && !v.speaker_output)

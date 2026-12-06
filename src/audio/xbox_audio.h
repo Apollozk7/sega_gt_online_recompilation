@@ -76,9 +76,10 @@ class XboxAudio
     struct Submix
     {
         bool spatial = false;
-        uint8_t first_bin = 0;
+        uint8_t bin_count = 0;
+        std::array<uint8_t, 8> bins{};
         sgt::host::SpatialPlayback filter;
-        std::array<float, 5> gain{};
+        std::array<float, 8> gain{};
         std::array<float, 32> mono{};
     };
     std::map<uint32_t, Submix> submixes;
