@@ -10,6 +10,8 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <type_traits>
+#include <utility>
 #ifdef _WIN32
 #include <shellapi.h>
 #else
@@ -203,6 +205,25 @@ const Presentation presentation[]{
     {"wheel", "steering_linearity", wheel_section, L"Steering linearity", "Response curve (1.0 = linear)"},
 };
 
+template <typename T, typename = void>
+struct has_exclusive_with : std::false_type
+{
+};
+
+template <typename T>
+struct has_exclusive_with<T, std::void_t<decltype(std::declval<T&>().exclusive_with)>> : std::true_type
+{
+};
+
+template <typename FieldType>
+void set_exclusive_with(FieldType& field, const char* other_key)
+{
+    if constexpr (has_exclusive_with<FieldType>::value)
+    {
+        field.exclusive_with = other_key;
+    }
+}
+
 void present(Field& f, int index)
 {
     std::string label = f.key;
@@ -272,6 +293,13 @@ void present(Field& f, int index)
         f.initial = "false";
         f.value = "false";
     }
+    if (f.key == "path_traced_gi")
+    {
+        f.unavailable = true;
+        f.summary = L"Unavailable on Linux (requires Direct3D 12 / DXR 1.1)";
+        f.initial = "false";
+        f.value = "false";
+    }
 #endif
     if (f.key == "hd_textures")
     {
@@ -291,9 +319,9 @@ void present(Field& f, int index)
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
     if (f.key == "path_traced_gi")
-        f.exclusive_with = "ssr";
+        set_exclusive_with(f, "ssr");
     if (f.key == "ssr")
-        f.exclusive_with = "path_traced_gi";
+        set_exclusive_with(f, "path_traced_gi");
     if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
         f.depends_on = "enabled";
     if (f.key == "feedback_gain")
