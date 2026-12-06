@@ -319,8 +319,8 @@ void present(Field& f, int index)
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
     if (f.key == "path_traced_gi")
-        set_exclusive_with(f, "ssr");
-    if (f.key == "ssr")
+        set_exclusive_with(f, "ssr,screen_space_lighting");
+    if (f.key == "ssr" || f.key == "screen_space_lighting")
         set_exclusive_with(f, "path_traced_gi");
     if (f.key == "force_feedback" || f.key == "steering_deadzone" || f.key == "steering_linearity")
         f.depends_on = "enabled";
@@ -594,7 +594,7 @@ std::vector<Field> restore()
         if (f.unavailable)
             f.value = f.initial;
     }
-    // Path-Traced GI and SSR are mutually exclusive: enabling Path-Traced GI disables SSR.
+    // Path-Traced GI is mutually exclusive with SSR and Screen Space Lighting (GTAO + SSGI).
     bool rtgi_enabled = false;
     for (const auto& f : fields)
     {
@@ -605,7 +605,7 @@ std::vector<Field> restore()
     {
         for (auto& f : fields)
         {
-            if (f.section == "graphics" && f.key == "ssr")
+            if (f.section == "graphics" && (f.key == "ssr" || f.key == "screen_space_lighting"))
                 f.value = "false";
         }
     }
@@ -1018,9 +1018,11 @@ int verify_launcher()
         merged.graphics.gtao || merged.graphics.ssgi || merged.graphics.path_traced_gi ||
         merged.graphics.dynamic_reflections || merged.graphics.auto_exposure || merged.graphics.fxaa)
         throw std::runtime_error("Merged graphics toggles did not propagate");
-    const auto rtgi_mutex = launch_settings({"graphics.path_traced_gi=true", "graphics.ssr=true"});
-    if (!rtgi_mutex.graphics.path_traced_gi || rtgi_mutex.graphics.ssr || !rtgi_mutex.graphics.dynamic_reflections)
-        throw std::runtime_error("Path-Traced GI did not disable mutually exclusive SSR");
+    const auto rtgi_mutex = launch_settings({"graphics.path_traced_gi=true", "graphics.ssr=true", "graphics.screen_space_lighting=true"});
+    if (!rtgi_mutex.graphics.path_traced_gi || rtgi_mutex.graphics.ssr ||
+        rtgi_mutex.graphics.screen_space_lighting || rtgi_mutex.graphics.gtao || rtgi_mutex.graphics.ssgi ||
+        !rtgi_mutex.graphics.dynamic_reflections)
+        throw std::runtime_error("Path-Traced GI did not disable mutually exclusive SSR and Screen Space Lighting");
     imported.close();
     std::ifstream baseline(saved_path, std::ios::binary);
     const std::string valid_text{std::istreambuf_iterator<char>(baseline), std::istreambuf_iterator<char>()};

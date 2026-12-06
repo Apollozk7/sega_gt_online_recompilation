@@ -1985,7 +1985,9 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
     if (have_cam && stage_lighting.valid)
     {
         stage_lighting.sun_eye_dir = transform_dir_row(stage_lighting.sun_world_dir, interp_view_arr);
+        stage_lighting.view_right_eye = transform_dir_row({1.0f, 0.0f, 0.0f}, interp_view_arr);
         stage_lighting.view_up_eye = transform_dir_row({0.0f, 1.0f, 0.0f}, interp_view_arr);
+        stage_lighting.view_fwd_eye = transform_dir_row({0.0f, 0.0f, 1.0f}, interp_view_arr);
         upload_stage_lighting(false);
     }
 

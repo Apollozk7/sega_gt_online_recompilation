@@ -1306,6 +1306,8 @@ void XboxGraphics::begin_indexed_material(Cpu& cpu, bool car, const XboxCarMesh&
         else if (deferred_motion_stack && cpu.fs_base == deferred_motion_thread &&
                  cpu.r[4] < deferred_motion_stack && cpu.r[7] == deferred_motion_material)
         {
+            indexed_car = true;
+            indexed_mesh = deferred_motion_mesh;
             indexed_motion_car = true;
             indexed_motion_mesh = deferred_motion_mesh;
         }

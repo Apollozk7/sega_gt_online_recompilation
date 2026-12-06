@@ -42,6 +42,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     int2 c = clamp(int2(position.xy * float2(depthSize) * texel.xy), int2(0, 0), depthSize - 1);
     float3 p = surfaceAt(c, invDepthSize);
     if (p.z <= 0) return float4(0, 0, 0, 1);
+    int2 xm = int2(max(c.x - stepPx.x, 0), c.y);
+    int2 xp = int2(min(c.x + stepPx.x, depthSize.x - 1), c.y);
+    int2 ym = int2(c.x, max(c.y - stepPx.y, 0));
+    int2 yp = int2(c.x, min(c.y + stepPx.y, depthSize.y - 1));
+    float3 dx = difference(p, surfaceAt(xm, invDepthSize), surfaceAt(xp, invDepthSize));
+    float3 dy = difference(p, surfaceAt(ym, invDepthSize), surfaceAt(yp, invDepthSize));
+    float3 nGeom = cross(dx, dy);
+    nGeom *= rsqrt(max(dot(nGeom, nGeom), 1e-30));
+    nGeom = dot(nGeom, p) > 0 ? -nGeom : nGeom;
     if (viewSign.w > 0.5)
     {
         float4 surf = ssrSurface.Load(int3(c, 0));
@@ -51,16 +60,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             float3 n = normalize(decodeOctNormal(surf.rg) * viewSign.xyz);
             float ndv = dot(n, V);
             if (ndv < 0.02) n = normalize(n + (0.02 - ndv) * V);
-            return float4(n, 1 - 1 / p.z);
+            // Reject stale background normals that disagree sharply with the actual depth surface.
+            if (dot(n, nGeom) > 0.35)
+                return float4(n, 1 - 1 / p.z);
         }
     }
-    int2 xm = int2(max(c.x - stepPx.x, 0), c.y);
-    int2 xp = int2(min(c.x + stepPx.x, depthSize.x - 1), c.y);
-    int2 ym = int2(c.x, max(c.y - stepPx.y, 0));
-    int2 yp = int2(c.x, min(c.y + stepPx.y, depthSize.y - 1));
-    float3 dx = difference(p, surfaceAt(xm, invDepthSize), surfaceAt(xp, invDepthSize));
-    float3 dy = difference(p, surfaceAt(ym, invDepthSize), surfaceAt(yp, invDepthSize));
-    float3 n = cross(dx, dy);
-    n *= rsqrt(max(dot(n, n), 1e-30));
-    return float4(dot(n, p) > 0 ? -n : n, 1 - 1 / p.z);
+    return float4(nGeom, 1 - 1 / p.z);
 }

@@ -118,6 +118,12 @@ DrawTableEntry loadDrawTableFragLit(ByteAddressBuffer buf, uint idx)
     e.dotFactor = asfloat(buf.Load4(b + 592u));
     e.fogColor = asfloat(buf.Load4(b + 608u));
     e.drawMeta = buf.Load4(b + 624u);
+    if ((e.drawMeta.w & 15u) == 3u && (e.lightingOptions.x & 32u) != 0u)
+    {
+        e.texmat1[0] = asfloat(buf.Load4(b + 320u));
+        e.texmat1[1] = asfloat(buf.Load4(b + 336u));
+        e.texmat1[2] = asfloat(buf.Load4(b + 352u));
+    }
     if ((e.lightingOptions.x & 8u) != 0u && (e.lightingOptions.x & 32u) == 0u)
     {
         e.model[0] = asfloat(buf.Load4(b + 128u));
@@ -136,9 +142,15 @@ DrawTableEntry loadDrawTableReflFragExtra(ByteAddressBuffer buf, uint idx)
 {
     uint b = idx * 704u;
     DrawTableEntry e = (DrawTableEntry)0;
+    e.sizeScale = asfloat(buf.Load4(b + 0u));
+    e.bias = asfloat(buf.Load4(b + 16u));
+    e.composite[0] = asfloat(buf.Load4(b + 32u));
+    e.composite[1] = asfloat(buf.Load4(b + 48u));
+    e.composite[2] = asfloat(buf.Load4(b + 64u));
     e.model[1] = asfloat(buf.Load4(b + 144u));
     e.model[2] = asfloat(buf.Load4(b + 160u));
     e.model[3] = asfloat(buf.Load4(b + 176u));
+    e.arrayEnabled = buf.Load4(b + 448u);
     return e;
 }
 

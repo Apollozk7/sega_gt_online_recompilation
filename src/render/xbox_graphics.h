@@ -175,7 +175,7 @@ class XboxGraphics
     static constexpr unsigned polygon_vertices = 65532;
     static constexpr unsigned fan_index_offset = polygon_vertices / 4 * 6;
     SDL_GPUBuffer* texture_slots = nullptr;
-    std::array<SDL_GPUTextureSamplerBinding, 16> group_textures{};
+    std::array<SDL_GPUTextureSamplerBinding, 15> group_textures{};
     unsigned group_texture_count = 0;
     SDL_GPUBuffer* polygon_indices = nullptr;
     std::vector<uint16_t> strip_indices;
@@ -906,8 +906,22 @@ class XboxGraphics
     SDL_GPUTransferBuffer* stage_ibl_upload = nullptr;
     SDL_GPUComputePipeline* sky_ibl_pipeline = nullptr;
     SDL_GPUTexture* dummy_ibl_cube = nullptr;
+    SDL_GPUSampler* stage_env_sampler = nullptr;
     SDL_GPUTexture* active_stage_env_cube = nullptr;
     uint64_t active_stage_env_cube_frame = 0;
+    bool has_live_stage_env_cube() const
+    {
+        const uint64_t f = interp.replaying ? interp.replay_guest_frame : guest_frame;
+        const uint64_t age = f >= active_stage_env_cube_frame
+            ? (f - active_stage_env_cube_frame)
+            : (active_stage_env_cube_frame - f);
+        return active_stage_env_cube != nullptr && age <= 30;
+    }
+    SDL_GPUTextureSamplerBinding stage_env_cube_binding(SDL_GPUTexture* current_target = nullptr) const
+    {
+        const bool ok = has_live_stage_env_cube() && active_stage_env_cube != current_target;
+        return {ok ? active_stage_env_cube : dummy_ibl_cube, stage_env_sampler};
+    }
     uint32_t stage_ibl_last_scene = UINT32_MAX, stage_ibl_last_course = UINT32_MAX;
     uint64_t stage_ibl_last_update_ns = 0;
     bool stage_ibl_seeded = false;

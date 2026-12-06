@@ -53,7 +53,7 @@ float3 rtgiShadeHit(float3 hitPos, float3 hitN, float3 albedo, float emissiveBoo
             bool occluded = rtgiTraceShadowRay(hitPos + hitN * 0.06, L, 220.0);
             if (!occluded)
             {
-                directIrr += sunColorShadow.rgb * (NoL * 1.45);
+                directIrr += sunColorShadow.rgb * NoL;
             }
         }
     }
@@ -86,7 +86,7 @@ float3 rtgiShadeHit(float3 hitPos, float3 hitN, float3 albedo, float emissiveBoo
                 {
                     bool occ = (li == 0u) ? rtgiTraceShadowRay(hitPos + hitN * 0.05, L, max(dist - 0.1, 0.05)) : false;
                     if (!occ)
-                        directIrr += lt.colorType.rgb * (NoL * atten * smoothFade * spotFactor * 1.35);
+                        directIrr += lt.colorType.rgb * (NoL * atten * smoothFade * spotFactor);
                 }
             }
         }
@@ -119,22 +119,22 @@ float3 rtgiShadeHit(float3 hitPos, float3 hitN, float3 albedo, float emissiveBoo
 
     // Subtle open-sky ambient fill on hit surfaces so shadowed surfaces still carry natural sky bounce
     // before the hash grid warms up on disoccluded areas.
-    float skyFillWeight = (skyHorizon.w > 0.5) ? 0.12 : 0.28;
+    float skyFillWeight = (skyHorizon.w > 0.5) ? 0.10 : 0.22;
     float3 ambientSky = rtgiSampleSky(hitN) * skyFillWeight;
 
-    // Energy-conserving bounce albedo: preserve vivid color bleed (red cars, curbs, grass) while
-    // capping linear reflectance <= 0.72 so multi-bounce SHaRC accumulation stays strictly convergent.
-    float albLuma = rtgiLuma(albedo);
-    float3 bounceAlbedo = saturate(lerp(float3(albLuma, albLuma, albLuma), albedo, 1.28));
+    // Energy-conserving bounce albedo: preserve true physical reflectance (<= 0.72)
+    // so multi-bounce SHaRC accumulation stays strictly convergent and never looks self-lit.
+    float3 bounceAlbedo = saturate(albedo);
     float bLuma = rtgiLuma(bounceAlbedo);
     if (bLuma > 0.72) bounceAlbedo *= 0.72 / bLuma;
 
-    float3 worldOutgoing = bounceAlbedo * ((directIrr + ambientSky) * RTGI_INV_PI + cachedIndirect * 0.55) + albedo * emissiveBoost;
+    float3 worldOutgoing = bounceAlbedo * ((directIrr + ambientSky) * RTGI_INV_PI + cachedIndirect * 0.40) + albedo * emissiveBoost;
 
     // 5. Hybrid On-Screen Radiance Enhancement:
-    // If the hit point is cleanly visible in the current rendered frame (depth-validated),
+    // If the hit point is cleanly visible in the current rendered frame (depth AND normal validated),
     // blend in the exact rendered linear diffuse radiance so bounce rays pick up 2K HD textures,
-    // painted signage, emissive brake lights, and glowing tunnel lamps!
+    // painted signage, emissive brake lights, and glowing tunnel lamps without leaking sunlit
+    // exterior car panels onto shadowed car undersides.
     float4 clipPos = float4(
         dot(float4(hitPos, 1.0), viewProjRow0),
         dot(float4(hitPos, 1.0), viewProjRow1),
@@ -155,21 +155,24 @@ float3 rtgiShadeHit(float3 hitPos, float3 hitN, float3 albedo, float emissiveBoo
             {
                 float3 screenViewPos = rtgiViewPosFromGeom((float2(samplePx) + 0.5) * invSizes.xy, hitGeom.w);
                 float3 screenWorldPos = rtgiViewToWorldPos(screenViewPos);
+                float3 screenWorldN = rtgiViewToWorldDir(normalize(hitGeom.xyz));
                 float posErr = length(screenWorldPos - hitPos);
                 float hitDistFromCam = length(hitPos - camPos);
-                float tol = max(0.35, hitDistFromCam * 0.045);
-                if (posErr < tol)
+                float tol = max(0.18, hitDistFromCam * 0.025);
+                float normalAgree = dot(screenWorldN, hitN);
+                if (posErr < tol && normalAgree > 0.45)
                 {
                     float3 screenLin = decodeSRGBFastHdr(max(gSceneColor.SampleLevel(gLinearClamp, hitUV, 0).rgb, 0.0));
                     if (frameFlags.z != 0u)
                     {
                         float4 sp = gPbrSpec.SampleLevel(gLinearClamp, hitUV, 0);
                         if (sp.a > 0.001)
-                            screenLin = max(screenLin - max(sp.rgb, 0.0) * 0.80, 0.0);
+                            screenLin = max(screenLin - max(sp.rgb, 0.0) * 0.85, 0.0);
                     }
                     float edgeFade = saturate(min(min(hitUV.x, hitUV.y), min(1.0 - hitUV.x, 1.0 - hitUV.y)) * 12.0);
                     float depthMatch = saturate(1.0 - posErr / tol);
-                    float blend = edgeFade * depthMatch * 0.72;
+                    float normMatch = smoothstep(0.45, 0.85, normalAgree);
+                    float blend = edgeFade * depthMatch * normMatch * 0.65;
                     worldOutgoing = lerp(worldOutgoing, screenLin, blend);
                 }
             }
@@ -304,9 +307,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             sampleRad = rtgiShadeHit(sampleHitPos, hitN, albedo, emissive, camDist, currentFrame, camPos);
 
-            // Multi-scale world-space sky visibility: tight grounding under car chassis/wheels/canopies
-            // (0.35..18m) plus softer macro building/hillside occlusion out to 55m.
-            skyVisAccum += smoothstep(0.35, 18.0, hitT) * 0.85 + smoothstep(18.0, 55.0, hitT) * 0.15;
+            // Multi-scale world-space sky visibility: crisp contact darkening under car chassis/wheels
+            // (0.20..4.5m), canopy/bridge occlusion (4.5..22m), and soft macro occlusion out to 55m.
+            skyVisAccum += smoothstep(0.20, 4.5, hitT) * 0.55 + smoothstep(4.5, 22.0, hitT) * 0.35 + smoothstep(22.0, 55.0, hitT) * 0.10;
         }
         else
         {

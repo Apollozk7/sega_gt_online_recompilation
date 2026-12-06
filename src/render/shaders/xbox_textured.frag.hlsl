@@ -46,7 +46,6 @@ Texture2D<float4> table11 : register(t11, space2);
 Texture2D<float4> table12 : register(t12, space2);
 Texture2D<float4> table13 : register(t13, space2);
 Texture2D<float4> table14 : register(t14, space2);
-Texture2D<float4> table15 : register(t15, space2);
 SamplerState state1 : register(s1, space2);
 SamplerState state2 : register(s2, space2);
 SamplerState state3 : register(s3, space2);
@@ -61,7 +60,6 @@ SamplerState state11 : register(s11, space2);
 SamplerState state12 : register(s12, space2);
 SamplerState state13 : register(s13, space2);
 SamplerState state14 : register(s14, space2);
-SamplerState state15 : register(s15, space2);
 #endif
 #ifdef XBOX_TEXTURED_THREE_CUBES
 TextureCube<float4> cube2 : register(t2, space2);
@@ -231,7 +229,6 @@ float4 sampleTableSlot(uint s, float2 uv)
     case 12: return table12.Sample(state12, uv);
     case 13: return table13.Sample(state13, uv);
     case 14: return table14.Sample(state14, uv);
-    case 15: return table15.Sample(state15, uv);
     default: return source.Sample(textureSampler, uv);
     }
 }
@@ -471,6 +468,9 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     secondCube.rgb *= cubeScale;
     float4 result;
 #ifdef XBOX_REFLECTION_TABLE
+    uint reflVariant = (dt.drawMeta.w >> 12u) & 7u;
+    if (reflVariant == 1u || reflVariant == 3u)
+        secondCube = float4(0, 0, 0, 0);
     if ((lightingOptions.x & 32u) != 0u)
     {
 #ifdef XBOX_REFLECTION_MASK
@@ -478,40 +478,98 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         float authoredStrength = saturate(max((dotFactor.a + dotFactor.b) * 2.0, 0.35));
         float envMask = saturate(reflectionMask.Sample(maskSampler, maskUV.xy / maskUV.z).r) * authoredStrength;
 #else
-        bool blendTexAfterLit = (reflectionBlend.z == 1 || reflectionBlend.z == 2 || reflectionBlend.z == 3);
-        bool hasTexAlbedo = !blendTexAfterLit &&
-                            (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
-                             alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 5 || reflectionBlend.z == 6);
-        bool additiveCube = (alphaTest.w == 3 && (reflectionBlend.x == 0 || reflectionBlend.y == 0)) ||
-                            alphaTest.w == 14 || alphaTest.w == 25 || alphaTest.w == 36;
-        float envMask = additiveCube
-            ? 1.0
-            : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 1.9, 0.35))
-                           : saturate(max((dotFactor.a + dotFactor.b) * 2.1, 0.40));
-        // Combiners 6/10/14 multiply cubemap reflection by texel.rgb; mask non-glass dark cutouts.
-        if ((alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14) && (lightingOptions.x & 256u) == 0u)
+        bool blendTexAfterLit = (reflVariant == 0u) && (reflectionBlend.z == 1 || reflectionBlend.z == 2 || reflectionBlend.z == 3);
+        bool hasTexAlbedo;
+        float envMask;
+        if (reflVariant == 1u || reflVariant == 2u)
         {
-            float texMaskLuma = dot(texel.rgb, float3(0.2126, 0.7152, 0.0722));
-            envMask *= lerp(0.15, 1.0, smoothstep(0.02, 0.20, texMaskLuma));
+            hasTexAlbedo = false;
+            bool additiveVar = (alphaTest.w == 13) || (reflVariant == 2u && reflectionBlend.x == 0);
+            envMask = additiveVar ? 1.0 : saturate(max(dotFactor.a * 2.1, 0.45));
+        }
+        else if (reflVariant == 3u)
+        {
+            hasTexAlbedo = (reflectionBlend.z == 0 && alphaTest.w != 13);
+            bool additiveVar = (alphaTest.w != 17 && reflectionBlend.x == 0);
+            envMask = additiveVar ? 1.0 : saturate(max(dotFactor.a * 2.0, 0.40));
+        }
+        else
+        {
+            hasTexAlbedo = !blendTexAfterLit &&
+                           (alphaTest.w == 3 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14 ||
+                            alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 5 || reflectionBlend.z == 6);
+            bool additiveCube = (alphaTest.w == 3 && (reflectionBlend.x == 0 || reflectionBlend.y == 0)) ||
+                                alphaTest.w == 14 || alphaTest.w == 25 || alphaTest.w == 36;
+            envMask = additiveCube
+                ? 1.0
+                : hasTexAlbedo ? saturate(max((dotFactor.a + dotFactor.b) * 1.9, 0.35))
+                               : saturate(max((dotFactor.a + dotFactor.b) * 2.1, 0.40));
+            // Combiners 6/10/14 multiply cubemap reflection by texel.rgb; mask non-glass dark cutouts.
+            if ((alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 14) && (lightingOptions.x & 256u) == 0u)
+            {
+                float texMaskLuma = dot(texel.rgb, float3(0.2126, 0.7152, 0.0722));
+                envMask *= lerp(0.15, 1.0, smoothstep(0.02, 0.20, texMaskLuma));
+            }
         }
 #endif
         float litAlpha = 1;
         float3 pbrLin = pbrShadeLit(eyePos, eyeNormal, color, secondaryColor, texel.rgb, hasTexAlbedo,
                                     firstCube.rgb, secondCube.rgb, true, envMask, fogColor.rgb, litAlpha);
 #ifndef XBOX_REFLECTION_MASK
-        if (reflectionBlend.z == 1)
-            pbrLin = lerp(pbrLin, decodeSRGBFast(texel.rgb), dotFactor.a);
-        else if (reflectionBlend.z == 2 || reflectionBlend.z == 3)
-            pbrLin = max(pbrLin + decodeSRGBFast(saturate(texel.rgb - (reflectionBlend.z == 2 ? 0.5 : 0.0))), 0);
+        if (reflVariant == 0u)
+        {
+            if (reflectionBlend.z == 1)
+                pbrLin = lerp(pbrLin, decodeSRGBFast(texel.rgb), dotFactor.a);
+            else if (reflectionBlend.z == 2 || reflectionBlend.z == 3)
+                pbrLin = max(pbrLin + decodeSRGBFast(saturate(texel.rgb - (reflectionBlend.z == 2 ? 0.5 : 0.0))), 0);
+        }
+        else if (reflVariant == 3u)
+        {
+            if (reflectionBlend.z != 0)
+                pbrLin = lerp(pbrLin, decodeSRGBFast(texel.rgb), dotFactor.a);
+            else if (alphaTest.w == 13)
+                pbrLin = max(pbrLin + decodeSRGBFast(texel.rgb), 0);
+        }
 #endif
-        float outA = hasTexAlbedo ? (reflectionBlend.z == 5 ? texel.a : saturate(litAlpha * texel.a)) : litAlpha;
-        if (alphaTest.w == 4) outA *= saturate(secondaryColor.a + secondCube.a);
-        else if (alphaTest.w == 10) outA *= secondaryColor.a;
+        float outA = hasTexAlbedo ? ((reflVariant == 0u && reflectionBlend.z == 5) ? texel.a : saturate(litAlpha * texel.a)) : litAlpha;
+        if (reflVariant == 0u)
+        {
+            if (alphaTest.w == 4) outA *= saturate(secondaryColor.a + secondCube.a);
+            else if (alphaTest.w == 10) outA *= secondaryColor.a;
+        }
+        else if (reflVariant == 2u && reflectionBlend.w != 0)
+        {
+            outA *= secondaryColor.a;
+        }
         result = float4(colorRange(encodeSRGBFastHdr(pbrLin)), saturate(outA));
     }
     else
 #endif
     {
+#ifdef XBOX_REFLECTION_TABLE
+        if (reflVariant == 1u)
+        {
+            result = float4(alphaTest.w == 13 ? colorRange(color.rgb + firstCube.rgb) : lerp(color.rgb, firstCube.rgb, dotFactor.a), color.a);
+        }
+        else if (reflVariant == 2u)
+        {
+            float3 baseVar = alphaTest.w == 13 ? colorRange(color.rgb + firstCube.rgb) : lerp(color.rgb, firstCube.rgb, dotFactor.a);
+            float alphaVar = reflectionBlend.w != 0 ? color.a * secondaryColor.a : color.a;
+            result = colorRange(float4(applyReflection(baseVar, secondCube.rgb, reflectionBlend.x), alphaVar));
+            if (alphaTest.w == 25) result *= color;
+        }
+        else if (reflVariant == 3u)
+        {
+            result = reflectionBlend.z != 0 ? float4(lerp(color.rgb, texel.rgb, dotFactor.a), color.a) : colorRange(color * texel);
+            if (alphaTest.w == 13) result = float4(colorRange(color.rgb + texel.rgb), color.a);
+            if (alphaTest.w == 17)
+                result = colorRange(float4(lerp(color.rgb, firstCube.rgb, dotFactor.a), color.a) * texel);
+            else
+                result.rgb = applyReflection(result.rgb, firstCube.rgb, reflectionBlend.x);
+        }
+        else
+#endif
+        {
         float3 base = lerp(material.rgb, firstCube.rgb, weight);
         float4 highlight = clamp(secondaryColor + secondCube, -1, 1);
         if (cubeRadianceScale.w != 0) highlight.rgb = max(secondaryColor.rgb + secondCube.rgb, -1);
@@ -542,6 +600,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         {
             float4 base2 = alphaTest.w == 36 ? colorRange(texel * color) : texel;
             result = float4(colorRange(lerp(base2.rgb, firstCube.rgb, dotFactor.a) + secondCube.rgb), base2.a) * colorRange(color);
+        }
         }
 #ifdef XBOX_REFLECTION_TABLE
         float3 V_unlit = unitVector(-eyePos);
@@ -880,6 +939,7 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
                  cubeRadianceScale.rgb, eyePos, eyeNormal
 #endif
                  );
+#if defined(XBOX_TRACK_LIGHTING) || defined(XBOX_REFLECTION_TABLE)
     // Alpha-blended SRCALPHA draws (e.g. translucent showroom floor, car glass) only contribute
     // alpha * envRefl to sceneColor while pbrSpec/ssrSurface MRTs have blending disabled.
     // Weight both auxiliary MRTs by blend alpha so SSR neither over-subtracts baseline IBL
@@ -888,6 +948,11 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
     output.spec = fogColor.w != 0 ? float4(0, 0, 0, 0) : float4(gPbrSpecOut.rgb * specAlpha, gPbrSpecOut.a);
     output.velocity = computeVelocity(currUVClip, prevUVClip, eyePos);
     output.ssrSurface = fogColor.w != 0 ? float4(0, 0, 0, 0) : float4(gSsrSurfaceOut.rg, gSsrSurfaceOut.b * specAlpha, gSsrSurfaceOut.a);
+#else
+    output.spec = float4(0, 0, 0, 0);
+    output.velocity = computeVelocity(currUVClip, prevUVClip, eyePos);
+    output.ssrSurface = float4(0, 0, 0, 0);
+#endif
     return output;
 }
 #elif defined(XBOX_VELOCITY_OUT)

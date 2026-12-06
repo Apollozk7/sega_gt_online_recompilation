@@ -28,6 +28,8 @@
 //     [5] stageSunDiffuse  : rgb = un-premultiplied linear sun, a = directShare (0..1)
 //     [6] stageSunSpecular : rgb = un-premultiplied linear spec,a = shadowStrength (0.5..0.8)
 //     [7] stageViewUp      : xyz = eye-space world-up (0,1,0),  w = bitflags (1=valid, 2=enhancedAtmo, 4=night, 8=course)
+//     [8] stageViewRight   : xyz = eye-space world-right (1,0,0), w = hasLiveEnvCube (0/1)
+//     [9] stageViewFwd     : xyz = eye-space world-fwd (0,0,1), w = unused
 // ============================================================================
 
 struct StageIblData
@@ -48,6 +50,9 @@ struct StageIblData
     float shadowStrength;
     float3 viewUpEye;
     uint flags;
+    float3 viewRightEye;
+    float hasEnvCube;
+    float3 viewFwdEye;
 };
 
 StageIblData loadStageIbl(ByteAddressBuffer buf)
@@ -61,6 +66,8 @@ StageIblData loadStageIbl(ByteAddressBuffer buf)
     float4 s5 = asfloat(buf.Load4(80u));
     float4 s6 = asfloat(buf.Load4(96u));
     float4 s7 = asfloat(buf.Load4(112u));
+    float4 s8 = asfloat(buf.Load4(128u));
+    float4 s9 = asfloat(buf.Load4(144u));
     d.skyZenith = max(s0.rgb, 0);
     d.skyLuma = max(s0.a, 0);
     d.skyHorizon = max(s1.rgb, 0);
@@ -77,7 +84,15 @@ StageIblData loadStageIbl(ByteAddressBuffer buf)
     d.shadowStrength = clamp(s6.a, 0.25, 1.0);
     d.viewUpEye = dot(s7.xyz, s7.xyz) > 0.25 ? normalize(s7.xyz) : float3(0, 1, 0);
     d.flags = uint(s7.w + 0.5);
+    d.viewRightEye = dot(s8.xyz, s8.xyz) > 0.25 ? normalize(s8.xyz) : float3(1, 0, 0);
+    d.hasEnvCube = s8.w;
+    d.viewFwdEye = dot(s9.xyz, s9.xyz) > 0.25 ? normalize(s9.xyz) : float3(0, 0, 1);
     return d;
+}
+
+float3 eyeDirToWorldCube(StageIblData d, float3 eyeDir)
+{
+    return float3(dot(eyeDir, d.viewRightEye), dot(eyeDir, d.viewUpEye), dot(eyeDir, d.viewFwdEye));
 }
 
 bool stageIblValid(StageIblData d) { return (d.flags & 1u) != 0u; }

@@ -188,13 +188,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    // Fast early-out: trace specular rays on lit smooth glossy surfaces (cars, windshields, chrome,
-    // showroom floors — surf.a > 0) and mirror-glossy unlit surfaces; skip matte billboards (surf.a < 0).
+    // Fast early-out: trace specular rays on all glossy/reflective lit AND unlit surfaces
+    // (player & AI cars, windshields, chrome, glass buildings, water, metallic railings, showroom floors).
     float4 surf = gSsrSurface.SampleLevel(gPointClamp, uv, 0);
-    bool isLitSmooth = surf.a > 0.001;
     float rawRough = abs(surf.a);
     float ssrWeight = surf.b;
-    if (!isLitSmooth || ssrWeight <= 0.015 || rawRough >= 0.42)
+    if (rawRough <= 0.001 || ssrWeight <= 0.015 || rawRough >= 0.48)
     {
         gRtReflOut[px] = float4(0.0, 0.0, 0.0, 0.0);
         return;

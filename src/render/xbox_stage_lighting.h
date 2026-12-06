@@ -71,8 +71,10 @@ struct XboxStageLighting
     std::array<float, 3> sun_world_dir{0.0f, 1.0f, 0.0f};
     // Eye-space unit vector TOWARD the primary directional sun/moon (row-vector * view).
     std::array<float, 3> sun_eye_dir{0.0f, 1.0f, 0.0f};
-    // True world-up (0, 1, 0) transformed into eye space: normalize(view[4], view[5], view[6]).
+    // True world axes (1,0,0), (0,1,0), (0,0,1) transformed into eye space.
+    std::array<float, 3> view_right_eye{1.0f, 0.0f, 0.0f};
     std::array<float, 3> view_up_eye{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> view_fwd_eye{0.0f, 0.0f, 1.0f};
     float sun_elevation = 1.0f;
 
     // Authoritative un-premultiplied sRGB light colors from guest tables.
@@ -287,7 +289,11 @@ inline XboxStageLighting read_xbox_stage_lighting(Cpu& cpu, const std::array<flo
     out.course_id = cpu.rd32(0x5235cc);
 
     if (camera_view)
+    {
+        out.view_right_eye = normalize3({(*camera_view)[0], (*camera_view)[1], (*camera_view)[2]}, {1.0f, 0.0f, 0.0f});
         out.view_up_eye = normalize3({(*camera_view)[4], (*camera_view)[5], (*camera_view)[6]}, {0.0f, 1.0f, 0.0f});
+        out.view_fwd_eye = normalize3({(*camera_view)[8], (*camera_view)[9], (*camera_view)[10]}, {0.0f, 0.0f, 1.0f});
+    }
 
     const bool is_course_scene = (out.scene_id == 3 || out.scene_id == 4 || out.scene_id == 5) && out.course_id < 48;
     if (is_course_scene)

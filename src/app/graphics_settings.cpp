@@ -1279,7 +1279,12 @@ PcSettings parse_pc_settings(std::istream& file, const std::filesystem::path& pa
     if (!seen_flags.count("headlight_illumination"))
         result.graphics.headlight_illumination = result.graphics.pbr;
     if (result.graphics.path_traced_gi)
+    {
         result.graphics.ssr = false;
+        result.graphics.screen_space_lighting = false;
+        result.graphics.gtao = false;
+        result.graphics.ssgi = false;
+    }
     if (!seen_flags.count("dynamic_reflections"))
         result.graphics.dynamic_reflections = result.graphics.ssr || result.graphics.path_traced_gi;
     if (!seen_flags.count("auto_exposure"))
@@ -1564,6 +1569,7 @@ bool renderer_screen_space_shadows(SDL_Renderer* renderer)
 bool renderer_gtao(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
+           !renderer_path_traced_gi(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.gtao", false);
 }
 
@@ -1665,12 +1671,13 @@ bool renderer_volumetric_lighting(SDL_Renderer* renderer)
 bool renderer_ssgi(SDL_Renderer* renderer)
 {
     return renderer_graphics_upgrades(renderer) &&
+           !renderer_path_traced_gi(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.ssgi", true);
 }
 
 bool renderer_path_traced_gi(SDL_Renderer* renderer)
 {
-    return renderer_ssgi(renderer) &&
+    return renderer_graphics_upgrades(renderer) &&
            SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer), "sgt.path_traced_gi", false);
 }
 

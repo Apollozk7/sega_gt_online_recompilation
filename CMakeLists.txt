@@ -273,11 +273,13 @@ set(XBOX_FRAGMENT_VARIANTS
 )
 compile_shader(xbox_textured     frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEPENDS ${XBOX_FS_DEPS})
 compile_shader(xbox_textured_vel frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+compile_shader(xbox_textured_ao  frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
 foreach(VARIANT ${XBOX_FRAGMENT_VARIANTS})
     string(TOUPPER "${VARIANT}" DEFINE_NAME)
     compile_shader(${VARIANT} frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES "${DEFINE_NAME}=1" DEPENDS ${XBOX_FS_DEPS})
     if(NOT "${VARIANT}" STREQUAL "xbox_reflections_baseline")
         compile_shader(${VARIANT}_vel frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES "${DEFINE_NAME}=1" XBOX_VELOCITY_OUT=1 DEPENDS ${XBOX_FS_DEPS})
+        compile_shader(${VARIANT}_ao  frag "${SHADER_SRC_DIR}/xbox_textured.frag.hlsl" PROFILE ps_6_0 DEFINES "${DEFINE_NAME}=1" XBOX_PBR_SPEC_OUT=1 DEPENDS ${XBOX_FS_DEPS})
     endif()
 endforeach()
 

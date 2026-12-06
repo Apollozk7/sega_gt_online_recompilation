@@ -380,13 +380,16 @@ void XboxGraphics::flush_mesh_group()
             ++profile_multitexture_groups;
             profile_multitexture_draws += count;
         }
+        std::array<SDL_GPUTextureSamplerBinding, 16> all_samplers{};
+        std::copy_n(group_textures.begin(), group_textures.size(), all_samplers.begin());
+        all_samplers[15] = stage_env_cube_binding(mesh_color);
         const auto same_pair = [](const auto& a, const auto& b) { return a.texture == b.texture && a.sampler == b.sampler; };
-        if (mesh_sampler_count != group_textures.size() ||
-            !std::equal(group_textures.begin(), group_textures.end(), mesh_samplers.begin(), same_pair))
+        if (mesh_sampler_count != all_samplers.size() ||
+            !std::equal(all_samplers.begin(), all_samplers.end(), mesh_samplers.begin(), same_pair))
         {
-            SDL_BindGPUFragmentSamplers(mesh_pass, 0, group_textures.data(), Uint32(group_textures.size()));
-            mesh_samplers = group_textures;
-            mesh_sampler_count = Uint32(group_textures.size());
+            SDL_BindGPUFragmentSamplers(mesh_pass, 0, all_samplers.data(), Uint32(all_samplers.size()));
+            mesh_samplers = all_samplers;
+            mesh_sampler_count = Uint32(all_samplers.size());
         }
         group_texture_count = 0;
     }
@@ -1930,6 +1933,7 @@ XboxGraphics::~XboxGraphics()
     if (stage_ibl_zero_buffer) SDL_ReleaseGPUBuffer(device, stage_ibl_zero_buffer);
     if (stage_ibl_upload) SDL_ReleaseGPUTransferBuffer(device, stage_ibl_upload);
     if (dummy_ibl_cube) SDL_ReleaseGPUTexture(device, dummy_ibl_cube);
+    if (stage_env_sampler) SDL_ReleaseGPUSampler(device, stage_env_sampler);
     if (sun_shadow_atlas) SDL_ReleaseGPUTexture(device, sun_shadow_atlas);
     if (player_shadow_map) SDL_ReleaseGPUTexture(device, player_shadow_map);
     if (point_shadow_atlas) SDL_ReleaseGPUTexture(device, point_shadow_atlas);
