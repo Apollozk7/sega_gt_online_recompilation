@@ -1337,7 +1337,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         const std::string_view caption = f.graphics.draw_unused_catalog_name ? "Unreleased & unfinished" :
                                          !f.graphics.backup_hint.empty() ? std::string_view(f.graphics.backup_hint) :
                                          std::string_view(qol_ov.hint);
-        if (ov_alpha > 2 && (!caption.empty() || !qol_ov.garage_bar.empty() || qol_ov.comparison.visible))
+        if (ov_alpha > 2 && (!caption.empty() || !qol_ov.garage_bar.empty() || qol_ov.comparison.visible || qol_ov.parts_preview.visible))
         {
             SDL_Rect safe{};
             SDL_GetRenderSafeArea(f.renderer, &safe);
@@ -1437,6 +1437,10 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                          "(" + fmt_signed(dw) + ")", dw < 0 ? 1 : dw > 0 ? -1 : 0);
                 draw_row(y + 80.f, "DRIVE", drive_str(cmp.shop_drive),
                          std::string("vs ") + drive_str(cmp.active_drive), 0);
+            }
+            if (qol_ov.parts_preview.visible)
+            {
+                draw_parts_shop_overlay(f.renderer, qol_ov, ov_alpha);
             }
         }
         if (f.graphics.paint_studio)

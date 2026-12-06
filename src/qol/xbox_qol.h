@@ -29,6 +29,38 @@ struct XboxQolComparison
     bool is_lbft_unit = false;
 };
 
+struct XboxQolPartsStatBar
+{
+    std::string label;
+    float current_norm = 0.f;
+    float preview_norm = 0.f;
+    std::string value_text;
+    int delta_sign = 0; // +1 better, -1 lower, 0 neutral
+};
+
+struct XboxQolPartsPreview
+{
+    bool visible = false;
+    bool has_dyno = false;
+    uint32_t category = 0;
+    uint32_t current_tier = 0;
+    uint32_t preview_tier = 0;
+    int current_hp = 0;
+    int preview_hp = 0;
+    int current_kg = 0;
+    int preview_kg = 0;
+    bool is_ps_unit = false;
+    std::array<float, 20> current_curve{};
+    std::array<float, 20> preview_curve{};
+    int mid_pct = 0;
+    int top_pct = 0;
+    std::string header;
+    std::string summary;
+    std::string sub_note;
+    std::array<XboxQolPartsStatBar, 2> bars{};
+    int bar_count = 0;
+};
+
 struct XboxQolOverlay
 {
     float ui_alpha = 1.f;
@@ -36,7 +68,10 @@ struct XboxQolOverlay
     std::string garage_bar;
     bool garage_favourite = false;
     XboxQolComparison comparison;
+    XboxQolPartsPreview parts_preview;
 };
+
+void draw_parts_shop_overlay(SDL_Renderer* renderer, const XboxQolOverlay& ov, uint8_t ov_alpha);
 
 class XboxQol
 {
@@ -302,6 +337,12 @@ private:
     uint32_t expanded_grid_course = UINT32_MAX;
     uint32_t expanded_grid_cars = 0;
 
+    // Parts Shop live dyno & stat preview state (emulation thread).
+    uint64_t parts_preview_ms = 0;
+    uint32_t parts_preview_slot = 0;
+    uint32_t parts_preview_cat = UINT32_MAX;
+    uint32_t parts_preview_tier = 0;
+
     void ensure_maker_table(Cpu& c);
     void ensure_randomizer_catalog(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
@@ -317,6 +358,7 @@ private:
     void apply_career_grid_size(Cpu& c, std::ostream& log);
     void cap_career_race_audio_voices(Cpu& c, std::ostream& log);
     void observe_career_rivals(Cpu& c, std::ostream& log);
+    void observe_parts_shop_preview(Cpu& c);
     void apply_online_upgrade_parts_message_pointers(Cpu& c, bool enable);
     std::string prompt_label(const char* xbox, const char* ps, const char* kb) const;
     void refresh_overlay_locked(uint64_t now_ms);
