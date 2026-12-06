@@ -799,6 +799,8 @@ void XboxQol::apply_turntable_world_transform(Cpu& c, uint32_t world_matrix_addr
     case 0x32a6au: // 0x32910: live car wing
     case 0x3fd49u: // 0x3fc90: live car caliper
     case 0x3fd6fu: // 0x3fc90: live car wheel
+    case 0x40728u: // 0x40600 pass 0x14: live car underbody blob shadow (0x55e970)
+    case 0x407b7u: // 0x40600 pass 0x14: live car projected shadow quad (0x4bba0c / 0x4bba10)
         is_turntable_part = true;
         break;
     default:
