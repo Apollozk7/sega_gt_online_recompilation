@@ -66,8 +66,10 @@ float ign(float2 pixel, float frame)
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-    int2 pixel = int2(position.xy);
-    float4 color = sceneColor.Load(int3(pixel, 0));
+    uint cw, ch;
+    sceneColor.GetDimensions(cw, ch);
+    int2 colorPx = clamp(int2(uv * float2(cw, ch)), int2(0, 0), int2(cw, ch) - 1);
+    float4 color = sceneColor.Load(int3(colorPx, 0));
     if (inMirror(uv)) return color;
 
     uint flags = uint(viewSignFlags.w + 0.5);
@@ -77,7 +79,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     bool parked = (flags & 8u) != 0u;
     bool hasRtRefl = (flags & 16u) != 0u;
 
-    float rawDepth = sceneDepth.Load(int3(pixel, 0));
+    float rawDepth = sceneDepth.SampleLevel(depthPoint, uv, 0);
     float z = linearDepth(rawDepth);
     if (z <= 0.0) return color;
 
@@ -92,7 +94,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 
     if (hasSsrSurface)
     {
-        float4 surf = ssrSurface.Load(int3(pixel, 0));
+        float4 surf = ssrSurface.SampleLevel(surfacePoint, uv, 0);
         float rawRough = abs(surf.a);
         if (surf.b > 0.004 && rawRough > 0.001)
         {
@@ -102,7 +104,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
             if (ndv < 0.02) N = normalize(N + (0.02 - ndv) * (-viewDir));
             ssrWeight = surf.b;
             ssrRough = rawRough;
-            fallbackRefl = max(pbrSpec.Load(int3(pixel, 0)).rgb, 0.0);
+            fallbackRefl = max(pbrSpec.SampleLevel(specPoint, uv, 0).rgb, 0.0);
             usePbrPath = true;
         }
     }
@@ -110,7 +112,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
     if (!usePbrPath)
     {
         if (!hasBaseline) return color;
-        float4 car = baseline.Load(int3(pixel, 0));
+        float4 car = baseline.SampleLevel(baselinePoint, uv, 0);
         if (car.a < 0.0 || abs(car.a - rawDepth) > 1e-4) return color;
         float strength = saturate(max(car.r, max(car.g, car.b)));
         if (strength < 0.01) return color;

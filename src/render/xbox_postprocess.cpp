@@ -2321,7 +2321,7 @@ SDL_GPUTexture* XboxGraphics::filter_scene(SDL_GPUTexture* source, unsigned widt
                 depth_image->second.projection,
                 focal,
                 {std::copysign(1.f, m[0]), std::copysign(1.f, m[5]), std::copysign(1.f, m[11]), float(ssr_flags)},
-                {float(width), float(height), 1.f / float(width), 1.f / float(height)},
+                {float(w), float(h), 1.f / float(w), 1.f / float(h)},
                 frame_mirror_rect,
                 {float(guest_frame % 65536), 1.f / float((std::max)(ao_w, 1u)), 1.f / float((std::max)(ao_h, 1u)), 0.f}};
             SDL_PushGPUFragmentUniformData(cmd, 0, constants, sizeof(constants));

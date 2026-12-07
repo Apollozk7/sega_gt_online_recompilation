@@ -499,6 +499,10 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     outAlpha = saturate(d != 0u ? (d == 1u ? vColor.a : vSecondary.a) : matParam.a);
 
     // Physical conductor / dielectric F0 (Water IOR 1.333 => 0.02037, common dielectrics IOR 1.5 => 0.04).
+    // Clearcoated automotive paint (solid, pearl, metallic, deep_metallic) has a dielectric clearcoat
+    // over a pigmented/metallic-flake basecoat, whereas raw_metal (clearCoat <= 0.35) and chrome trim are bare metal.
+    bool coatedPaint = (clearCoat > 0.45 || (clearCoat > 0.05 && metallic < 0.5)) && !isGlass;
+    float diffMetal = coatedPaint ? (metallic * 0.50) : metallic;
     float dielectricF0 = isWater ? 0.02037 : 0.04;
     float3 baseF0 = float3(dielectricF0, dielectricF0, dielectricF0);
     if (metallic > 0.001 || clearCoat > 0.001)
@@ -514,13 +518,16 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
                 float m = max(ld.r, max(ld.g, ld.b));
                 if (m > peakVal) { peakVal = m; peakLight = ld; }
             }
-            if (peakVal > 0.01) surfaceColor *= peakLight / peakVal;
+            if (peakVal > 0.01)
+                surfaceColor *= coatedPaint ? peakLight : (peakLight / peakVal);
         }
         float scPeak = max(surfaceColor.r, max(surfaceColor.g, surfaceColor.b));
-        float3 metalF0 = hasTex
-            ? clamp(surfaceColor, 0.04, 0.98)
-            : (scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.80 / scPeak), 0.12, 0.98)
-                              : (hasEnv ? float3(0.78, 0.80, 0.84) : float3(0.04, 0.04, 0.04)));
+        float3 metalF0 = coatedPaint
+            ? clamp(surfaceColor * lerp(1.0, 1.45, metallic), 0.04, 0.82)
+            : (hasTex
+                ? clamp(surfaceColor, 0.04, 0.98)
+                : (scPeak > 0.015 ? clamp(surfaceColor * max(1.0, 0.80 / scPeak), 0.12, 0.98)
+                                  : (hasEnv ? float3(0.78, 0.80, 0.84) : float3(0.04, 0.04, 0.04))));
         float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), metalF0, metallic);
         baseF0 = lerp(F0, max(surfaceColor * 0.35, float3(0.05, 0.05, 0.05)), clearCoat * (1.0 - metallic) * 0.30);
     }
@@ -560,7 +567,8 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     float3 envLin = hasEnv ? envBaseLin * (1.0 + envHotBoost * envHot * envHot) : 0;
 
     // Split-sum environment DFG + Kulla-Conty multi-scattering energy compensation.
-    float2 baseDfg = envBrdfAB(NoV, rough);
+    float baseFlakeRough = coatedPaint ? max(rough, lerp(0.18, 0.42, metallic)) : rough;
+    float2 baseDfg = envBrdfAB(NoV, baseFlakeRough);
     float3 msComp = multiScatterEnergy(baseF0, baseDfg);
     float3 baseBrdf = (baseF0 * baseDfg.x + baseDfg.y) * msComp;
     float2 coatDfg = clearCoat > 0.001 ? envBrdfAB(NoV, coatRough) : float2(0.0, 0.0);
@@ -650,8 +658,8 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 
             // Physically energy-conserving Lambert diffuse + multi-scattered GGX specular + dual-lobe clearcoat.
             // Xbox light.diffuse is premultiplied by 1/PI (unit white diffuse => 1.0 at NoL=1), so E = PI * lightDiff.
-            directDiffuse += attenuation * lightDiffLin * (1.0 - metallic) * (1.0 - F) * coatTrans * NoL;
-            float3 lobe = microfacet(NoV, NoL, NoH, rough) * F * msComp * coatTrans;
+            directDiffuse += attenuation * lightDiffLin * (1.0 - diffMetal) * (1.0 - F) * coatTrans * NoL;
+            float3 lobe = microfacet(NoV, NoL, NoH, baseFlakeRough) * F * msComp * coatTrans;
             if (coatF > 0.0)
                 lobe += microfacet(NoV, NoL, NoH, coatRough) * coatF;
             directSpec += attenuation * lobe * NoL * 3.14159265359 * specLight;
@@ -694,7 +702,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     }
 
     // Physical diffuse ambient with true metallic energy conservation and HD ambient occlusion.
-    float3 diffuseKeep = (1.0 - metallic) * (1.0 - saturate(baseBrdf)) * coatTrans_v;
+    float3 diffuseKeep = (1.0 - diffMetal) * (1.0 - saturate(baseBrdf)) * coatTrans_v;
     float3 ambientDiffuse = totalAmbLin * diffuseIblMod * diffuseKeep * hdAo;
 
     // Recover surface albedo for physical L2 SH irradiance bounce on dark/shadowed sides.
@@ -730,7 +738,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
     }
 
     // Split-sum specular IBL using GGX-prefiltered FP16 cubemap + Frostbite specular occlusion.
-    float specAo = specularOcclusion(NoV, hdAo, rough);
+    float specAo = specularOcclusion(NoV, hdAo, baseFlakeRough);
     float coatSpecAo = clearCoat > 0.001 ? specularOcclusion(NoV, hdAo, coatRough) : 1.0;
 
     float3 prefilteredBase = 0;
@@ -738,7 +746,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 #if defined(XBOX_STAGE_IBL_BOUND) && defined(XBOX_STAGE_ENV_CUBE_BOUND)
     if (useStageIbl && stageIblData.hasEnvCube > 0.5)
     {
-        prefilteredBase = samplePrefilteredEnv(stageEnvCube, stageEnvSampler, stageIblData, R, rough);
+        prefilteredBase = samplePrefilteredEnv(stageEnvCube, stageEnvSampler, stageIblData, R, baseFlakeRough);
         prefilteredCoat = clearCoat > 0.001 ? samplePrefilteredEnv(stageEnvCube, stageEnvSampler, stageIblData, R, coatRough) : prefilteredBase;
     }
     else if (useStageIbl)
@@ -762,20 +770,22 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
 #endif
 
     float3 envRefl = 0;
+    float3 ssrFallbackRefl = 0;
     float3 ssrWeightRgb = 0;
     if (hasEnv)
     {
         float3 hiLin = decodeSRGBFast(hiCube);
-        bool coatedPaint = clearCoat > 0.05 && metallic < 0.5 && !isGlass;
         if (coatedPaint)
         {
             float3 coatEnv = envLin * courseEnvScale;
             float3 coatRefl = coatEnv * coatBrdf * coatSpecAo;
-            // Rougher metallic-flake basecoat blends cleanly from authored cube to GGX-prefiltered stage IBL.
-            float3 baseEnv = lerp(envLin * courseEnvScale, prefilteredBase, smoothstep(0.10, 0.50, rough));
+            // Metallic-flake basecoat under clearcoat uses a broad GGX-prefiltered IBL lobe
+            // so metallic paints have a silky flake sheen rather than acting like a chrome mirror.
+            float3 baseEnv = lerp(envLin * courseEnvScale, prefilteredBase, smoothstep(0.08, 0.30, baseFlakeRough));
             float3 baseRefl = baseEnv * baseBrdf * coatTrans_v * envMask * specAo;
             float3 hiRefl = hiLin * (coatBrdf + clearCoat * (isCourseStage ? 0.08 : 0.22)) * hiEnvScale * coatSpecAo;
             envRefl = baseRefl + coatRefl + hiRefl;
+            ssrFallbackRefl = coatRefl + hiRefl;
             ssrWeightRgb = saturate(coatBrdf * coatSpecAo).xxx;
             if (!isCourseStage)
             {
@@ -794,6 +804,7 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
             float3 coatRefl = envLin * courseEnvScale * coatBrdf * coatSpecAo;
             float3 hiRefl = hiLin * (baseBrdf * coatTrans_v * (1.0 - prefilterMix) * 0.45 + coatBrdf * 0.45) * hiEnvScale * specAo;
             envRefl = baseRefl + coatRefl + hiRefl;
+            ssrFallbackRefl = envRefl;
             ssrWeightRgb = saturate(baseBrdf * coatTrans_v * (1.0 - prefilterMix) * specAo + coatBrdf * coatSpecAo);
         }
     }
@@ -808,15 +819,16 @@ float3 pbrShadeLit(float3 eyePos, float3 eyeNormal, float4 vColor, float4 vSecon
         float3 baseW = baseBrdf * coatTrans_v * specAo * iblVis;
         float coatW = coatBrdf * coatSpecAo * iblVis;
         envRefl = prefilteredBase * baseW + prefilteredCoat * coatW;
-        float ssrRoughKeep = 1.0 - smoothstep(0.15, 0.55, rough);
-        ssrWeightRgb = saturate(baseW * ssrRoughKeep + coatW);
+        ssrFallbackRefl = coatedPaint ? (prefilteredCoat * coatW) : envRefl;
+        float ssrRoughKeep = 1.0 - smoothstep(0.15, 0.55, baseFlakeRough);
+        ssrWeightRgb = coatedPaint ? saturate(coatW).xxx : saturate(baseW * ssrRoughKeep + coatW);
     }
 
     float3 totalLin = max(ambientDiffuse + directDiffuse + envRefl + directSpec + emissiveLin, 0);
-    float specRough = max(lerp(rough, coatRough, clearCoat * 0.6), 0.04);
-    gPbrSpecOut = float4(max(envRefl, 0), specRough);
+    float specRough = max(lerp(baseFlakeRough, coatRough, clearCoat * 0.6), 0.04);
+    gPbrSpecOut = float4(max(ssrFallbackRefl, 0), specRough);
 
-    float ssrWeight = suppressScreenRefl ? 0.0 : saturate(max(ssrWeightRgb.r, max(ssrWeightRgb.g, ssrWeightRgb.b)));
+    float ssrWeight = suppressScreenRefl ? 0.0 : saturate(dot(ssrWeightRgb, float3(0.2126, 0.7152, 0.0722)));
     float ssrRough = clearCoat > 0.35 ? coatRough : lerp(rough, coatRough, saturate(clearCoat * 0.85));
     gSsrSurfaceOut = float4(encodeOctNormal(N), ssrWeight, max(ssrRough, 0.02));
     return totalLin;
