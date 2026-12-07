@@ -98,6 +98,27 @@ void XboxQol::ensure_randomizer_catalog(Cpu& c)
     randomizer_catalog_built = true;
 }
 
+bool XboxQol::ensure_randomizer_orig_prices(Cpu& c)
+{
+    if (randomizer_prices_backed_up)
+    {
+        return true;
+    }
+
+    const uint32_t spec_base = c.rd32(0x42ede0u);
+    if (spec_base == 0u)
+    {
+        return false;
+    }
+
+    for (unsigned m = 0; m < 175u; ++m)
+    {
+        randomizer_orig_prices[m] = c.rd16(spec_base + m * 0x18u + 0x14u);
+    }
+    randomizer_prices_backed_up = true;
+    return true;
+}
+
 void XboxQol::sync_career_randomizer(Cpu& c, std::ostream& log)
 {
     bool want_prices = false;
@@ -125,14 +146,8 @@ void XboxQol::sync_career_randomizer(Cpu& c, std::ostream& log)
     if (prices_dirty)
     {
         const uint32_t spec_base = c.rd32(0x42ede0u);
-        if (spec_base != 0u)
+        if (spec_base != 0u && ensure_randomizer_orig_prices(c))
         {
-            if (!randomizer_prices_backed_up)
-            {
-                for (unsigned m = 0; m < 175u; ++m)
-                    randomizer_orig_prices[m] = c.rd16(spec_base + m * 0x18u + 0x14u);
-                randomizer_prices_backed_up = true;
-            }
             if (!want_prices)
             {
                 for (unsigned m = 0; m < 175u; ++m)
@@ -143,9 +158,36 @@ void XboxQol::sync_career_randomizer(Cpu& c, std::ostream& log)
             }
             else
             {
-                auto shuffled = randomizer_orig_prices;
-                SplitMix64 rng(base_seed ^ 0x50524943455331ull);
-                deterministic_shuffle(shuffled, rng);
+                // Apply a realistic per-car seeded market fluctuation (-35% to +40% around each car's
+                // real retail price, rounded to clean $100 increments) so prices stay grounded in reality.
+                std::array<uint16_t, 175> randomized{};
+                SplitMix64 rng(base_seed ^ 0x50524943455332ull);
+                constexpr uint32_t k_min_milli = 650u;
+                constexpr uint32_t k_max_milli = 1400u;
+                constexpr uint32_t k_min_price_units = 300u;   // $3,000 floor
+                constexpr uint32_t k_max_price_units = 65530u; // $655,300 ceiling (fits uint16_t)
+
+                for (unsigned m = 0; m < 175u; ++m)
+                {
+                    const uint16_t orig = randomizer_orig_prices[m];
+                    if (orig == 0u)
+                    {
+                        randomized[m] = 0u;
+                        continue;
+                    }
+                    const uint32_t mult_milli = k_min_milli + rng.next_bound(k_max_milli - k_min_milli + 1u);
+                    uint64_t scaled = (uint64_t(orig) * uint64_t(mult_milli) + 500ull) / 1000ull;
+                    scaled = ((scaled + 5ull) / 10ull) * 10ull;
+                    if (scaled < k_min_price_units)
+                    {
+                        scaled = k_min_price_units;
+                    }
+                    else if (scaled > k_max_price_units)
+                    {
+                        scaled = k_max_price_units;
+                    }
+                    randomized[m] = uint16_t(scaled);
+                }
 
                 // Guarantee at least 6 always-buyable retail cars stay <= $13,000 (price_k <= 1300)
                 // so a new career save can never soft-lock on Day 1.
@@ -155,33 +197,42 @@ void XboxQol::sync_career_randomizer(Cpu& c, std::ostream& log)
                 {
                     unsigned count = 0;
                     for (unsigned m = 0; m < 175u; ++m)
-                        if (randomizer_starter_buyable[m] && shuffled[m] <= k_starter_budget)
+                        if (randomizer_starter_buyable[m] && randomized[m] > 0u && randomized[m] <= k_starter_budget)
                             ++count;
                     return count;
                 };
-                while (count_starters() < k_min_starters)
+                if (count_starters() < k_min_starters)
                 {
-                    std::vector<unsigned> cheap_other;
-                    std::vector<unsigned> pricey_starter;
+                    std::vector<unsigned> candidates;
                     for (unsigned m = 0; m < 175u; ++m)
                     {
-                        if (!randomizer_starter_buyable[m] && shuffled[m] <= k_starter_budget)
-                            cheap_other.push_back(m);
-                        else if (randomizer_starter_buyable[m] && shuffled[m] > k_starter_budget)
-                            pricey_starter.push_back(m);
+                        if (randomizer_starter_buyable[m] && randomized[m] > k_starter_budget)
+                        {
+                            candidates.push_back(m);
+                        }
                     }
-                    if (cheap_other.empty() || pricey_starter.empty())
-                        break;
-                    const unsigned a = cheap_other[rng.next_bound(uint32_t(cheap_other.size()))];
-                    const unsigned b = pricey_starter[rng.next_bound(uint32_t(pricey_starter.size()))];
-                    std::swap(shuffled[a], shuffled[b]);
+                    std::sort(candidates.begin(), candidates.end(),
+                              [&](unsigned a, unsigned b)
+                              {
+                                  return randomizer_orig_prices[a] < randomizer_orig_prices[b];
+                              });
+                    for (const unsigned m : candidates)
+                    {
+                        if (count_starters() >= k_min_starters)
+                        {
+                            break;
+                        }
+                        const uint16_t discount_step = uint16_t(rng.next_bound(31u) * 10u); // $0..$3,000 below $13,000
+                        const uint16_t capped = uint16_t(k_starter_budget - discount_step);
+                        randomized[m] = (std::min)(randomized[m], capped);
+                    }
                 }
 
                 for (unsigned m = 0; m < 175u; ++m)
-                    c.wr16(spec_base + m * 0x18u + 0x14u, shuffled[m]);
+                    c.wr16(spec_base + m * 0x18u + 0x14u, randomized[m]);
                 randomizer_prices_patched = true;
                 randomizer_prices_applied_seed = want_seed;
-                log << "Randomized 175 car prices (seed=\"" << display_seed << "\", "
+                log << "Randomized 175 car prices (-35%..+40% market range, seed=\"" << display_seed << "\", "
                     << count_starters() << " starter cars <= $13,000).\n" << std::flush;
             }
         }
@@ -394,14 +445,7 @@ void XboxQol::on_new_career_initialized(Cpu& c, const std::function<void(uint16_
     }
 
     ensure_randomizer_catalog(c);
-    if (!randomizer_prices_backed_up)
-    {
-        for (uint32_t i = 0; i < 175u; ++i)
-        {
-            randomizer_orig_prices[i] = c.rd16(0x40c808u + i * 2u);
-        }
-        randomizer_prices_backed_up = true;
-    }
+    ensure_randomizer_orig_prices(c);
 
     std::vector<uint16_t> pool;
     pool.reserve(randomizer_retail_models.size());

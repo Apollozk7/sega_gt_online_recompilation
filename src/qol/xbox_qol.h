@@ -360,6 +360,7 @@ private:
 
     void ensure_maker_table(Cpu& c);
     void ensure_randomizer_catalog(Cpu& c);
+    bool ensure_randomizer_orig_prices(Cpu& c);
     CarSpecs read_car_specs(Cpu& c, uint16_t model);
     void apply_garage_sort(Cpu& c, uint32_t order_addr, uint32_t row_addr, uint32_t obj_id);
     void update_garage_hud(Cpu& c, uint32_t order_addr, uint32_t row_addr, bool is_dealer_sell);
