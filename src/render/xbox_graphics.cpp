@@ -139,6 +139,8 @@ XboxGraphics::XboxGraphics(SDL_Renderer* host)
     const auto settings = SDL_GetRendererProperties(host);
     high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
     use_factory_paints = sgt::host::renderer_factory_paints(host);
+    use_ibl = sgt::host::renderer_ibl(host);
+    use_per_pixel_lighting = sgt::host::renderer_per_pixel_lighting(host);
     use_hd_textures = sgt::host::renderer_hd_textures(host);
     if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
         use_hd_textures = env_hd[0] != '0';
@@ -721,6 +723,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                                              sgt::host::renderer_qol(f.renderer, "ps5_controller_prompts");
             f.road_paint = sgt::host::renderer_qol(f.renderer, "grounded_road_markings");
             f.pbr = sgt::host::renderer_pbr(f.renderer);
+            f.graphics.use_ibl = sgt::host::renderer_ibl(f.renderer);
+            f.graphics.use_per_pixel_lighting = sgt::host::renderer_per_pixel_lighting(f.renderer);
             f.graphics.use_factory_paints = sgt::host::renderer_factory_paints(f.renderer);
             {
                 bool hd_on = sgt::host::renderer_hd_textures(f.renderer);
@@ -1435,10 +1439,13 @@ XboxGraphics::~XboxGraphics()
     if (contact_pipeline) SDL_ReleaseGPUComputePipeline(device, contact_pipeline);
     if (contact_mask) SDL_ReleaseGPUTexture(device, contact_mask);
     if (sky_ibl_pipeline) SDL_ReleaseGPUComputePipeline(device, sky_ibl_pipeline);
+    if (ibl_prefilter_pipeline) SDL_ReleaseGPUComputePipeline(device, ibl_prefilter_pipeline);
     if (stage_ibl_buffer) SDL_ReleaseGPUBuffer(device, stage_ibl_buffer);
     if (stage_ibl_zero_buffer) SDL_ReleaseGPUBuffer(device, stage_ibl_zero_buffer);
     if (stage_ibl_upload) SDL_ReleaseGPUTransferBuffer(device, stage_ibl_upload);
     if (dummy_ibl_cube) SDL_ReleaseGPUTexture(device, dummy_ibl_cube);
+    if (prefilter_src_cube) SDL_ReleaseGPUTexture(device, prefilter_src_cube);
+    if (prefiltered_env_cube) SDL_ReleaseGPUTexture(device, prefiltered_env_cube);
     if (stage_env_sampler) SDL_ReleaseGPUSampler(device, stage_env_sampler);
     if (sun_shadow_atlas) SDL_ReleaseGPUTexture(device, sun_shadow_atlas);
     if (player_shadow_map) SDL_ReleaseGPUTexture(device, player_shadow_map);

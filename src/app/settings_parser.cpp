@@ -58,6 +58,8 @@ constexpr BoolGraphicsKey graphics_bool_keys[]{
     {"graphics_upgrades", &GraphicsSettings::graphics_upgrades},
     {"frame_generation", &GraphicsSettings::frame_generation},
     {"pbr", &GraphicsSettings::pbr},
+    {"ibl", &GraphicsSettings::ibl},
+    {"per_pixel_lighting", &GraphicsSettings::per_pixel_lighting},
     {"factory_paints", &GraphicsSettings::factory_paints},
     {"screen_space_lighting", &GraphicsSettings::screen_space_lighting},
     {"gtao", &GraphicsSettings::gtao},
@@ -550,6 +552,10 @@ void finalize_settings(ParseState& s, bool migrate)
         gfx.ssgi = gfx.screen_space_lighting;
     if (!s.seen_flags.count("track_lighting"))
         gfx.track_lighting = gfx.pbr;
+    if (!s.seen_flags.count("ibl"))
+        gfx.ibl = gfx.pbr;
+    if (!s.seen_flags.count("per_pixel_lighting"))
+        gfx.per_pixel_lighting = gfx.pbr;
     if (!s.seen_flags.count("headlight_illumination"))
         gfx.headlight_illumination = gfx.pbr;
     if (gfx.path_traced_gi)
@@ -591,8 +597,9 @@ void log_parsed_settings(const std::filesystem::path& path, const GraphicsSettin
                 gfx.resolution_multiplier, gfx.anisotropic_filtering ? "16x" : "off");
     std::printf("Presentation: %s.\n",
                 gfx.ultrawide ? "21:9 ultrawide" : gfx.widescreen ? "16:9 widescreen" : "4:3 standard");
-    std::printf("Lighting passes: pbr=%s, gtao=%s, screen_space_shadows=%s.\n",
-                gfx.pbr ? "on" : "off", gfx.gtao ? "on" : "off", gfx.shadows ? "on" : "off");
+    std::printf("Lighting passes: pbr=%s, ibl=%s, per_pixel=%s, gtao=%s, screen_space_shadows=%s.\n",
+                gfx.pbr ? "on" : "off", gfx.ibl ? "on" : "off", gfx.per_pixel_lighting ? "on" : "off",
+                gfx.gtao ? "on" : "off", gfx.shadows ? "on" : "off");
     std::printf("Volumetric sunlight (races): %s.\n", gfx.volumetric_lighting ? "on" : "off");
     std::printf("Graphics quality: GT7 tone mapping=%s, material detail=%s, FidelityFX CAS=%s, temporal refinement=automatic.\n",
                 gfx.gran_turismo_7_tonemapping ? "on" : "off", gfx.pbr ? "on" : "off",

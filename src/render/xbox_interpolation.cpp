@@ -1167,6 +1167,8 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
                                     sgt::host::renderer_qol(g.renderer, "ps5_controller_prompts");
             g.use_road_paint = sgt::host::renderer_qol(g.renderer, "grounded_road_markings");
             g.use_pbr = sgt::host::renderer_pbr(g.renderer);
+            g.use_ibl = sgt::host::renderer_ibl(g.renderer);
+            g.use_per_pixel_lighting = sgt::host::renderer_per_pixel_lighting(g.renderer);
             g.use_factory_paints = sgt::host::renderer_factory_paints(g.renderer);
             {
                 bool hd_on = sgt::host::renderer_hd_textures(g.renderer);
@@ -3152,10 +3154,12 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             };
             bool table_full = false;
             bool refl_sampler_changed = false;
-            const bool has_hd_normal = op.uses_draw_table && !op.refl_table && !op.material_diffuse && op.hd_normal != nullptr;
-            const bool has_hd_orm = op.uses_draw_table && !op.refl_table && !op.material_diffuse && op.hd_orm != nullptr;
+            const bool has_hd_normal = op.uses_draw_table && !op.material_diffuse && op.hd_normal != nullptr;
+            const bool has_hd_orm = op.uses_draw_table && !op.material_diffuse && op.hd_orm != nullptr;
             const SDL_GPUTextureSamplerBinding hd_normal_binding{op.hd_normal, samplers[0].sampler};
             const SDL_GPUTextureSamplerBinding hd_orm_binding{op.hd_orm, samplers[0].sampler};
+            std::array<SDL_GPUTextureSamplerBinding, 7> refl_samplers{};
+            unsigned refl_total_samplers = 0;
             if (op.uses_draw_table && !op.refl_table)
             {
                 if (!op.material_diffuse)
@@ -3178,9 +3182,17 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
             }
             else if (op.uses_draw_table && op.refl_table && op.sampler_count)
             {
-                bool same_s = (mesh_sampler_count == op.sampler_count && group_texture_count == 0);
-                for (unsigned i = 0; same_s && i < op.sampler_count; ++i)
-                    same_s = match_pair(mesh_samplers[i], samplers[i]);
+                const unsigned base_count = (std::min)(unsigned(op.sampler_count), 4u);
+                for (unsigned i = 0; i < base_count; ++i)
+                    refl_samplers[i] = samplers[i];
+                const SDL_GPUTextureSamplerBinding dummy_2d{dummy_table_texture, dummy_table_sampler};
+                refl_samplers[base_count + 0u] = has_hd_normal ? hd_normal_binding : dummy_2d;
+                refl_samplers[base_count + 1u] = has_hd_orm ? hd_orm_binding : dummy_2d;
+                refl_samplers[base_count + 2u] = stage_env_cube_binding(mesh_color);
+                refl_total_samplers = base_count + 3u;
+                bool same_s = (mesh_sampler_count == refl_total_samplers && group_texture_count == 0);
+                for (unsigned i = 0; same_s && i < refl_total_samplers; ++i)
+                    same_s = match_pair(mesh_samplers[i], refl_samplers[i]);
                 refl_sampler_changed = !same_s;
             }
 
@@ -3298,11 +3310,11 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                             slot_orm = alloc_slot(hd_orm_binding);
                     }
                 }
-                else if (op.sampler_count && refl_sampler_changed)
+                else if (refl_total_samplers && refl_sampler_changed)
                 {
-                    SDL_BindGPUFragmentSamplers(mesh_pass, 0, samplers.data(), op.sampler_count);
-                    std::copy_n(samplers.begin(), op.sampler_count, mesh_samplers.begin());
-                    mesh_sampler_count = op.sampler_count;
+                    SDL_BindGPUFragmentSamplers(mesh_pass, 0, refl_samplers.data(), refl_total_samplers);
+                    std::copy_n(refl_samplers.begin(), refl_total_samplers, mesh_samplers.begin());
+                    mesh_sampler_count = refl_total_samplers;
                     replay_table_samplers_valid = false;
                 }
 
@@ -3347,6 +3359,10 @@ void XboxGraphics::replay_recording(XboxFrameRecording& rec, float t, std::ostre
                     entry.draw_meta[0] = slot0 | (slot1 << 4) |
                         (has_hd_normal ? ((slot_normal << 8) | (1u << 16)) : 0u) |
                         (has_hd_orm ? ((slot_orm << 12) | (1u << 17)) : 0u);
+                else
+                    entry.draw_meta[0] =
+                        (has_hd_normal ? (1u << 16) : 0u) |
+                        (has_hd_orm ? (1u << 17) : 0u);
                 entry.draw_meta[1] = light_base;
                 if (mv_changed)
                 {

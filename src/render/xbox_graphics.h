@@ -306,7 +306,7 @@ class XboxGraphics
     // values above white until SDL decodes the composed image for scRGB output.
     std::set<SDL_GPUTexture*> hdr_surfaces;
     const unsigned render_scale;
-    bool anisotropic_filtering, use_mirror, use_pbr = false, use_factory_paints = true, use_track_lighting = false, use_hd_textures = false;
+    bool anisotropic_filtering, use_mirror, use_pbr = false, use_ibl = false, use_per_pixel_lighting = false, use_factory_paints = true, use_track_lighting = false, use_hd_textures = false;
     sgt::host::HdTexturePack hd_texture_pack;
     struct LitMaterialInputs
     {
@@ -925,10 +925,16 @@ class XboxGraphics
     SDL_GPUBuffer* stage_ibl_zero_buffer = nullptr;
     SDL_GPUTransferBuffer* stage_ibl_upload = nullptr;
     SDL_GPUComputePipeline* sky_ibl_pipeline = nullptr;
+    SDL_GPUComputePipeline* ibl_prefilter_pipeline = nullptr;
     SDL_GPUTexture* dummy_ibl_cube = nullptr;
+    SDL_GPUTexture* prefilter_src_cube = nullptr;
+    SDL_GPUTexture* prefiltered_env_cube = nullptr;
     SDL_GPUSampler* stage_env_sampler = nullptr;
     SDL_GPUTexture* active_stage_env_cube = nullptr;
     uint64_t active_stage_env_cube_frame = 0;
+    bool prefiltered_env_ready = false;
+    static constexpr uint32_t prefilter_cube_size = 128u;
+    static constexpr uint32_t prefilter_mip_count = 6u;
     bool has_live_stage_env_cube() const
     {
         const uint64_t f = interp.replaying ? interp.replay_guest_frame : guest_frame;
@@ -939,6 +945,8 @@ class XboxGraphics
     }
     SDL_GPUTextureSamplerBinding stage_env_cube_binding(SDL_GPUTexture* current_target = nullptr) const
     {
+        if (prefiltered_env_ready && prefiltered_env_cube && prefiltered_env_cube != current_target)
+            return {prefiltered_env_cube, stage_env_sampler};
         const bool ok = has_live_stage_env_cube() && active_stage_env_cube != current_target;
         return {ok ? active_stage_env_cube : dummy_ibl_cube, stage_env_sampler};
     }

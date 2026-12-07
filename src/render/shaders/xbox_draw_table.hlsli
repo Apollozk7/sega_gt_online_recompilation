@@ -118,22 +118,11 @@ DrawTableEntry loadDrawTableFragLit(ByteAddressBuffer buf, uint idx)
     e.dotFactor = asfloat(buf.Load4(b + 592u));
     e.fogColor = asfloat(buf.Load4(b + 608u));
     e.drawMeta = buf.Load4(b + 624u);
-    if ((e.drawMeta.w & 15u) == 3u && (e.lightingOptions.x & 32u) != 0u)
+    if ((e.drawMeta.w & 15u) == 3u && (e.lightingOptions.x & (32u | 8u)) != 0u)
     {
         e.texmat1[0] = asfloat(buf.Load4(b + 320u));
         e.texmat1[1] = asfloat(buf.Load4(b + 336u));
         e.texmat1[2] = asfloat(buf.Load4(b + 352u));
-    }
-    if ((e.lightingOptions.x & 8u) != 0u && (e.lightingOptions.x & 32u) == 0u)
-    {
-        e.model[0] = asfloat(buf.Load4(b + 128u));
-        e.model[1] = asfloat(buf.Load4(b + 144u));
-        e.model[2] = asfloat(buf.Load4(b + 160u));
-        e.model[3] = asfloat(buf.Load4(b + 176u));
-        e.inverseModel[0] = asfloat(buf.Load4(b + 192u));
-        e.inverseModel[1] = asfloat(buf.Load4(b + 208u));
-        e.inverseModel[2] = asfloat(buf.Load4(b + 224u));
-        e.inverseModel[3] = asfloat(buf.Load4(b + 240u));
     }
     return e;
 }

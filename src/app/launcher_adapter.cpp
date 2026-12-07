@@ -153,9 +153,11 @@ const Presentation presentation[]{
     {"graphics", "hdr", display_section, L"HDR", "High dynamic range output"},
     {"graphics", "graphics_upgrades", graphics_section, L"Enhanced graphics", "Master switch for visual upgrades (Ctrl+G in game)"},
     {"graphics", "mirror_resolution_multiplier", graphics_section, L"Mirror resolution", nullptr},
-    {"graphics", "pbr", graphics_section, L"Materials & lighting", "PBR car paint, track lighting and headlights"},
+    {"graphics", "pbr", graphics_section, L"PBR materials", "Cook-Torrance GGX car paint, clearcoat, metallic conservation and headlights"},
+    {"graphics", "ibl", graphics_section, L"Image-based lighting (IBL)", "6-mip GGX-prefiltered HDR environment maps and L2 SH diffuse irradiance"},
+    {"graphics", "per_pixel_lighting", graphics_section, L"Per-pixel lighting & normals", "Per-pixel lighting and smooth surface normals on all 3D geometry (off restores per-vertex shading)"},
     {"graphics", "factory_paints", graphics_section, L"OEM car paints", "Real manufacturer car colors, per-paint PBR finishes and Car Shop paint names"},
-    {"graphics", "hd_textures", graphics_section, L"HD textures", "High-resolution PBR texture pack with normal, roughness and metalness maps"},
+    {"graphics", "hd_textures", graphics_section, L"HD PBR textures", "High-resolution albedo, normal, roughness, metalness and AO maps"},
     {"graphics", "shadows", graphics_section, L"Shadows", "Cascaded, player car, headlight & screen-space shadows"},
     {"graphics", "screen_space_lighting", graphics_section, L"Screen Space Lighting", "Ambient occlusion and indirect diffuse light bounce"},
     {"graphics", "path_traced_gi", graphics_section, L"Path-Traced GI (WIP)", "WIP: Hardware-accelerated DXR 1.1 multi-bounce global illumination and reflections (ReSTIR GI)"},
@@ -324,9 +326,11 @@ void present(Field& f, int index)
         }
         else
         {
-            f.summary = L"Curated HD PBR & UI texture pack (" + std::to_wstring(count) + L" textures installed)";
+            f.summary = L"High-resolution albedo, normal, roughness, metalness and AO maps (" + std::to_wstring(count) + L" installed)";
         }
     }
+    if (f.key == "ibl")
+        f.depends_on = "pbr";
     if (f.key == "ps5_controller")
         f.depends_on = "modern_controls";
     if (f.key == "path_traced_gi")

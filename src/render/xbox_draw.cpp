@@ -589,7 +589,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         if (velocity_out && !wheel_mask && !baseline && !spec_write) resolved_fragment += "_vel";
         else if (!table && !refl_table && !wheel_mask && !baseline && spec_write) resolved_fragment += "_ao";
         if (table_opaque_ez) resolved_fragment += "_opaque";
-        const unsigned fs_samplers = table ? 16 : refl_table ? (material.masked_texture ? 4 : 3) : wheel_mask ? 0 : material.sampler_count;
+        const unsigned fs_samplers = table ? 16 : refl_table ? (material.masked_texture ? 7 : 6) : wheel_mask ? 0 : material.sampler_count;
         const unsigned fs_uniforms = draw_table_vs ? 0 : (relight ? 2 : 1);
         const unsigned fs_storage = (table || refl_table) ? 3 : 0;
         auto fs = load_shader(device, resolved_fragment.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, fs_samplers, fs_uniforms, fs_storage);
@@ -1311,6 +1311,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             const auto& inferred = response.inferred;
             const auto& p = inferred.material;
             const bool skip_blended_non_car_pbr = !indexed_car && blend.enable_blend && !showroom_floor_pass &&
+                !draw_depth.enable_depth_test &&
                 p.surface != sgt::host::PbrSurface::Glass && p.surface != sgt::host::PbrSurface::Water;
             if (!skip_blended_non_car_pbr)
             {
@@ -1346,12 +1347,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         }
                     }
                 }
-                // The Xbox showroom floor is alpha-blended over an upside-down planar mirror copy
-                // of the car. Use calibrated polished tile roughness and alpha-weighted PBR/SSR
-                // MRTs so walls and overhead lights reflect cleanly at grazing angles without
-                // over-subtracting unblended IBL or overpowering the planar car reflection.
+                // The Xbox showroom floor is alpha-blended over an already-rendered upside-down
+                // planar mirror copy of the car. Keep calibrated satin tile PBR + clean per-pixel
+                // normals for shadows/GTAO/RTGI diffuse bounce, and set flag 8192u so SSR/RTR do
+                // not trace a second, bias-shifted copy of the car on top of the planar mirror.
                 if (showroom_floor_pass)
-                    constants.pbr = {0.16f, 0.0f, 0.30f, 0.14f};
+                    constants.pbr = {0.32f, 0.0f, 0.0f, 0.30f};
                 if (!mirror_active && !preview && !projected_texture)
                 {
                     pbr_lit_flags = 32u;
@@ -1360,6 +1361,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     if (!showroom_floor_pass && p.surface == sgt::host::PbrSurface::Water) pbr_lit_flags |= 512u;
                     if (!indexed_car && !showroom_floor_pass) pbr_lit_flags |= 2048u;
                     if (blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) pbr_lit_flags |= 4096u;
+                    if (showroom_floor_pass) pbr_lit_flags |= 8192u;
                 }
                 if (!reported_pbr || (inferred.confidence && !reported_inference))
                 {
@@ -1376,11 +1378,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     }
     else if (use_pbr && showroom_floor_pass && !lighting && texture_table && !material.diffuse)
     {
-        // Polished showroom floor tiles: pbr.z (0.55) enables calibrated floor SSR in pbrShadeUnlit
-        // without isGlass's 1.25 overboost, and flag 4096u weights pbrSpec/ssrSurface by blend alpha.
+        // Showroom floor tiles already alpha-blend over the Xbox's upside-down planar mirror car.
+        // Keep clean floor normals in gSsrSurfaceOut for shadows/GTAO/RTGI diffuse GI with satin
+        // IBL shading, and set flag 8192u to suppress duplicate SSR/RTR car reflections.
         unlit_pbr = true;
-        unlit_pbr_flags = 128u | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
-        unlit_pbr_params = {0.14f, 0.0f, 0.55f, 0.14f};
+        unlit_pbr_flags = 128u | 8192u | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
+        unlit_pbr_params = {0.32f, 0.0f, 0.0f, 0.30f};
         if (stage_lighting.valid)
         {
             unlit_sun_dir = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.direct_share};
@@ -2352,10 +2355,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
     if (use_pbr && fixed && !lighting && texture_table && !material.diffuse && !unlit_pbr &&
         (hd_pbr.normal || hd_pbr.orm) && !count_visibility && !mirror_active && !preview &&
         !projected_texture && !paint && !hud_overlay_pass &&
-        (!blend.enable_blend || showroom_floor_pass))
+        draw_depth.enable_depth_test &&
+        (!blend.enable_blend || showroom_floor_pass ||
+         blend.dst_color_blendfactor != SDL_GPU_BLENDFACTOR_ONE))
     {
         unlit_pbr = true;
-        unlit_pbr_flags = 128u | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
+        unlit_pbr_flags = 128u | (showroom_floor_pass ? 8192u : 0u) | ((blend.enable_blend && blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA) ? 4096u : 0u);
         unlit_pbr_params = {0.5f, 0.0f, 0.0f, 0.0f};
         if (stage_lighting.valid)
         {
@@ -2736,9 +2741,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
          scene_depths.find(pbr_spec_source) != scene_depths.end()) ||
         (ssr_surface_source && ssr_surface_source != color_target && ssr_surface_depth == depth_target &&
          scene_depths.find(ssr_surface_source) != scene_depths.end());
+    const bool mirrored_reflection_draw = current_camera.valid && matrix_det3(model_view[0]) * current_camera.view_det < 0.f;
     const bool need_pbr_aux = use_gtao || use_ssgi || use_rtgi || use_ssr || use_shadows;
     const bool capture_pbr_spec = need_pbr_aux && use_pbr && fixed && !hud_overlay_pass && (texture_table || reflection_table) &&
-        !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass || ((pbr_lit_flags | unlit_pbr_flags) & (256u | 512u)) != 0u) && (mask & 7) == 7 && !mirror_active &&
+        !mirrored_reflection_draw && !aux_owned_by_scene && !capture_baseline && (!blend.enable_blend || reflection_table || showroom_floor_pass || ((pbr_lit_flags | unlit_pbr_flags) & (256u | 512u)) != 0u) && (mask & 7) == 7 && !mirror_active &&
         !count_visibility && !feedback && depth_target && draw_depth.enable_depth_write &&
         (!draw_raster.enable_depth_bias || showroom_floor_tile_pass) && !surface_clip.x && !surface_clip.y && surface_clip.w >= 640 &&
         color_format == rgba_target_format;
@@ -3212,7 +3218,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         finish_draw_stream(texture_slots, upload, 0, slot_bytes, false);
         if (upload) SDL_ReleaseGPUTransferBuffer(device, upload);
     }
-    if (((texture_table && material.diffuse) || (reflection_table && cube_refl_variant != 0u)) && !dummy_table_texture)
+    if (((texture_table && material.diffuse) || reflection_table) && !dummy_table_texture)
     {
         SDL_GPUTextureCreateInfo dummy_info{};
         dummy_info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -3234,35 +3240,54 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         ensure_draw_table_buffers();
         ensure_stage_ibl_resources();
     }
-    SDL_GPUTextureSamplerBinding refl_bindings[4]{};
+    SDL_GPUTextureSamplerBinding refl_bindings[7]{};
+    unsigned refl_base_sampler_count = material.sampler_count;
     unsigned refl_sampler_count = material.sampler_count;
+    const bool refl_has_2d_albedo = reflection_table && (cube_refl_variant == 0u || cube_refl_variant == 3u);
     std::array<float, 4> refl_borders = fragment[7];
-    if (reflection_table && cube_refl_variant != 0u)
+    if (reflection_table)
     {
         const SDL_GPUTextureSamplerBinding dummy_2d{dummy_table_texture, dummy_table_sampler};
         const SDL_GPUTextureSamplerBinding dummy_cube{dummy_ibl_cube, stage_env_sampler};
-        refl_sampler_count = 3u;
-        if (cube_refl_variant == 1u)
+        if (cube_refl_variant != 0u)
         {
-            refl_bindings[0] = dummy_2d;
-            refl_bindings[1] = bindings[0];
-            refl_bindings[2] = dummy_cube;
-            refl_borders = {0.f, fragment[7][0], 0.f, 0.f};
-        }
-        else if (cube_refl_variant == 2u)
-        {
-            refl_bindings[0] = dummy_2d;
-            refl_bindings[1] = bindings[0];
-            refl_bindings[2] = bindings[1];
-            refl_borders = {0.f, fragment[7][0], fragment[7][1], 0.f};
+            refl_base_sampler_count = 3u;
+            if (cube_refl_variant == 1u)
+            {
+                refl_bindings[0] = dummy_2d;
+                refl_bindings[1] = bindings[0];
+                refl_bindings[2] = dummy_cube;
+                refl_borders = {0.f, fragment[7][0], 0.f, 0.f};
+            }
+            else if (cube_refl_variant == 2u)
+            {
+                refl_bindings[0] = dummy_2d;
+                refl_bindings[1] = bindings[0];
+                refl_bindings[2] = bindings[1];
+                refl_borders = {0.f, fragment[7][0], fragment[7][1], 0.f};
+            }
+            else
+            {
+                refl_bindings[0] = bindings[0];
+                refl_bindings[1] = bindings[1];
+                refl_bindings[2] = dummy_cube;
+                refl_borders = {0.f, fragment[7][1], 0.f, 0.f};
+            }
         }
         else
         {
-            refl_bindings[0] = bindings[0];
-            refl_bindings[1] = bindings[1];
-            refl_bindings[2] = dummy_cube;
-            refl_borders = {0.f, fragment[7][1], 0.f, 0.f};
+            refl_base_sampler_count = material.masked_texture ? 4u : 3u;
+            for (unsigned bi = 0; bi < refl_base_sampler_count && bi < 4u; ++bi)
+                refl_bindings[bi] = bindings[bi];
         }
+        refl_bindings[refl_base_sampler_count + 0u] = (refl_has_2d_albedo && hd_pbr.normal)
+            ? SDL_GPUTextureSamplerBinding{hd_pbr.normal, bindings[0].sampler}
+            : dummy_2d;
+        refl_bindings[refl_base_sampler_count + 1u] = (refl_has_2d_albedo && hd_pbr.orm)
+            ? SDL_GPUTextureSamplerBinding{hd_pbr.orm, bindings[0].sampler}
+            : dummy_2d;
+        refl_bindings[refl_base_sampler_count + 2u] = stage_env_cube_binding(color_target);
+        refl_sampler_count = refl_base_sampler_count + 3u;
     }
     else
     {
@@ -3390,8 +3415,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const bool blend_constants = blend.enable_blend && (constant(blend.src_color_blendfactor) || constant(blend.dst_color_blendfactor));
         const bool blend_changed = blend_constants && (!shared_pass || mesh_blend_alpha != blend_constant_alpha);
         const bool table_mix = table && material.texture_mix;
-        const bool has_hd_normal = table && !material.diffuse && hd_pbr.normal != nullptr;
-        const bool has_hd_orm = table && !material.diffuse && hd_pbr.orm != nullptr;
+        const bool has_hd_normal = ((table && !material.diffuse) || refl_has_2d_albedo) && hd_pbr.normal != nullptr;
+        const bool has_hd_orm = ((table && !material.diffuse) || refl_has_2d_albedo) && hd_pbr.orm != nullptr;
         const SDL_GPUTextureSamplerBinding hd_normal_binding{hd_pbr.normal, bindings[0].sampler};
         const SDL_GPUTextureSamplerBinding hd_orm_binding{hd_pbr.orm, bindings[0].sampler};
         const auto match_pair = [](const auto& a, const auto& b) { return a.texture == b.texture && a.sampler == b.sampler; };
@@ -3689,6 +3714,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     }
                 }
             }
+            else if (use_per_pixel_lighting && fixed && lighting && !count_visibility && !check_geometry && (refl_table || table))
+                entry.lighting_options[0] |= 8u;
             else if (unlit_pbr && table)
                 entry.lighting_options[0] |= unlit_pbr_flags;
             entry.alpha_test = fragment[0];
@@ -3952,10 +3979,10 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         op.table_mix = rec_table && material.texture_mix;
         op.material_diffuse = material.diffuse;
         op.track_lighting = track_lighting;
-        op.hd_normal = (rec_table && !material.diffuse) ? hd_pbr.normal : nullptr;
-        op.hd_orm = (rec_table && !material.diffuse) ? hd_pbr.orm : nullptr;
+        op.hd_normal = ((rec_table && !material.diffuse) || (rec_refl_table && refl_has_2d_albedo)) ? hd_pbr.normal : nullptr;
+        op.hd_orm = ((rec_table && !material.diffuse) || (rec_refl_table && refl_has_2d_albedo)) ? hd_pbr.orm : nullptr;
         const auto* rec_samplers = rec_refl_table ? refl_bindings : bindings;
-        const unsigned rec_sampler_count = rec_refl_table ? refl_sampler_count : material.sampler_count;
+        const unsigned rec_sampler_count = rec_refl_table ? refl_base_sampler_count : material.sampler_count;
         op.sampler_count = uint8_t(rec_sampler_count);
         for (unsigned s = 0; s < rec_sampler_count && s < 4u; ++s)
         {
@@ -4133,6 +4160,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     }
                 }
             }
+            else if (use_per_pixel_lighting && fixed && lighting && !count_visibility && !check_geometry && (rec_refl_table || rec_table))
+                entry.lighting_options[0] |= 8u;
             else if (unlit_pbr && rec_table)
                 entry.lighting_options[0] |= unlit_pbr_flags;
             entry.alpha_test = fragment[0];

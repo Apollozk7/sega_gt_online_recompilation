@@ -336,12 +336,8 @@ Output main(DrawVertex v
         dt = dt0;
     }
 #endif
-    if (lightingOptions.x & 8)
-    {
-        // Basic course combiners leave both environment interpolants free.
-        o.env1 = v.position.xyz;
-        o.env2 = v.normal.xyz;
-    }
+    // Per-pixel lighting (bits 8u and 32u) reads interpolated eyePos and eyeNormal directly
+    // without overwriting env1/env2, so it works on single-texture, dual-texture, and cubemapped draws.
     // Guest screen coordinates include the viewport origin. SDL adds it
     // again when mapping clip coordinates into the bound viewport.
     o.position.xy -= rasterOrigin.xy * o.position.w;

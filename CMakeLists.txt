@@ -390,6 +390,7 @@ compile_shader(xbox_cortao_denoise      comp "${SHADER_SRC_DIR}/xbox_cortao_deno
 compile_shader(xbox_cortao_denoise_final comp "${SHADER_SRC_DIR}/xbox_cortao_denoise.comp.hlsl"     PROFILE cs_6_0 DEFINES CORTAO_DENOISE_FINAL=1 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f)
 compile_shader(screen_space_shadows     comp "${SHADER_SRC_DIR}/screen_space_shadows.comp.hlsl"     PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/bend_sss_gpu.hlsl")
 compile_shader(xbox_sky_ibl             comp "${SHADER_SRC_DIR}/xbox_sky_ibl.comp.hlsl"             PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli")
+compile_shader(xbox_ibl_prefilter       comp "${SHADER_SRC_DIR}/xbox_ibl_prefilter.comp.hlsl"       PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 SPV_FORMATS u0=rgba16f u1=rgba16f u2=rgba16f u3=rgba16f u4=rgba16f u5=rgba16f DEPENDS "${SHADER_SRC_DIR}/srgb.hlsli" "${SHADER_SRC_DIR}/xbox_stage_ibl.hlsli")
 compile_shader(exposure_histogram       comp "${SHADER_SRC_DIR}/exposure_histogram.comp.hlsl"       PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
 compile_shader(exposure_histogram_clear comp "${SHADER_SRC_DIR}/exposure_histogram_clear.comp.hlsl" PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1)
 compile_shader(xbox_visibility          comp "${SHADER_SRC_DIR}/xbox_visibility.comp.hlsl"          PROFILE cs_6_0 GLSL_EXTRA --target-env vulkan1.1 DEPENDS "${SHADER_SRC_DIR}/xbox_visibility_sum.hlsli")

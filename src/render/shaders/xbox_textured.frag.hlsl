@@ -241,16 +241,13 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
 #if defined(XBOX_TRACK_LIGHTING) || defined(XBOX_REFLECTION_TABLE)
     gPbrSpecOut = 0;
     gSsrSurfaceOut = 0;
+    gHasHdNormal = false;
+    gHasHdOrm = false;
 #endif
-#ifdef XBOX_TRACK_LIGHTING
+#if defined(XBOX_TRACK_LIGHTING) && !defined(XBOX_TEXTURE_TABLE)
     if ((lightingOptions.x & 8u) != 0u && (lightingOptions.x & 32u) == 0u)
     {
-        DrawVertex v = (DrawVertex)0;
-        v.position = float4(env1, 1);
-        v.normal = float4(unitVector(env2), 0);
-        v.color = color;
-        v.secondary = secondaryColor;
-        lightSurface(v, color, secondaryColor);
+        lightSurfaceEye(eyePos, eyeNormal, color, secondaryColor, color, secondaryColor);
     }
 #endif
 #ifdef XBOX_DIFFUSE
@@ -418,7 +415,27 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     float4 result = float4(colorRange(reflected + sampleCubeFace(cube2, sampler2, env2, opaqueTaps.w).rgb * cubeScale), base.a);
     result.rgb = colorRange(result.rgb + secondaryColor.rgb);
 #elif defined(XBOX_REFLECTIONS)
-    float4 texel = source.Sample(textureSampler, uvq.xy / uvq.z);
+    float2 reflUv = uvq.xy / uvq.z;
+    float4 texel = source.Sample(textureSampler, reflUv);
+#ifdef XBOX_REFLECTION_TABLE
+    gHasHdNormal = false;
+    gHasHdOrm = false;
+    if ((dt.drawMeta.x & (1u << 16)) != 0u)
+    {
+        gHdNormalXY = hdNormalTex.Sample(hdNormalSampler, reflUv).xy * 2.0 - 1.0;
+        gHdUv = reflUv;
+        gHasHdNormal = true;
+    }
+    if ((dt.drawMeta.x & (1u << 17)) != 0u)
+    {
+        gHdOrm = hdOrmTex.Sample(hdOrmSampler, reflUv).rgb;
+        gHasHdOrm = true;
+    }
+    if ((lightingOptions.x & 8u) != 0u && (lightingOptions.x & 32u) == 0u)
+    {
+        lightSurfaceEye(eyePos, eyeNormal, color, secondaryColor, color, secondaryColor);
+    }
+#endif
     bool textured = alphaTest.w == 3;
     float weight = textured ? dotFactor.a : saturate(texel.r * dotFactor.a + dotFactor.b);
     float4 material = textured ? colorRange(color * texel) : color;
@@ -436,12 +453,14 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     material = colorRange(color * texel);
 #endif
 #ifdef XBOX_REFLECTION_TABLE
-    // Evaluate reflection vectors per-pixel from the smooth interpolated eyeNormal when PBR is active
-    // so curved low-poly car bodywork never exhibits per-vertex cubemap warping along triangle seams.
-    if ((lightingOptions.x & 32u) != 0u && (dt.drawMeta.w & 15u) == 3u && dot(eyeNormal, eyeNormal) > 1e-6)
+    // Evaluate reflection vectors per-pixel from the smooth interpolated eyeNormal (perturbed by HD normal map
+    // when bound) so curved car bodywork and textured grilles/wheels/emblems reflect accurately per pixel.
+    if ((lightingOptions.x & (32u | 8u)) != 0u && (dt.drawMeta.w & 15u) == 3u && dot(eyeNormal, eyeNormal) > 1e-6)
     {
         float3 vPx = unitVector(-eyePos);
         float3 nPx = smoothShadingNormal(eyePos, eyeNormal, vPx);
+        if (gHasHdNormal)
+            nPx = applyHdNormalMap(nPx, eyePos, vPx, gHdUv, gHdNormalXY, 1.0);
         DrawTableEntry dt0 = dt;
         dt = dt2;
         uint4 ro = arrayEnabled;
@@ -605,6 +624,8 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
 #ifdef XBOX_REFLECTION_TABLE
         float3 V_unlit = unitVector(-eyePos);
         float3 N_unlit = smoothShadingNormal(eyePos, eyeNormal, V_unlit);
+        if (gHasHdNormal)
+            N_unlit = applyHdNormalMap(N_unlit, eyePos, V_unlit, gHdUv, gHdNormalXY, 1.0);
         float cubeWeight = textured ? saturate(max(reflectionBlend.x, reflectionBlend.y)) : saturate(max(weight, dotFactor.a));
         if (alphaTest.w == 14 || alphaTest.w == 6 || alphaTest.w == 10 || alphaTest.w == 25 || alphaTest.w == 36 || reflectionBlend.z == 6)
             cubeWeight = saturate(dotFactor.a + 0.15);
@@ -630,6 +651,12 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     const uint drawMode = dt.drawMeta.w & 15u;
     if (drawMode == 1u)
     {
+#ifdef XBOX_TRACK_LIGHTING
+        if ((lightingOptions.x & 8u) != 0u && (lightingOptions.x & 32u) == 0u)
+        {
+            lightSurfaceEye(eyePos, eyeNormal, color, secondaryColor, color, secondaryColor);
+        }
+#endif
         result = colorRange(color);
         if (alphaTest.w == 5) result *= result;
 #ifndef XBOX_OPAQUE_EARLY_Z
@@ -666,6 +693,10 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         {
             gHdOrm = sampleTableSlot((textureSlot >> 12) & 15u, uv).rgb;
             gHasHdOrm = true;
+        }
+        if ((lightingOptions.x & 8u) != 0u && (lightingOptions.x & 32u) == 0u)
+        {
+            lightSurfaceEye(eyePos, eyeNormal, color, secondaryColor, color, secondaryColor);
         }
 #endif
         pbrTexRgb = base.rgb;
@@ -709,7 +740,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         }
         else if ((lightingOptions.x & 128u) != 0u)
         {
-            result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
+            result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, eyeNormal, result.rgb, pbrTexRgb, fogColor.rgb)));
         }
 #endif
     }
@@ -728,6 +759,10 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         {
             gHdOrm = sampleTableSlot((textureSlot >> 12) & 15u, uv).rgb;
             gHasHdOrm = true;
+        }
+        if ((lightingOptions.x & 8u) != 0u && (lightingOptions.x & 32u) == 0u)
+        {
+            lightSurfaceEye(eyePos, eyeNormal, color, secondaryColor, color, secondaryColor);
         }
 #endif
         if (alphaTest.z != 0) texel.a = 1;
@@ -764,7 +799,7 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
             if (alphaTest.w == 1) result = colorRange(float4(texel.rgb, color.a));
 #ifdef XBOX_TRACK_LIGHTING
             if ((lightingOptions.x & 128u) != 0u)
-                result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, result.rgb, pbrTexRgb, fogColor.rgb)));
+                result.rgb = colorRange(encodeSRGBFastHdr(pbrShadeUnlit(eyePos, eyeNormal, result.rgb, pbrTexRgb, fogColor.rgb)));
 #endif
         }
     }
@@ -847,6 +882,18 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
 #endif
     result.rgb = lerp(effectiveFog, result.rgb, fogFactor);
 #if defined(XBOX_TRACK_LIGHTING) || defined(XBOX_REFLECTION_TABLE)
+    // Ensure EVERY 3D surface writes a smooth per-pixel normal to ssrSurface (even without a normal map
+    // or PBR) so GTAO, CORTAO, SSGI, RTGI, and SSR backface validation always see true per-pixel normals.
+    if (gSsrSurfaceOut.a == 0.0 && dot(eyePos, eyePos) > 1e-4 && (lightingOptions.x & 4096u) == 0u)
+    {
+        float3 vFb = unitVector(-eyePos);
+        bool hasVn = dot(eyeNormal, eyeNormal) > 1e-6;
+        float3 nFb = smoothShadingNormal(eyePos, eyeNormal, vFb);
+        if (gHasHdNormal)
+            nFb = applyHdNormalMap(nFb, eyePos, vFb, gHdUv, gHdNormalXY, 1.0);
+        if (dot(nFb, nFb) > 0.001)
+            gSsrSurfaceOut = float4(encodeOctNormal(nFb), 0.0, (hasVn || gHasHdNormal) ? 0.90 : -0.90);
+    }
     gPbrSpecOut.rgb *= fogFactor;
     gSsrSurfaceOut.b *= fogFactor;
 #endif
@@ -963,6 +1010,17 @@ PbrSpecOutput main(float4 position : SV_Position, float4 color : COLOR0, float3 
     output.spec = float4(0, 0, 0, 0);
     output.velocity = computeVelocity(currUVClip, prevUVClip, eyePos);
     output.ssrSurface = float4(0, 0, 0, 0);
+    if (fogColor.w == 0 && dot(eyePos, eyePos) > 1e-4 && dot(eyeNormal, eyeNormal) > 1e-6)
+    {
+        float3 nFb = normalize(eyeNormal);
+        float3 vFb = normalize(-eyePos);
+        if (dot(nFb, vFb) < 0.02) nFb = normalize(nFb + (0.02 - dot(nFb, vFb)) * vFb);
+        float invL1 = 1.0 / max(abs(nFb.x) + abs(nFb.y) + abs(nFb.z), 1e-6);
+        float2 oct = nFb.xy * invL1;
+        if (nFb.z < 0.0)
+            oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+        output.ssrSurface = float4(oct, 0.0, 0.90);
+    }
 #endif
     return output;
 }

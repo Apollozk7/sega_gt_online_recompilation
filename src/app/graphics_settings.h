@@ -114,6 +114,8 @@ struct GraphicsSettings
     std::string xess_mode = "quality";
     bool frame_generation = false;
     bool pbr = true;
+    bool ibl = true;
+    bool per_pixel_lighting = true;
     bool factory_paints = true;
     bool hd_textures = true;
     bool screen_space_lighting = true;
@@ -159,6 +161,8 @@ bool renderer_motion_blur(SDL_Renderer*);
 bool renderer_depth_of_field(SDL_Renderer*);
 bool renderer_hd_textures(SDL_Renderer*);
 bool renderer_pbr(SDL_Renderer*);
+bool renderer_ibl(SDL_Renderer*);
+bool renderer_per_pixel_lighting(SDL_Renderer*);
 bool renderer_factory_paints(SDL_Renderer*);
 bool renderer_gtao(SDL_Renderer*);
 bool renderer_shadows(SDL_Renderer*);

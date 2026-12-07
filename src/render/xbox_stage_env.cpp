@@ -280,12 +280,12 @@ void XboxGraphics::create_screen_pipeline(bool replay_depth)
     if (!handle) throw std::runtime_error(SDL_GetError());
 }
 
-// Ensure persistent GPU resources exist for the Stage Lighting + Live Sky IBL buffer.
-// Layout matches `shaders/xbox_stage_ibl.hlsli` (8 x float4 = 128 bytes):
-//   [0..3] updated on GPU by `xbox_sky_ibl.comp.hlsl` (skyZenith, skyHorizon, skySunDir, skyGround)
-//   [4..7] uploaded from CPU `stage_lighting` (sunEyeDir, sunDiffuseLin, sunSpecularLin, viewUpEye)
+// Ensure persistent GPU resources exist for the Stage Lighting + Live Sky IBL + L2 SH buffer
+// and the 6-mip FP16 GGX prefiltered specular environment cubemap.
+// Layout matches `shaders/xbox_stage_ibl.hlsli` (18 x float4 = 288 bytes).
 void XboxGraphics::ensure_stage_ibl_resources()
 {
+    static constexpr uint32_t kStageIblBytes = 18u * 4u * sizeof(float);
     bool created_buffer = false;
     if (!stage_ibl_buffer)
     {
@@ -293,7 +293,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
         info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
                      SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
-        info.size = 10 * 4 * sizeof(float);
+        info.size = kStageIblBytes;
         stage_ibl_buffer = SDL_CreateGPUBuffer(device, &info);
         if (!stage_ibl_buffer) throw std::runtime_error(SDL_GetError());
         created_buffer = true;
@@ -302,7 +302,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
     {
         SDL_GPUBufferCreateInfo info{};
         info.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
-        info.size = 10 * 4 * sizeof(float);
+        info.size = kStageIblBytes;
         stage_ibl_zero_buffer = SDL_CreateGPUBuffer(device, &info);
         if (!stage_ibl_zero_buffer) throw std::runtime_error(SDL_GetError());
         created_buffer = true;
@@ -311,7 +311,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
     {
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        info.size = 256;
+        info.size = 512;
         stage_ibl_upload = SDL_CreateGPUTransferBuffer(device, &info);
         if (!stage_ibl_upload) throw std::runtime_error(SDL_GetError());
     }
@@ -329,6 +329,30 @@ void XboxGraphics::ensure_stage_ibl_resources()
         if (!dummy_ibl_cube) throw std::runtime_error(SDL_GetError());
         created_dummy_cube = true;
     }
+    if (!prefilter_src_cube)
+    {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_CUBE;
+        info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        info.width = info.height = prefilter_cube_size;
+        info.layer_count_or_depth = 6;
+        info.num_levels = 1;
+        prefilter_src_cube = SDL_CreateGPUTexture(device, &info);
+        if (!prefilter_src_cube) throw std::runtime_error(SDL_GetError());
+    }
+    if (!prefiltered_env_cube)
+    {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_CUBE;
+        info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        info.width = info.height = prefilter_cube_size;
+        info.layer_count_or_depth = 6;
+        info.num_levels = prefilter_mip_count;
+        prefiltered_env_cube = SDL_CreateGPUTexture(device, &info);
+        if (!prefiltered_env_cube) throw std::runtime_error(SDL_GetError());
+    }
     if (!stage_env_sampler)
     {
         SDL_GPUSamplerCreateInfo sinfo{};
@@ -344,7 +368,7 @@ void XboxGraphics::ensure_stage_ibl_resources()
         end_mesh_pass();
         void* mapped = SDL_MapGPUTransferBuffer(device, stage_ibl_upload, true);
         if (!mapped) throw std::runtime_error(SDL_GetError());
-        std::memset(mapped, 0, 256);
+        std::memset(mapped, 0, 512);
         SDL_UnmapGPUTransferBuffer(device, stage_ibl_upload);
         auto* cmd = draw_commands();
         auto* copy_pass = SDL_BeginGPUCopyPass(cmd);
@@ -356,8 +380,8 @@ void XboxGraphics::ensure_stage_ibl_resources()
         if (created_buffer)
         {
             const SDL_GPUTransferBufferLocation src{stage_ibl_upload, 0};
-            const SDL_GPUBufferRegion dst{stage_ibl_buffer, 0, 10 * 4 * sizeof(float)};
-            const SDL_GPUBufferRegion dst_zero{stage_ibl_zero_buffer, 0, 10 * 4 * sizeof(float)};
+            const SDL_GPUBufferRegion dst{stage_ibl_buffer, 0, kStageIblBytes};
+            const SDL_GPUBufferRegion dst_zero{stage_ibl_zero_buffer, 0, kStageIblBytes};
             SDL_UploadToGPUBuffer(copy_pass, &src, &dst, false);
             SDL_UploadToGPUBuffer(copy_pass, &src, &dst_zero, false);
         }
@@ -385,10 +409,12 @@ void XboxGraphics::upload_stage_lighting(bool seed_sky)
     last_gpu_pass = "stage_lighting";
     ensure_stage_ibl_resources();
     end_mesh_pass();
+    const bool ibl_active = use_pbr && use_ibl;
     const uint32_t flags = (stage_lighting.valid ? 1u : 0u) |
                            ((use_mirror && stage_lighting.from_course_table) ? 2u : 0u) |
                            (stage_lighting.is_night ? 4u : 0u) |
-                           (stage_lighting.from_course_table ? 8u : 0u);
+                           (stage_lighting.from_course_table ? 8u : 0u) |
+                           (ibl_active ? 16u : 0u);
     std::array<std::array<float, 4>, 10> payload{};
     if (seed_sky)
     {
@@ -401,12 +427,14 @@ void XboxGraphics::upload_stage_lighting(bool seed_sky)
         payload[3] = {gnd[0], gnd[1], gnd[2], 0.0f};
         stage_ibl_seeded = true;
     }
+    const bool env_cube_usable = ibl_active && (prefiltered_env_ready || has_live_stage_env_cube());
+    const float max_mip = (ibl_active && prefiltered_env_ready) ? float(prefilter_mip_count - 1u) : 0.0f;
     payload[4] = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.sun_strength};
     payload[5] = {stage_lighting.sun_diffuse_linear[0], stage_lighting.sun_diffuse_linear[1], stage_lighting.sun_diffuse_linear[2], stage_lighting.direct_share};
     payload[6] = {stage_lighting.sun_specular_linear[0], stage_lighting.sun_specular_linear[1], stage_lighting.sun_specular_linear[2], stage_lighting.shadow_strength};
     payload[7] = {stage_lighting.view_up_eye[0], stage_lighting.view_up_eye[1], stage_lighting.view_up_eye[2], float(flags)};
-    payload[8] = {stage_lighting.view_right_eye[0], stage_lighting.view_right_eye[1], stage_lighting.view_right_eye[2], has_live_stage_env_cube() ? 1.0f : 0.0f};
-    payload[9] = {stage_lighting.view_fwd_eye[0], stage_lighting.view_fwd_eye[1], stage_lighting.view_fwd_eye[2], 0.0f};
+    payload[8] = {stage_lighting.view_right_eye[0], stage_lighting.view_right_eye[1], stage_lighting.view_right_eye[2], env_cube_usable ? 1.0f : 0.0f};
+    payload[9] = {stage_lighting.view_fwd_eye[0], stage_lighting.view_fwd_eye[1], stage_lighting.view_fwd_eye[2], max_mip};
 
     const uint32_t byte_offset = seed_sky ? 0u : uint32_t(4 * 4 * sizeof(float));
     const uint32_t byte_size = seed_sky ? uint32_t(10 * 4 * sizeof(float)) : uint32_t(6 * 4 * sizeof(float));
@@ -446,6 +474,22 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
             sky_ibl_pipeline = load_compute(device, "xbox_sky_ibl", info);
         }
     }
+    if (!ibl_prefilter_pipeline)
+    {
+        ibl_prefilter_pipeline = take_prewarmed_compute("xbox_ibl_prefilter");
+        if (!ibl_prefilter_pipeline)
+        {
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.num_samplers = 1;
+            info.num_readonly_storage_buffers = 1;
+            info.num_readwrite_storage_textures = 6;
+            info.num_uniform_buffers = 1;
+            info.threadcount_x = 8;
+            info.threadcount_y = 8;
+            info.threadcount_z = 1;
+            ibl_prefilter_pipeline = load_compute(device, "xbox_ibl_prefilter", info);
+        }
+    }
     if (!screen_pipeline) create_screen_pipeline();
     const uint64_t effective_guest_frame = interp.replaying ? interp.replay_guest_frame : guest_frame;
     const uint64_t env_cube_age = effective_guest_frame >= active_stage_env_cube_frame
@@ -461,8 +505,6 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         ? std::clamp(float(double(now_ns - stage_ibl_last_update_ns) / 1e9), 0.002f, 0.1f)
         : (1.0f / 60.0f);
     stage_ibl_last_update_ns = now_ns;
-    // Hard-reset IBL only on stage/course change or the first frame a stage's 360-degree cubemap arrives;
-    // never snap on camera orbit rotations or camera angle cuts within the same stage.
     const bool hard_reset = !stage_ibl_seeded || stage_ibl_reset_pending || (has_env_cube && !stage_ibl_cube_seeded);
     const float blend_alpha = hard_reset ? 1.0f : (1.0f - std::exp(-1.5f * ibl_dt));
     stage_ibl_reset_pending = false;
@@ -484,22 +526,88 @@ void XboxGraphics::update_stage_sky_ibl(SDL_GPUTexture* scene_color, SDL_GPUText
         {stage_lighting.view_up_eye[0] * sx, stage_lighting.view_up_eye[1] * sy, stage_lighting.view_up_eye[2] * sz, 0.0f}};
 
     auto* cmd = draw_commands();
-    const SDL_GPUStorageBufferReadWriteBinding output{stage_ibl_buffer, false};
-    auto* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, &output, 1);
-    if (!pass)
     {
-        cancel_draws();
-        throw std::runtime_error(SDL_GetError());
+        const SDL_GPUStorageBufferReadWriteBinding output{stage_ibl_buffer, false};
+        auto* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, &output, 1);
+        if (!pass)
+        {
+            cancel_draws();
+            throw std::runtime_error(SDL_GetError());
+        }
+        SDL_BindGPUComputePipeline(pass, sky_ibl_pipeline);
+        const SDL_GPUTextureSamplerBinding inputs[]{
+            {has_env_cube ? active_stage_env_cube : dummy_ibl_cube, screen_sampler},
+            {scene_color, screen_sampler},
+            {depth_tex, point_sampler()}};
+        SDL_BindGPUComputeSamplers(pass, 0, inputs, 3);
+        SDL_PushGPUComputeUniformData(cmd, 0, params, sizeof(params));
+        SDL_DispatchGPUCompute(pass, 1, 1, 1);
+        SDL_EndGPUComputePass(pass);
     }
-    SDL_BindGPUComputePipeline(pass, sky_ibl_pipeline);
-    const SDL_GPUTextureSamplerBinding inputs[]{
-        {has_env_cube ? active_stage_env_cube : dummy_ibl_cube, screen_sampler},
-        {scene_color, screen_sampler},
-        {depth_tex, point_sampler()}};
-    SDL_BindGPUComputeSamplers(pass, 0, inputs, 3);
-    SDL_PushGPUComputeUniformData(cmd, 0, params, sizeof(params));
-    SDL_DispatchGPUCompute(pass, 1, 1, 1);
-    SDL_EndGPUComputePass(pass);
+
+    // Skip GGX cubemap prefiltering when PBR or IBL is disabled (live toggle / Ctrl+G).
+    if (!(use_pbr && use_ibl))
+        return;
+
+    // Build linear FP16 HDR mip 0 source cubemap + 6-mip GGX prefiltered specular cubemap.
+    const bool is_course = stage_lighting.from_course_table;
+    const float sun_s1 = std::sqrt((std::max)(stage_lighting.sun_strength, 0.0f));
+    const float env_scale = is_course
+        ? (stage_lighting.is_night ? 0.52f : (0.55f + 0.45f * sun_s1 * std::sqrt(sun_s1)))
+        : 1.0f;
+    const float env_hot = is_course
+        ? (stage_lighting.is_night ? 0.25f : (0.20f + 0.45f * stage_lighting.sun_strength))
+        : 1.75f;
+    {
+        SDL_GPUStorageTextureReadWriteBinding src_faces[6]{};
+        for (Uint32 f = 0; f < 6u; ++f)
+            src_faces[f] = {prefilter_src_cube, 0u, f, false};
+        auto* pass = SDL_BeginGPUComputePass(cmd, src_faces, 6u, nullptr, 0u);
+        if (!pass)
+        {
+            cancel_draws();
+            throw std::runtime_error(SDL_GetError());
+        }
+        SDL_BindGPUComputePipeline(pass, ibl_prefilter_pipeline);
+        const SDL_GPUTextureSamplerBinding src_in{has_env_cube ? active_stage_env_cube : dummy_ibl_cube, stage_env_sampler};
+        SDL_BindGPUComputeSamplers(pass, 0, &src_in, 1);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &stage_ibl_buffer, 1);
+        const std::array<float, 4> pf_params[]{
+            {float(prefilter_cube_size), 0.0f, 0.0f, has_env_cube ? 1.0f : 0.0f},
+            {stage_lighting.sun_world_dir[0], stage_lighting.sun_world_dir[1], stage_lighting.sun_world_dir[2], env_hot},
+            {env_scale, stage_lighting.is_night ? 1.0f : 0.0f, stage_lighting.sun_strength, 0.0f}};
+        SDL_PushGPUComputeUniformData(cmd, 0, pf_params, sizeof(pf_params));
+        const Uint32 groups = (prefilter_cube_size + 7u) / 8u;
+        SDL_DispatchGPUCompute(pass, groups, groups, 6u);
+        SDL_EndGPUComputePass(pass);
+    }
+    for (Uint32 mip = 0; mip < prefilter_mip_count; ++mip)
+    {
+        const Uint32 mip_size = (std::max)(1u, prefilter_cube_size >> mip);
+        const float rough = float(mip) / float(prefilter_mip_count - 1u);
+        SDL_GPUStorageTextureReadWriteBinding dst_faces[6]{};
+        for (Uint32 f = 0; f < 6u; ++f)
+            dst_faces[f] = {prefiltered_env_cube, mip, f, false};
+        auto* pass = SDL_BeginGPUComputePass(cmd, dst_faces, 6u, nullptr, 0u);
+        if (!pass)
+        {
+            cancel_draws();
+            throw std::runtime_error(SDL_GetError());
+        }
+        SDL_BindGPUComputePipeline(pass, ibl_prefilter_pipeline);
+        const SDL_GPUTextureSamplerBinding src_in{prefilter_src_cube, stage_env_sampler};
+        SDL_BindGPUComputeSamplers(pass, 0, &src_in, 1);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &stage_ibl_buffer, 1);
+        const std::array<float, 4> pf_params[]{
+            {float(mip_size), rough, 1.0f, 1.0f},
+            {stage_lighting.sun_world_dir[0], stage_lighting.sun_world_dir[1], stage_lighting.sun_world_dir[2], env_hot},
+            {env_scale, stage_lighting.is_night ? 1.0f : 0.0f, stage_lighting.sun_strength, 0.0f}};
+        SDL_PushGPUComputeUniformData(cmd, 0, pf_params, sizeof(pf_params));
+        const Uint32 groups = (mip_size + 7u) / 8u;
+        SDL_DispatchGPUCompute(pass, groups, groups, 6u);
+        SDL_EndGPUComputePass(pass);
+    }
+    prefiltered_env_ready = true;
 }
 
 void XboxGraphics::record_radial_wheel_hub(unsigned slot, uint32_t motion_layer, float delta_spin,
@@ -1103,6 +1211,16 @@ void XboxGraphics::start_pipeline_warmup()
         ibl.threadcount_x = 64;
         ibl.threadcount_y = ibl.threadcount_z = 1;
         add_compute("xbox_sky_ibl", ibl);
+
+        SDL_GPUComputePipelineCreateInfo pf{};
+        pf.num_samplers = 1;
+        pf.num_readonly_storage_buffers = 1;
+        pf.num_readwrite_storage_textures = 6;
+        pf.num_uniform_buffers = 1;
+        pf.threadcount_x = 8;
+        pf.threadcount_y = 8;
+        pf.threadcount_z = 1;
+        add_compute("xbox_ibl_prefilter", pf);
     }
     if (enable_shafts)
     {

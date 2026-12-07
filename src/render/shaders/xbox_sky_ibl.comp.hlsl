@@ -1,22 +1,15 @@
 #include "srgb.hlsli"
 
 // ============================================================================
-// Live GPU Sky IBL Sampler (`xbox_sky_ibl.comp.hlsl`)
+// Live GPU Sky IBL + L2 SH Irradiance Sampler (`xbox_sky_ibl.comp.hlsl`)
 // ============================================================================
-// Single 64-thread workgroup updating slots [0..3] of the persistent 8xfloat4
-// `stageIbl` buffer (see `xbox_stage_ibl.hlsli`):
-//   [0] skyZenith  (linear RGB, a = skyLuma)
-//   [1] skyHorizon (linear RGB, a = horizonLuma)
-//   [2] skySunDir  (linear RGB, a = liveValid)
-//   [3] skyGround  (linear RGB, a = sourceMode: 1=envCube, 0.5=screenSky, 0=stageFallback)
-//
-// Always prefers the 360-degree world-space Xbox environment cubemap so scene
-// lighting, shadow tint, fog, and volumetric aerial perspective are strictly
-// invariant to camera rotation. Two-pass upper-sky occluder rejection excludes
-// road-level track walls and dark grandstand roofs from polluting the cubemap
-// horizon band. Falls back to world-elevation-weighted far-sky screen sampling
-// only when no live cubemap is active (e.g. solo bumper/hood views), holding
-// the last valid stage IBL across brief occlusions rather than snapping.
+// Single 64-thread workgroup updating slots [0..3] and [10..16] of the persistent
+// 18xfloat4 `stageIbl` buffer (see `xbox_stage_ibl.hlsli`):
+//   [0]     skyZenith  (linear RGB, a = skyLuma)
+//   [1]     skyHorizon (linear RGB, a = horizonLuma)
+//   [2]     skySunDir  (linear RGB, a = liveValid)
+//   [3]     skyGround  (linear RGB, a = sourceMode: 1=envCube, 0.5=screenSky, 0=stageFallback)
+//   [10..16] packed 9 x float3 cosine-convolved L2 SH diffuse irradiance (E(n)/PI) + [16].w = shValid
 // ============================================================================
 
 TextureCube<float4> envCube : register(t0, space0);
@@ -44,6 +37,15 @@ groupshared float4 gZenith[64];
 groupshared float4 gHorizon[64];
 groupshared float4 gSunSky[64];
 groupshared float4 gGround[64];
+groupshared float3 gSh0[64];
+groupshared float3 gSh1[64];
+groupshared float3 gSh2[64];
+groupshared float3 gSh3[64];
+groupshared float3 gSh4[64];
+groupshared float3 gSh5[64];
+groupshared float3 gSh6[64];
+groupshared float3 gSh7[64];
+groupshared float3 gSh8[64];
 
 float iblLuma(float3 c)
 {
@@ -60,8 +62,6 @@ float linearizeIblDepth(float d)
 
 float3 decodeEnvSample(float3 sdr)
 {
-    // Keep true linear SDR radiance without artificial quadratic gain that turns
-    // unlit white trackside walls/bridges into multi-nit sky emitters.
     return decodeSRGB(saturate(sdr));
 }
 
@@ -71,8 +71,6 @@ float envWallDamp(float3 sampleLin, float l, bool isNight)
     float maxC = max(sampleLin.r, max(sampleLin.g, sampleLin.b));
     float minC = min(sampleLin.r, min(sampleLin.g, sampleLin.b));
     float sat = (maxC - minC) / max(maxC, 1e-4);
-    // Unlit white stadium canopies, concrete walls, and bridges render near-white achromatic
-    // (sRGB ~0.92..0.98 => lin ~0.82..0.96, sat < 0.12) while real sky domes are dimmer or tinted.
     float whiteWall = smoothstep(0.50, 0.72, l) * (1.0 - smoothstep(0.06, 0.18, sat));
     return 1.0 - 0.92 * whiteWall;
 }
@@ -110,6 +108,37 @@ void accumulateCubeSample(float3 d, float3 sampleLin, float l, float wallDamp, f
     }
 }
 
+void projectShSample(float3 d, float3 rad, float dOmega,
+                     inout float3 sh0, inout float3 sh1, inout float3 sh2,
+                     inout float3 sh3, inout float3 sh4, inout float3 sh5,
+                     inout float3 sh6, inout float3 sh7, inout float3 sh8)
+{
+    // Cosine-convolved L2 SH divided by PI:
+    //   A0/PI = 1.0, A1/PI = 2/3, A2/PI = 1/4
+    float x = d.x, y = d.y, z = d.z;
+    float3 w0 = rad * (dOmega * 1.0);
+    float3 w1 = rad * (dOmega * 0.66666667);
+    float3 w2 = rad * (dOmega * 0.25);
+    sh0 += w0 * 0.28209479;
+    sh1 += w1 * (0.48860251 * y);
+    sh2 += w1 * (0.48860251 * z);
+    sh3 += w1 * (0.48860251 * x);
+    sh4 += w2 * (1.09254843 * x * y);
+    sh5 += w2 * (1.09254843 * y * z);
+    sh6 += w2 * (0.31539157 * (3.0 * z * z - 1.0));
+    sh7 += w2 * (1.09254843 * x * z);
+    sh8 += w2 * (0.54627422 * (x * x - y * y));
+}
+
+float3 evalSyntheticSkyDome(float3 d, float3 zenRgb, float3 horRgb, float3 sunRgb, float3 gndRgb, float3 sunW, float sunStrength)
+{
+    float3 lower = lerp(gndRgb, horRgb, smoothstep(-0.35, 0.08, d.y));
+    float3 sky = lerp(lower, zenRgb, smoothstep(0.05, 0.65, d.y));
+    float sunAlign = saturate(dot(d, sunW));
+    float sunGlow = pow(sunAlign, 6.0) * smoothstep(-0.05, 0.20, d.y) * lerp(0.15, 0.65, sunStrength);
+    return lerp(sky, max(sky, sunRgb), sunGlow);
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_GroupThreadID)
 {
@@ -122,9 +151,20 @@ void main(uint3 tid : SV_GroupThreadID)
     float3 sunV = dot(sunViewAndBlend.xyz, sunViewAndBlend.xyz) > 0.25 ? normalize(sunViewAndBlend.xyz) : float3(0, 1, 0);
     float3 upV = dot(viewUpPosZ.xyz, viewUpPosZ.xyz) > 0.25 ? normalize(viewUpPosZ.xyz) : float3(0, 1, 0);
 
-    // Path 1: 128-direction 360-degree Fibonacci sphere sample on the live world-space
-    // Xbox environment cubemap (2 samples per thread). Completely invariant to camera yaw.
-    float3 d0 = 0, d1 = 0;
+    // 128-direction 360-degree Fibonacci sphere directions (2 samples per thread).
+    const float goldenAngle = 2.39996322972865332;
+    uint k0 = idx * 2u;
+    float y0 = 1.0 - 2.0 * (float(k0) + 0.5) / 128.0;
+    float r0 = sqrt(saturate(1.0 - y0 * y0));
+    float p0 = float(k0) * goldenAngle;
+    float3 d0 = float3(cos(p0) * r0, y0, sin(p0) * r0);
+
+    uint k1 = k0 + 1u;
+    float y1 = 1.0 - 2.0 * (float(k1) + 0.5) / 128.0;
+    float r1 = sqrt(saturate(1.0 - y1 * y1));
+    float p1 = float(k1) * goldenAngle;
+    float3 d1 = float3(cos(p1) * r1, y1, sin(p1) * r1);
+
     float3 s0 = 0, s1 = 0;
     float l0 = 0, l1 = 0;
     float wd0 = 1.0, wd1 = 1.0;
@@ -133,21 +173,10 @@ void main(uint3 tid : SV_GroupThreadID)
     float highSampleCap = isNight ? max(fbSkyLuma * 2.0, 0.12) : max(fbSkyLuma * 1.15, 0.32);
     if (hasCube)
     {
-        const float goldenAngle = 2.39996322972865332;
-        uint k0 = idx * 2u;
-        float y0 = 1.0 - 2.0 * (float(k0) + 0.5) / 128.0;
-        float r0 = sqrt(saturate(1.0 - y0 * y0));
-        float p0 = float(k0) * goldenAngle;
-        d0 = float3(cos(p0) * r0, y0, sin(p0) * r0);
         s0 = decodeEnvSample(envCube.SampleLevel(linearSampler, d0, 0).rgb);
         l0 = iblLuma(s0);
         wd0 = envWallDamp(s0, l0, isNight);
 
-        uint k1 = k0 + 1u;
-        float y1 = 1.0 - 2.0 * (float(k1) + 0.5) / 128.0;
-        float r1 = sqrt(saturate(1.0 - y1 * y1));
-        float p1 = float(k1) * goldenAngle;
-        d1 = float3(cos(p1) * r1, y1, sin(p1) * r1);
         s1 = decodeEnvSample(envCube.SampleLevel(linearSampler, d1, 0).rgb);
         l1 = iblLuma(s1);
         wd1 = envWallDamp(s1, l1, isNight);
@@ -166,8 +195,7 @@ void main(uint3 tid : SV_GroupThreadID)
         if (d1.y >= 0.35 && wd1 > 0.5) highMax = max(highMax, min(l1, highSampleCap));
     }
 
-    // Pass 1A: reduce reference upper-sky luminance so dark grandstand roofs / walls can be rejected
-    // without letting bright white stadium canopies hijack the threshold and discard real blue sky.
+    // Pass 1A: reduce reference upper-sky luminance.
     gZenith[idx] = float4(highSum, highCnt, highMax, 0.0);
     GroupMemoryBarrierWithGroupSync();
 
@@ -187,7 +215,7 @@ void main(uint3 tid : SV_GroupThreadID)
     bool rejectOccluders = !isNight && refSkyLuma > 0.04;
     GroupMemoryBarrierWithGroupSync();
 
-    // Pass 1B: integrate 360-degree sky/horizon/sun/ground bands from cached register samples.
+    // Pass 1B: integrate 360-degree sky/horizon/sun/ground bands.
     float4 zen = 0;
     float4 hor = 0;
     float4 sunS = 0;
@@ -226,9 +254,7 @@ void main(uint3 tid : SV_GroupThreadID)
     float4 cubeGnd = gGround[0];
     GroupMemoryBarrierWithGroupSync();
 
-    // Path 2: Screen-space far-sky fallback ONLY when no rendered cubemap is active
-    // (e.g. solo bumper/hood views). Uses 64 upper-screen samples weighted by true world-space
-    // elevation and never samples the player's car body for ground bounce.
+    // Path 2: Screen-space far-sky fallback when no rendered cubemap is active.
     float4 sZen = 0;
     float4 sHor = 0;
     float4 sSun = 0;
@@ -286,6 +312,7 @@ void main(uint3 tid : SV_GroupThreadID)
         }
     }
 
+    // Resolve smoothed sky/horizon/sun/ground bands in thread 0 and share via gZenith..gGround[0].
     if (idx == 0)
     {
         float3 fbSky = max(fallbackSky.rgb, 0.002);
@@ -312,8 +339,6 @@ void main(uint3 tid : SV_GroupThreadID)
         float effAlpha = alpha;
         if (cubeUsable)
         {
-            // When local trackside canopies/walls heavily occlude the cubemap upper hemisphere,
-            // damp the temporal update rate so the established sky dome holds steady through bridges.
             float cubeSkyCov = saturate((cubeZen.w + cubeHor.w - 3.0) / 14.0);
             zenRgb = cubeZen.rgb / max(cubeZen.w, 1e-4);
             horRgb = cubeHor.rgb / max(cubeHor.w, 1e-4);
@@ -324,9 +349,7 @@ void main(uint3 tid : SV_GroupThreadID)
             liveValid = 1.0;
             sourceMode = 1.0;
             if (alpha < 0.999 && prevValid > 0.5)
-            {
                 effAlpha = alpha * lerp(0.08, 1.0, cubeSkyCov);
-            }
         }
         else if (hasScene)
         {
@@ -334,7 +357,6 @@ void main(uint3 tid : SV_GroupThreadID)
             float screenCov = saturate((screenSkyW - 0.5) / 6.0);
             if (alpha < 0.999 && prevValid > 0.25 && screenCov < 0.35)
             {
-                // Hold the stage's established live sky across temporary occlusions (grandstands, bridges).
                 zenRgb = max(prev0.rgb, 0);
                 horRgb = max(prev1.rgb, 0);
                 sunRgb = max(prev2.rgb, 0);
@@ -356,7 +378,6 @@ void main(uint3 tid : SV_GroupThreadID)
                 gndRgb = lerp(fbGnd, horRgb * 0.26, 0.35);
                 liveValid = screenCov;
                 sourceMode = 0.5;
-                // Extra damping on screen-space fallback so camera turns cannot sway scene tone.
                 effAlpha = alpha * 0.40;
             }
             else if (alpha < 0.999 && prevValid > 0.25)
@@ -369,7 +390,6 @@ void main(uint3 tid : SV_GroupThreadID)
             effAlpha = alpha * 0.05;
         }
 
-        // Clamp extreme HDR outliers so a single blazing pixel cannot blow out IBL.
         zenRgb = clamp(zenRgb, 0.0, 2.5);
         horRgb = clamp(horRgb, 0.0, 2.5);
         sunRgb = clamp(sunRgb, 0.0, 3.0);
@@ -388,5 +408,110 @@ void main(uint3 tid : SV_GroupThreadID)
         stageIbl.Store4(16u, asuint(float4(horRgb, iblLuma(horRgb))));
         stageIbl.Store4(32u, asuint(float4(sunRgb, liveValid)));
         stageIbl.Store4(48u, asuint(float4(gndRgb, sourceMode)));
+
+        gZenith[0] = float4(zenRgb, effAlpha);
+        gHorizon[0] = float4(horRgb, alpha);
+        gSunSky[0] = float4(sunRgb, fallbackSky.a);
+        gGround[0] = float4(gndRgb, cubeUsable ? 1.0 : 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Pass 3: Project full 360-degree environment into L2 Spherical Harmonics diffuse irradiance.
+    float3 rZen = gZenith[0].rgb;
+    float3 rHor = gHorizon[0].rgb;
+    float3 rSun = gSunSky[0].rgb;
+    float3 rGnd = gGround[0].rgb;
+    float shEffAlpha = gZenith[0].w;
+    float shRawAlpha = gHorizon[0].w;
+    float sunStr = gSunSky[0].w;
+    bool useCubeForSh = gGround[0].w > 0.5;
+
+    float3 rad0, rad1;
+    if (useCubeForSh)
+    {
+        float cap = isNight ? 1.0 : 2.5;
+        float l0c = max(l0, 1e-4);
+        float l1c = max(l1, 1e-4);
+        rad0 = l0 > cap ? s0 * (cap / l0c) : s0;
+        rad1 = l1 > cap ? s1 * (cap / l1c) : s1;
+    }
+    else
+    {
+        rad0 = evalSyntheticSkyDome(d0, rZen, rHor, rSun, rGnd, sunW, sunStr);
+        rad1 = evalSyntheticSkyDome(d1, rZen, rHor, rSun, rGnd, sunW, sunStr);
+    }
+
+    float3 lsh0 = 0, lsh1 = 0, lsh2 = 0, lsh3 = 0, lsh4 = 0, lsh5 = 0, lsh6 = 0, lsh7 = 0, lsh8 = 0;
+    const float dOmega = (4.0 * 3.14159265359) / 128.0;
+    projectShSample(d0, rad0, dOmega, lsh0, lsh1, lsh2, lsh3, lsh4, lsh5, lsh6, lsh7, lsh8);
+    projectShSample(d1, rad1, dOmega, lsh0, lsh1, lsh2, lsh3, lsh4, lsh5, lsh6, lsh7, lsh8);
+
+    gSh0[idx] = lsh0;
+    gSh1[idx] = lsh1;
+    gSh2[idx] = lsh2;
+    gSh3[idx] = lsh3;
+    gSh4[idx] = lsh4;
+    gSh5[idx] = lsh5;
+    gSh6[idx] = lsh6;
+    gSh7[idx] = lsh7;
+    gSh8[idx] = lsh8;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint st = 32; st > 0; st >>= 1)
+    {
+        if (idx < st)
+        {
+            gSh0[idx] += gSh0[idx + st];
+            gSh1[idx] += gSh1[idx + st];
+            gSh2[idx] += gSh2[idx + st];
+            gSh3[idx] += gSh3[idx + st];
+            gSh4[idx] += gSh4[idx + st];
+            gSh5[idx] += gSh5[idx + st];
+            gSh6[idx] += gSh6[idx + st];
+            gSh7[idx] += gSh7[idx + st];
+            gSh8[idx] += gSh8[idx + st];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (idx == 0)
+    {
+        float3 c[9];
+        c[0] = gSh0[0]; c[1] = gSh1[0]; c[2] = gSh2[0];
+        c[3] = gSh3[0]; c[4] = gSh4[0]; c[5] = gSh5[0];
+        c[6] = gSh6[0]; c[7] = gSh7[0]; c[8] = gSh8[0];
+
+        float4 p16 = asfloat(stageIbl.Load4(256u));
+        bool hasPrevSh = p16.w > 0.5;
+        if (shRawAlpha < 0.999 && hasPrevSh)
+        {
+            float blendW = max(shEffAlpha, 0.02);
+            float4 p10 = asfloat(stageIbl.Load4(160u));
+            float4 p11 = asfloat(stageIbl.Load4(176u));
+            float4 p12 = asfloat(stageIbl.Load4(192u));
+            float4 p13 = asfloat(stageIbl.Load4(208u));
+            float4 p14 = asfloat(stageIbl.Load4(224u));
+            float4 p15 = asfloat(stageIbl.Load4(240u));
+            float3 prev[9];
+            prev[0] = p10.xyz;
+            prev[1] = float3(p10.w, p11.xy);
+            prev[2] = float3(p11.zw, p12.x);
+            prev[3] = p12.yzw;
+            prev[4] = p13.xyz;
+            prev[5] = float3(p13.w, p14.xy);
+            prev[6] = float3(p14.zw, p15.x);
+            prev[7] = p15.yzw;
+            prev[8] = p16.xyz;
+            [unroll] for (uint b = 0; b < 9; ++b)
+                c[b] = lerp(prev[b], c[b], blendW);
+        }
+
+        stageIbl.Store4(160u, asuint(float4(c[0], c[1].x)));
+        stageIbl.Store4(176u, asuint(float4(c[1].yz, c[2].xy)));
+        stageIbl.Store4(192u, asuint(float4(c[2].z, c[3])));
+        stageIbl.Store4(208u, asuint(float4(c[4], c[5].x)));
+        stageIbl.Store4(224u, asuint(float4(c[5].yz, c[6].xy)));
+        stageIbl.Store4(240u, asuint(float4(c[6].z, c[7])));
+        stageIbl.Store4(256u, asuint(float4(c[8], 1.0)));
     }
 }
