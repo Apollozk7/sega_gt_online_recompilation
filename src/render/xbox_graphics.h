@@ -89,6 +89,12 @@ class XboxGraphics
     static constexpr unsigned argument_capacity = 32768 * indexed_words;
     bool group_indexed = false;
     uint32_t argument_base = 0, argument_count = 0, group_start = 0, uploaded_arguments = 0;
+    bool cull_batch_active = false;
+    bool cull_batch_indexed = false;
+    bool cull_batch_is_table = false;
+    std::array<uint32_t, 7> cull_batch_key{};
+    std::array<SDL_GPUGraphicsPipeline*, 4> cull_batch_pipelines{};
+    std::array<std::vector<uint32_t>, 4> cull_batch_cmds{};
     SDL_GPUBuffer* argument_buffer = nullptr;
     SDL_GPUTransferBuffer* argument_upload = nullptr;
     struct DrawTableEntry
@@ -300,7 +306,7 @@ class XboxGraphics
     // values above white until SDL decodes the composed image for scRGB output.
     std::set<SDL_GPUTexture*> hdr_surfaces;
     const unsigned render_scale;
-    bool anisotropic_filtering, use_mirror, use_pbr = false, use_track_lighting = false, use_hd_textures = false;
+    bool anisotropic_filtering, use_mirror, use_pbr = false, use_factory_paints = true, use_track_lighting = false, use_hd_textures = false;
     sgt::host::HdTexturePack hd_texture_pack;
     struct LitMaterialInputs
     {
@@ -996,29 +1002,40 @@ class XboxGraphics
         uint64_t a = 0, b = 0;
         bool operator==(const DrawMotionKey& o) const { return a == o.a && b == o.b; }
     };
-    struct SavedDrawTransform
+    struct SavedDrawMotion
     {
         DrawMotionKey key{};
         uint64_t epoch = 0;
         std::array<float, 4> uv_row0{}, uv_row1{}, w_row{};
         std::array<float, 3> world_pos{};
-        std::array<float, 16> model_view{};
-        std::array<float, 16> composite{};
         bool has_world_pos = false;
         bool has_mv = false;
     };
+    struct SavedDrawExtra
+    {
+        std::array<float, 16> model_view{};
+        std::array<float, 16> composite{};
+    };
     static constexpr size_t draw_motion_slots = 8192;
-    std::vector<SavedDrawTransform> prev_draw_transforms = std::vector<SavedDrawTransform>(draw_motion_slots);
-    std::vector<SavedDrawTransform> curr_draw_transforms = std::vector<SavedDrawTransform>(draw_motion_slots);
+    std::vector<SavedDrawMotion> prev_draw_transforms = std::vector<SavedDrawMotion>(draw_motion_slots);
+    std::vector<SavedDrawMotion> curr_draw_transforms = std::vector<SavedDrawMotion>(draw_motion_slots);
+    std::vector<SavedDrawExtra> prev_draw_extra = std::vector<SavedDrawExtra>(draw_motion_slots);
+    std::vector<SavedDrawExtra> curr_draw_extra = std::vector<SavedDrawExtra>(draw_motion_slots);
     std::array<DrawMotionKey, 4096> draw_motion_occ_key{};
     std::array<uint64_t, 4096> draw_motion_occ_epoch{};
     std::array<uint16_t, 4096> draw_motion_occ_count{};
     uint64_t curr_motion_epoch = 1, prev_motion_epoch = 0;
-    std::array<float, 16> current_vp980{}, previous_vp980{}, static_prev_clip{}, current_inv_view{};
+    std::array<float, 16> current_vp980{}, previous_vp980{}, static_prev_clip{}, current_inv_view{}, current_view_t{};
+    uint64_t cached_static_motion_epoch = 0;
+    std::array<float, 16> cached_static_motion_comp{};
+    std::array<float, 4> cached_static_motion_vp_off{};
+    std::array<float, 2> cached_static_motion_sz{}, cached_static_motion_orig{};
+    std::array<float, 4> cached_static_prev_uv0{}, cached_static_prev_uv1{}, cached_static_prev_w{};
     std::array<float, 4> current_viewport_offset{}, previous_viewport_offset{};
     std::array<float, 2> current_size_scale{640.f, 480.f}, previous_size_scale{640.f, 480.f};
     std::array<float, 2> current_raster_origin{}, previous_raster_origin{};
     bool current_vp980_valid = false, previous_vp980_valid = false, static_prev_clip_valid = false;
+    bool prev_use_rtgi = false;
     struct CarWorldHistory
     {
         std::array<float, 16> world{};
@@ -1541,7 +1558,7 @@ public:
     }
     bool factory_paints_enabled() const
     {
-        return !renderer || sgt::host::renderer_factory_paints(renderer);
+        return use_factory_paints;
     }
     sgt::host::ResolvedPaint resolve_custom_car_paint(const Cpu& cpu, uint32_t material) const
     {

@@ -15,7 +15,7 @@ using namespace sgt::render::detail;
 // readbacks and other commands submit the preceding draws before acquiring their buffer.
 void XboxGraphics::end_mesh_pass()
 {
-    if (profile_end_ms && argument_count != group_start)
+    if (profile_end_ms && (argument_count != group_start || cull_batch_active))
     {
         ++profile_group_pass_ends;
         ++profile_pass_end_reasons[next_pass_end_reason < profile_pass_end_reasons.size() ? next_pass_end_reason : 7];
@@ -196,6 +196,102 @@ void XboxGraphics::upload_draw_arguments(bool cycle)
 
 void XboxGraphics::flush_mesh_group()
 {
+    if (cull_batch_active)
+    {
+        const uint32_t cmd_words = cull_batch_indexed ? indexed_words : plain_words;
+        const uint32_t total_draws = uint32_t(
+            (cull_batch_cmds[0].size() + cull_batch_cmds[1].size() + cull_batch_cmds[2].size() + cull_batch_cmds[3].size()) / cmd_words);
+        cull_batch_active = false;
+        if (!total_draws)
+        {
+            cull_batch_pipelines = {};
+            group_texture_count = 0;
+            return;
+        }
+        if (group_texture_count)
+        {
+            std::fill(group_textures.begin() + group_texture_count, group_textures.end(), group_textures[0]);
+            if (profile_end_ms && group_texture_count > 1)
+            {
+                ++profile_multitexture_groups;
+                profile_multitexture_draws += total_draws;
+            }
+            std::array<SDL_GPUTextureSamplerBinding, 16> all_samplers{};
+            std::copy_n(group_textures.begin(), group_textures.size(), all_samplers.begin());
+            all_samplers[15] = stage_env_cube_binding(mesh_color);
+            const auto same_pair = [](const auto& a, const auto& b) { return a.texture == b.texture && a.sampler == b.sampler; };
+            if (mesh_sampler_count != all_samplers.size() ||
+                !std::equal(all_samplers.begin(), all_samplers.end(), mesh_samplers.begin(), same_pair))
+            {
+                SDL_BindGPUFragmentSamplers(mesh_pass, 0, all_samplers.data(), Uint32(all_samplers.size()));
+                mesh_samplers = all_samplers;
+                mesh_sampler_count = Uint32(all_samplers.size());
+            }
+            group_texture_count = 0;
+        }
+        // Flush opaque Early-Z buckets (0..2) before alpha-tested opaque bucket (3) so Hi-Z
+        // rejects occluded alpha-tested fragments, starting with the currently bound pipeline.
+        std::array<unsigned, 4> order{0u, 1u, 2u, 3u};
+        for (unsigned i = 0; i < 3u; ++i)
+        {
+            if (!cull_batch_cmds[i].empty() && cull_batch_pipelines[i] == mesh_pipeline)
+            {
+                std::swap(order[0], order[i]);
+                break;
+            }
+        }
+        for (const unsigned b : order)
+        {
+            auto& words_vec = cull_batch_cmds[b];
+            if (words_vec.empty()) continue;
+            auto* const pipe = cull_batch_pipelines[b];
+            if (mesh_pipeline != pipe)
+            {
+                SDL_BindGPUGraphicsPipeline(mesh_pass, pipe);
+                mesh_pipeline = pipe;
+                mesh_pipeline_key = cull_batch_key;
+                if (b < 3u) mesh_pipeline_key[4] |= (4u | b);
+            }
+            const uint32_t bucket_count = uint32_t(words_vec.size() / cmd_words);
+            if (bucket_count == 1u)
+            {
+                const auto* w = words_vec.data();
+                if (cull_batch_indexed)
+                {
+                    SDL_GPUIndexedIndirectDrawCommand d;
+                    std::memcpy(&d, w, sizeof(d));
+                    SDL_DrawGPUIndexedPrimitives(mesh_pass, d.num_indices, 1, d.first_index, d.vertex_offset, d.first_instance);
+                }
+                else
+                {
+                    SDL_GPUIndirectDrawCommand d;
+                    std::memcpy(&d, w, sizeof(d));
+                    SDL_DrawGPUPrimitives(mesh_pass, d.num_vertices, 1, d.first_vertex, d.first_instance);
+                }
+            }
+            else
+            {
+                const uint32_t words = uint32_t(words_vec.size());
+                std::memcpy(&draw_arguments[argument_count], words_vec.data(), size_t(words) * sizeof(uint32_t));
+                argument_count += words;
+                const bool cycle = !argument_buffer || (!group_start && argument_base > argument_capacity - draw_arguments.size());
+                if (cycle) argument_base = 0;
+                const auto offset = uint32_t((argument_base + group_start) * sizeof(draw_arguments[0]));
+                group_start = argument_count;
+                if (cycle) upload_draw_arguments(true);
+                if (cull_batch_indexed) SDL_DrawGPUIndexedPrimitivesIndirect(mesh_pass, argument_buffer, offset, bucket_count);
+                else SDL_DrawGPUPrimitivesIndirect(mesh_pass, argument_buffer, offset, bucket_count);
+                if (profile_end_ms)
+                {
+                    ++profile_indirect_groups;
+                    profile_indirect_draws += bucket_count;
+                }
+            }
+            words_vec.clear();
+        }
+        cull_batch_pipelines = {};
+        return;
+    }
     const auto count = (argument_count - group_start) / (group_indexed ? indexed_words : plain_words);
     if (!count) return;
     if (group_texture_count)
@@ -481,6 +577,9 @@ void XboxGraphics::cancel_draws()
         strip_index_mapped = nullptr;
     }
     argument_count = group_start = uploaded_arguments = 0;
+    cull_batch_active = false;
+    cull_batch_pipelines = {};
+    for (auto& cmds : cull_batch_cmds) cmds.clear();
     draw_table_count = uploaded_draw_table = 0;
     draw_lights_count = uploaded_draw_lights = 0;
     draw_lights_last_revision = 0;

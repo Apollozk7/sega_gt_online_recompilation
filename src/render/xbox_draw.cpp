@@ -507,23 +507,6 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const bool color_input = packed_color && !expanded;
         const bool static_packed_input = static_packed_vb_draw && !expanded && (normal_input || color_input);
         const bool draw_table_vs = table || refl_table;
-        const bool table_opaque_ez = opaque_no_discard && (table || (refl_table && !material.masked_texture)) && !baseline && !wheel_mask;
-        if (table)
-        {
-            key[0] &= ~(0x7fu << 8);
-            key[4] &= ~0xffffu;
-            key[4] |= table_cull_op | (uint32_t(table_opaque_ez) << 2);
-            key[4] |= 1u << 23;
-            if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
-        }
-        else if (refl_table)
-        {
-            key[0] = (key[0] & ~(0x7fu << 8)) | ((material.masked_texture ? 0x7eu : 0x7fu) << 8);
-            key[4] &= ~0xffffu;
-            key[4] |= table_cull_op | (uint32_t(table_opaque_ez) << 2);
-            key[4] |= 1u << 23;
-            if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
-        }
         if (linear_w_course_bias || (draw_table_vs && vs_const_depth_bias))
         {
             key[5] = 0;
@@ -532,6 +515,28 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 key[4] &= ~(1u << 16);
                 key[6] = 0;
             }
+        }
+        const bool hw_depth_bias = (key[4] & (1u << 16)) != 0u;
+        const bool table_opaque_ez = opaque_no_discard && !blend.enable_blend &&
+            draw_depth.enable_depth_test && draw_depth.enable_depth_write &&
+            !hw_depth_bias && !linear_w_course_bias && !vs_const_depth_bias && !showroom_floor_pass &&
+            (table || (refl_table && !material.masked_texture)) && !baseline && !wheel_mask;
+        const uint32_t hw_cull_op = table_opaque_ez ? table_cull_op : 0u;
+        if (table)
+        {
+            key[0] &= ~(0x7fu << 8);
+            key[4] &= ~0xffffu;
+            key[4] |= hw_cull_op | (uint32_t(table_opaque_ez) << 2);
+            key[4] |= 1u << 23;
+            if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
+        }
+        else if (refl_table)
+        {
+            key[0] = (key[0] & ~(0x7fu << 8)) | ((material.masked_texture ? 0x7eu : 0x7fu) << 8);
+            key[4] &= ~0xffffu;
+            key[4] |= hw_cull_op | (uint32_t(table_opaque_ez) << 2);
+            key[4] |= 1u << 23;
+            if (!normal_input && !color_input && second_uv) key[4] |= 1u << 24;
         }
         if (!color_input) key[4] &= ~(1u << 18);
         if (wheel_mask) key[4] |= 1u << 20;
@@ -685,8 +690,8 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         p.rasterizer_state.enable_depth_clip = depth_clip_enabled;
         if (draw_table_vs)
         {
-            p.rasterizer_state.cull_mode = table_cull_op == 0u ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
-            p.rasterizer_state.front_face = table_cull_op == 2u ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            p.rasterizer_state.cull_mode = hw_cull_op == 0u ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
+            p.rasterizer_state.front_face = hw_cull_op == 2u ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
             if (vs_const_depth_bias)
             {
                 p.rasterizer_state.enable_depth_bias = false;
@@ -1080,7 +1085,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         {
                             const uint16_t i_first = src_idx[0], i_mid = src_idx[idx_count / 2], i_last = src_idx[idx_count - 1];
                             entry.rt_positions.clear();
-                            entry.rt_positions.reserve(highest - lowest + 1u);
+                            if (use_rtgi) entry.rt_positions.reserve(highest - lowest + 1u);
                             for (unsigned vi = lowest; vi <= highest; ++vi)
                             {
                                 fetch_array_vertex_into(cpu, vi, v);
@@ -1089,7 +1094,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                                 if (vi == i_last) pos_last = v[0];
                                 if (vi != lowest && v[0] != pos_first) pos_varies = true;
                                 update_bounds(v);
-                                entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
+                                if (use_rtgi) entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
                                 write_packed(v);
                             }
                             fetch_array_vertex_into(cpu, i_last, v);
@@ -1097,7 +1102,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         else
                         {
                             entry.rt_positions.clear();
-                            entry.rt_positions.reserve(idx_count);
+                            if (use_rtgi) entry.rt_positions.reserve(idx_count);
                             for (unsigned i = 0; i < idx_count; ++i)
                             {
                                 fetch_array_vertex_into(cpu, deferred_indexed ? src_idx[i] : (lowest + i), v);
@@ -1106,7 +1111,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                                 if (i == idx_count - 1) pos_last = v[0];
                                 if (i != 0 && v[0] != pos_first) pos_varies = true;
                                 update_bounds(v);
-                                entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
+                                if (use_rtgi) entry.rt_positions.push_back({v[0][0], v[0][1], v[0][2]});
                                 write_packed(v);
                             }
                         }
@@ -1122,7 +1127,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                         }
                         // Build local-space triangle list once for dynamic RTGI BLAS.
                         entry.rt_indices.clear();
-                        if (pos_w_one && idx_count >= 3)
+                        if (use_rtgi && pos_w_one && idx_count >= 3)
                         {
                             auto idx_at = [&](unsigned k) -> uint32_t {
                                 return use_indexed ? uint32_t(src_idx[k] - lowest) : k;
@@ -1332,7 +1337,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                             applied_custom = true;
                         }
                     }
-                    if (!applied_custom && (!renderer || sgt::host::renderer_factory_paints(renderer)))
+                    if (!applied_custom && use_factory_paints)
                     {
                         const auto fp = sgt::host::resolve_factory_paint_pbr(cpu, scene_id, indexed_mesh.owner, indexed_mesh.model);
                         if (fp.valid)
@@ -1408,13 +1413,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             unlit_pbr_params = classified_surface
                 ? std::array<float, 4>{p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness}
                 : std::array<float, 4>{0.78f, 0.0f, 0.0f, 0.0f};
-            auto sd = scene_depths.find(color_target);
             if (stage_lighting.valid)
             {
                 unlit_sun_dir = {stage_lighting.sun_eye_dir[0], stage_lighting.sun_eye_dir[1], stage_lighting.sun_eye_dir[2], stage_lighting.direct_share};
                 unlit_sun_radiance = {stage_lighting.scenery_diffuse[0], stage_lighting.scenery_diffuse[1], stage_lighting.scenery_diffuse[2], stage_lighting.scenery_strength};
             }
-            else if (sd != scene_depths.end() && sd->second.key_light[3] > 0)
+            else if (auto sd = scene_depths.find(color_target); sd != scene_depths.end() && sd->second.key_light[3] > 0)
             {
                 unlit_sun_dir = sd->second.key_light;
                 unlit_sun_radiance = sd->second.sun_radiance;
@@ -1750,239 +1754,297 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         current_viewport_offset = viewport_offset;
         current_size_scale = {constants.size_scale[0], constants.size_scale[1]};
         current_raster_origin = {constants.origin[0], constants.origin[1]};
-        std::array<float, 4> curr_uv_row0{}, curr_uv_row1{}, curr_w_row{};
-        uv_rows_from_comp(composite_matrix, current_viewport_offset, current_size_scale, current_raster_origin,
-                          curr_uv_row0, curr_uv_row1, curr_w_row);
-        wheel_curr_uv0 = curr_uv_row0;
-        wheel_curr_uv1 = curr_uv_row1;
-        wheel_curr_w = curr_w_row;
         const bool is_car = indexed_motion_car && original_material && indexed_motion_mesh.owner < 16;
         interp_is_car = is_car;
         const bool has_mv = current_camera.valid &&
             (model_view[0][15] != 0.f || model_view[0][0] != 0.f || model_view[0][5] != 0.f || model_view[0][10] != 0.f);
-        std::array<float, 3> world_pos{};
-        if (has_mv)
+        const bool need_extra = interp_recording_active() || (is_car && indexed_motion_mesh.rotating_wheel());
+        bool is_identity_world = false;
+        if (!is_car && !interp_recording_active() && has_mv && fog_enabled && draw_depth.enable_depth_write)
         {
-            const float ex = model_view[0][3], ey = model_view[0][7], ez = model_view[0][11];
-            world_pos = {
-                ex * current_inv_view[0] + ey * current_inv_view[4] + ez * current_inv_view[8] + current_inv_view[12],
-                ex * current_inv_view[1] + ey * current_inv_view[5] + ez * current_inv_view[9] + current_inv_view[13],
-                ex * current_inv_view[2] + ey * current_inv_view[6] + ez * current_inv_view[10] + current_inv_view[14]};
-        }
-        if (is_car && has_mv && !indexed_motion_mesh.rotating_wheel() && indexed_motion_mesh.corner == UINT32_MAX &&
-            !curr_car_worlds[indexed_motion_mesh.owner].valid)
-        {
-            using namespace DirectX;
-            XMFLOAT4X4 mv_t(model_view[0].data()), inv_v(current_inv_view.data());
-            const auto world_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v);
-            if (!XMMatrixIsNaN(world_m) && !XMMatrixIsInfinite(world_m))
+            is_identity_world = true;
+            for (size_t k = 0; k < 16; ++k)
             {
-                XMFLOAT4X4 w;
-                XMStoreFloat4x4(&w, world_m);
-                std::memcpy(curr_car_worlds[indexed_motion_mesh.owner].world.data(), &w, sizeof(w));
-                curr_car_worlds[indexed_motion_mesh.owner].valid = true;
-            }
-        }
-        DrawMotionKey base_key{};
-        if (is_car)
-        {
-            base_key.a = (1ull << 63) |
-                (uint64_t(indexed_motion_mesh.owner & 0xffu) << 55) |
-                (uint64_t(indexed_motion_mesh.corner & 0xfu) << 51) |
-                (uint64_t(indexed_motion_mesh.wheel & 0xfu) << 47) |
-                (uint64_t(indexed_motion_mesh.caller & 0x7fffu) << 32) |
-                uint64_t(indexed_material);
-            base_key.b = (uint64_t(indexed_motion_mesh.model & 0xffffu) << 48) |
-                (uint64_t(input_count & 0xffffu) << 32) |
-                uint64_t(vertex_offsets[0]);
-        }
-        else
-        {
-            base_key.a = (uint64_t(indexed_material) << 32) | uint64_t(vertex_offsets[0]);
-            base_key.b = (uint64_t(input_count & 0xffffffffu) << 32) |
-                (uint64_t(primitive & 0xffu) << 24) |
-                uint64_t(vertex_formats[0] & 0xffffffu);
-        }
-        const auto mix64 = [](uint64_t x) {
-            x ^= x >> 33;
-            x *= 0xff51afd7ed558ccdull;
-            x ^= x >> 33;
-            x *= 0xc4ceb9fe1a85ec53ull;
-            return x ^ (x >> 33);
-        };
-        uint16_t occ = 0;
-        const size_t occ_mask = draw_motion_occ_key.size() - 1;
-        size_t occ_slot = size_t(mix64(base_key.a ^ mix64(base_key.b))) & occ_mask;
-        for (size_t step = 0; step < 16; ++step)
-        {
-            const size_t idx = (occ_slot + step) & occ_mask;
-            if (draw_motion_occ_epoch[idx] != curr_motion_epoch)
-            {
-                draw_motion_occ_epoch[idx] = curr_motion_epoch;
-                draw_motion_occ_key[idx] = base_key;
-                draw_motion_occ_count[idx] = 1;
-                occ = 0;
-                break;
-            }
-            if (draw_motion_occ_key[idx] == base_key)
-            {
-                occ = draw_motion_occ_count[idx]++;
-                break;
-            }
-        }
-        const DrawMotionKey key{base_key.a, base_key.b ^ (uint64_t(occ) * 0x9e3779b97f4a7c15ull)};
-        const size_t slot_mask = draw_motion_slots - 1;
-        const size_t hslot = size_t(mix64(key.a ^ mix64(key.b))) & slot_mask;
-        // Record this draw's exact unjittered UV projection for the next frame.
-        for (size_t step = 0; step < 16; ++step)
-        {
-            auto& dst = curr_draw_transforms[(hslot + step) & slot_mask];
-            if (dst.epoch != curr_motion_epoch || dst.key == key)
-            {
-                dst = SavedDrawTransform{};
-                dst.key = key;
-                dst.epoch = curr_motion_epoch;
-                dst.uv_row0 = curr_uv_row0;
-                dst.uv_row1 = curr_uv_row1;
-                dst.w_row = curr_w_row;
-                dst.world_pos = world_pos;
-                dst.model_view = model_view[0];
-                dst.composite = composite_matrix;
-                dst.has_world_pos = has_mv;
-                dst.has_mv = has_mv;
-                break;
-            }
-        }
-        // Resolve previous frame UV projection.
-        bool resolved = false;
-        if (camera_continuous && prev_motion_epoch)
-        {
-            const SavedDrawTransform* prev_entry = nullptr;
-            for (size_t step = 0; step < 16; ++step)
-            {
-                const auto& cand = prev_draw_transforms[(hslot + step) & slot_mask];
-                if (cand.epoch != prev_motion_epoch) break;
-                if (cand.key == key)
+                if (std::fabs(model_view[0][k] - current_view_t[k]) > 1e-4f)
                 {
-                    prev_entry = &cand;
+                    is_identity_world = false;
                     break;
                 }
             }
-            if (prev_entry)
+        }
+        bool resolved = false;
+        if (is_identity_world)
+        {
+            if (camera_continuous && static_prev_clip_valid)
             {
-                bool ok = true;
-                if (has_mv && prev_entry->has_world_pos)
+                const bool cache_hit = cached_static_motion_epoch == curr_motion_epoch &&
+                    std::memcmp(cached_static_motion_comp.data(), composite_matrix.data(), sizeof(composite_matrix)) == 0 &&
+                    cached_static_motion_vp_off == previous_viewport_offset &&
+                    cached_static_motion_sz == previous_size_scale &&
+                    cached_static_motion_orig == previous_raster_origin;
+                if (!cache_hit)
                 {
-                    const float dx = world_pos[0] - prev_entry->world_pos[0];
-                    const float dy = world_pos[1] - prev_entry->world_pos[1];
-                    const float dz = world_pos[2] - prev_entry->world_pos[2];
-                    const float dist_sq = dx * dx + dy * dy + dz * dz;
-                    const float limit_sq = is_car ? 225.f : (!draw_depth.enable_depth_write ? 225.f : occ == 0 ? 25.f : 0.04f);
-                    ok = dist_sq < limit_sq;
+                    std::array<float, 16> prev_comp_t{};
+                    for (unsigned r = 0; r < 4; ++r)
+                        for (unsigned c = 0; c < 4; ++c)
+                            prev_comp_t[r * 4 + c] =
+                                static_prev_clip[0 * 4 + r] * composite_matrix[0 * 4 + c] +
+                                static_prev_clip[1 * 4 + r] * composite_matrix[1 * 4 + c] +
+                                static_prev_clip[2 * 4 + r] * composite_matrix[2 * 4 + c] +
+                                static_prev_clip[3 * 4 + r] * composite_matrix[3 * 4 + c];
+                    uv_rows_from_comp(prev_comp_t, previous_viewport_offset, previous_size_scale, previous_raster_origin,
+                                      cached_static_prev_uv0, cached_static_prev_uv1, cached_static_prev_w);
+                    cached_static_motion_epoch = curr_motion_epoch;
+                    cached_static_motion_comp = composite_matrix;
+                    cached_static_motion_vp_off = previous_viewport_offset;
+                    cached_static_motion_sz = previous_size_scale;
+                    cached_static_motion_orig = previous_raster_origin;
                 }
-                if (ok)
-                {
-                    constants.prev_uv_row0 = prev_entry->uv_row0;
-                    constants.prev_uv_row1 = prev_entry->uv_row1;
-                    constants.prev_w_row = prev_entry->w_row;
-                    if (prev_entry->has_mv)
-                    {
-                        interp_has_prev_mv = true;
-                        interp_prev_mv = prev_entry->model_view;
-                        interp_prev_comp = prev_entry->composite;
-                        if (indexed_motion_mesh.rotating_wheel() && has_mv && previous_camera.valid)
-                        {
-                            // Remove the wheel's axle spin from screen-space velocity so upscalers,
-                            // frame generation, and temporal AO/SSGI follow the wheel silhouette instead
-                            // of a large rotational chord pointing onto the road or bumper.
-                            const auto mul_dir = [](const std::array<float, 3>& d, const std::array<float, 16>& m) -> std::array<float, 3>
-                            {
-                                return {
-                                    d[0] * m[0] + d[1] * m[4] + d[2] * m[8],
-                                    d[0] * m[1] + d[1] * m[5] + d[2] * m[9],
-                                    d[0] * m[2] + d[1] * m[6] + d[2] * m[10]
-                                };
-                            };
-                            const auto& pmv = prev_entry->model_view;
-                            const std::array<float, 3> c1_curr{model_view[0][1], model_view[0][5], model_view[0][9]};
-                            const std::array<float, 3> c1_prev{pmv[1], pmv[5], pmv[9]};
-                            const std::array<float, 3> c2_prev{pmv[2], pmv[6], pmv[10]};
-                            const float len1 = std::sqrt(c1_prev[0] * c1_prev[0] + c1_prev[1] * c1_prev[1] + c1_prev[2] * c1_prev[2]);
-                            const float len2 = std::sqrt(c2_prev[0] * c2_prev[0] + c2_prev[1] * c2_prev[1] + c2_prev[2] * c2_prev[2]);
-                            if (len1 > 1e-5f && len2 > 1e-5f)
-                            {
-                                const auto y_prev = mul_dir(mul_dir(c1_curr, current_inv_view), previous_camera.view);
-                                const float a = (y_prev[0] * c1_prev[0] + y_prev[1] * c1_prev[1] + y_prev[2] * c1_prev[2]) / len1;
-                                const float b = (y_prev[0] * c2_prev[0] + y_prev[1] * c2_prev[1] + y_prev[2] * c2_prev[2]) / len2;
-                                const float ab = std::hypot(a, b);
-                                if (ab > 1e-4f)
-                                {
-                                    const float cs = a / ab;
-                                    const float sn = b / ab;
-                                    auto rot_cols = [cs, sn](std::array<float, 4>& r)
-                                    {
-                                        const float r1 = r[1], r2 = r[2];
-                                        r[1] = cs * r1 + sn * r2;
-                                        r[2] = -sn * r1 + cs * r2;
-                                    };
-                                    rot_cols(constants.prev_uv_row0);
-                                    rot_cols(constants.prev_uv_row1);
-                                    rot_cols(constants.prev_w_row);
-                                }
-                            }
-                        }
-                        if (interp_recording_active() && !interp.current->has_moving_3d)
-                        {
-                            for (size_t k = 0; k < 16; ++k)
-                            {
-                                if (std::fabs(model_view[0][k] - prev_entry->model_view[k]) > 1e-5f)
-                                {
-                                    interp.current->has_moving_3d = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    resolved = true;
-                }
+                constants.prev_uv_row0 = cached_static_prev_uv0;
+                constants.prev_uv_row1 = cached_static_prev_uv1;
+                constants.prev_w_row = cached_static_prev_w;
+                resolved = true;
             }
-            if (!resolved && is_car && has_mv && previous_vp980_valid &&
-                curr_car_worlds[indexed_motion_mesh.owner].valid && prev_car_worlds[indexed_motion_mesh.owner].valid)
+        }
+        else
+        {
+            std::array<float, 4> curr_uv_row0{}, curr_uv_row1{}, curr_w_row{};
+            uv_rows_from_comp(composite_matrix, current_viewport_offset, current_size_scale, current_raster_origin,
+                              curr_uv_row0, curr_uv_row1, curr_w_row);
+            wheel_curr_uv0 = curr_uv_row0;
+            wheel_curr_uv1 = curr_uv_row1;
+            wheel_curr_w = curr_w_row;
+            std::array<float, 3> world_pos{};
+            if (has_mv)
+            {
+                const float ex = model_view[0][3], ey = model_view[0][7], ez = model_view[0][11];
+                world_pos = {
+                    ex * current_inv_view[0] + ey * current_inv_view[4] + ez * current_inv_view[8] + current_inv_view[12],
+                    ex * current_inv_view[1] + ey * current_inv_view[5] + ez * current_inv_view[9] + current_inv_view[13],
+                    ex * current_inv_view[2] + ey * current_inv_view[6] + ez * current_inv_view[10] + current_inv_view[14]};
+            }
+            if (is_car && has_mv && !indexed_motion_mesh.rotating_wheel() && indexed_motion_mesh.corner == UINT32_MAX &&
+                !curr_car_worlds[indexed_motion_mesh.owner].valid)
             {
                 using namespace DirectX;
                 XMFLOAT4X4 mv_t(model_view[0].data()), inv_v(current_inv_view.data());
-                XMFLOAT4X4 cw(curr_car_worlds[indexed_motion_mesh.owner].world.data());
-                XMFLOAT4X4 pw(prev_car_worlds[indexed_motion_mesh.owner].world.data());
-                XMFLOAT4X4 pvp(previous_vp980.data());
-                const auto prev_comp_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v) *
-                    XMMatrixInverse(nullptr, XMLoadFloat4x4(&cw)) * XMLoadFloat4x4(&pw) * XMLoadFloat4x4(&pvp);
-                if (!XMMatrixIsNaN(prev_comp_m) && !XMMatrixIsInfinite(prev_comp_m))
+                const auto world_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v);
+                if (!XMMatrixIsNaN(world_m) && !XMMatrixIsInfinite(world_m))
                 {
-                    XMFLOAT4X4 pc_t;
-                    XMStoreFloat4x4(&pc_t, XMMatrixTranspose(prev_comp_m));
+                    XMFLOAT4X4 w;
+                    XMStoreFloat4x4(&w, world_m);
+                    std::memcpy(curr_car_worlds[indexed_motion_mesh.owner].world.data(), &w, sizeof(w));
+                    curr_car_worlds[indexed_motion_mesh.owner].valid = true;
+                }
+            }
+            DrawMotionKey base_key{};
+            if (is_car)
+            {
+                base_key.a = (1ull << 63) |
+                    (uint64_t(indexed_motion_mesh.owner & 0xffu) << 55) |
+                    (uint64_t(indexed_motion_mesh.corner & 0xfu) << 51) |
+                    (uint64_t(indexed_motion_mesh.wheel & 0xfu) << 47) |
+                    (uint64_t(indexed_motion_mesh.caller & 0x7fffu) << 32) |
+                    uint64_t(indexed_material);
+                base_key.b = (uint64_t(indexed_motion_mesh.model & 0xffffu) << 48) |
+                    (uint64_t(input_count & 0xffffu) << 32) |
+                    uint64_t(vertex_offsets[0]);
+            }
+            else
+            {
+                base_key.a = (uint64_t(indexed_material) << 32) | uint64_t(vertex_offsets[0]);
+                base_key.b = (uint64_t(input_count & 0xffffffffu) << 32) |
+                    (uint64_t(primitive & 0xffu) << 24) |
+                    uint64_t(vertex_formats[0] & 0xffffffu);
+            }
+            const auto mix64 = [](uint64_t x) {
+                x ^= x >> 33;
+                x *= 0xff51afd7ed558ccdull;
+                x ^= x >> 33;
+                x *= 0xc4ceb9fe1a85ec53ull;
+                return x ^ (x >> 33);
+            };
+            uint16_t occ = 0;
+            const size_t occ_mask = draw_motion_occ_key.size() - 1;
+            size_t occ_slot = size_t(mix64(base_key.a ^ mix64(base_key.b))) & occ_mask;
+            for (size_t step = 0; step < 16; ++step)
+            {
+                const size_t idx = (occ_slot + step) & occ_mask;
+                if (draw_motion_occ_epoch[idx] != curr_motion_epoch)
+                {
+                    draw_motion_occ_epoch[idx] = curr_motion_epoch;
+                    draw_motion_occ_key[idx] = base_key;
+                    draw_motion_occ_count[idx] = 1;
+                    occ = 0;
+                    break;
+                }
+                if (draw_motion_occ_key[idx] == base_key)
+                {
+                    occ = draw_motion_occ_count[idx]++;
+                    break;
+                }
+            }
+            const DrawMotionKey key{base_key.a, base_key.b ^ (uint64_t(occ) * 0x9e3779b97f4a7c15ull)};
+            const size_t slot_mask = draw_motion_slots - 1;
+            const size_t hslot = size_t(mix64(key.a ^ mix64(key.b))) & slot_mask;
+            // Record this draw's exact unjittered UV projection for the next frame.
+            for (size_t step = 0; step < 16; ++step)
+            {
+                const size_t slot_idx = (hslot + step) & slot_mask;
+                auto& dst = curr_draw_transforms[slot_idx];
+                if (dst.epoch != curr_motion_epoch || dst.key == key)
+                {
+                    dst.key = key;
+                    dst.epoch = curr_motion_epoch;
+                    dst.uv_row0 = curr_uv_row0;
+                    dst.uv_row1 = curr_uv_row1;
+                    dst.w_row = curr_w_row;
+                    dst.world_pos = world_pos;
+                    dst.has_world_pos = has_mv;
+                    dst.has_mv = has_mv && need_extra;
+                    if (dst.has_mv)
+                    {
+                        auto& extra = curr_draw_extra[slot_idx];
+                        extra.model_view = model_view[0];
+                        extra.composite = composite_matrix;
+                    }
+                    break;
+                }
+            }
+            // Resolve previous frame UV projection.
+            if (camera_continuous && prev_motion_epoch)
+            {
+                const SavedDrawMotion* prev_entry = nullptr;
+                size_t prev_slot_idx = 0;
+                for (size_t step = 0; step < 16; ++step)
+                {
+                    const size_t slot_idx = (hslot + step) & slot_mask;
+                    const auto& cand = prev_draw_transforms[slot_idx];
+                    if (cand.epoch != prev_motion_epoch) break;
+                    if (cand.key == key)
+                    {
+                        prev_entry = &cand;
+                        prev_slot_idx = slot_idx;
+                        break;
+                    }
+                }
+                if (prev_entry)
+                {
+                    bool ok = true;
+                    if (has_mv && prev_entry->has_world_pos)
+                    {
+                        const float dx = world_pos[0] - prev_entry->world_pos[0];
+                        const float dy = world_pos[1] - prev_entry->world_pos[1];
+                        const float dz = world_pos[2] - prev_entry->world_pos[2];
+                        const float dist_sq = dx * dx + dy * dy + dz * dz;
+                        const float limit_sq = is_car ? 225.f : (!draw_depth.enable_depth_write ? 225.f : occ == 0 ? 25.f : 0.04f);
+                        ok = dist_sq < limit_sq;
+                    }
+                    if (ok)
+                    {
+                        constants.prev_uv_row0 = prev_entry->uv_row0;
+                        constants.prev_uv_row1 = prev_entry->uv_row1;
+                        constants.prev_w_row = prev_entry->w_row;
+                        if (prev_entry->has_mv)
+                        {
+                            const auto& prev_extra = prev_draw_extra[prev_slot_idx];
+                            interp_has_prev_mv = true;
+                            interp_prev_mv = prev_extra.model_view;
+                            interp_prev_comp = prev_extra.composite;
+                            if (indexed_motion_mesh.rotating_wheel() && has_mv && previous_camera.valid)
+                            {
+                                // Remove the wheel's axle spin from screen-space velocity so upscalers,
+                                // frame generation, and temporal AO/SSGI follow the wheel silhouette instead
+                                // of a large rotational chord pointing onto the road or bumper.
+                                const auto mul_dir = [](const std::array<float, 3>& d, const std::array<float, 16>& m) -> std::array<float, 3>
+                                {
+                                    return {
+                                        d[0] * m[0] + d[1] * m[4] + d[2] * m[8],
+                                        d[0] * m[1] + d[1] * m[5] + d[2] * m[9],
+                                        d[0] * m[2] + d[1] * m[6] + d[2] * m[10]
+                                    };
+                                };
+                                const auto& pmv = prev_extra.model_view;
+                                const std::array<float, 3> c1_curr{model_view[0][1], model_view[0][5], model_view[0][9]};
+                                const std::array<float, 3> c1_prev{pmv[1], pmv[5], pmv[9]};
+                                const std::array<float, 3> c2_prev{pmv[2], pmv[6], pmv[10]};
+                                const float len1 = std::sqrt(c1_prev[0] * c1_prev[0] + c1_prev[1] * c1_prev[1] + c1_prev[2] * c1_prev[2]);
+                                const float len2 = std::sqrt(c2_prev[0] * c2_prev[0] + c2_prev[1] * c2_prev[1] + c2_prev[2] * c2_prev[2]);
+                                if (len1 > 1e-5f && len2 > 1e-5f)
+                                {
+                                    const auto y_prev = mul_dir(mul_dir(c1_curr, current_inv_view), previous_camera.view);
+                                    const float a = (y_prev[0] * c1_prev[0] + y_prev[1] * c1_prev[1] + y_prev[2] * c1_prev[2]) / len1;
+                                    const float b = (y_prev[0] * c2_prev[0] + y_prev[1] * c2_prev[1] + y_prev[2] * c2_prev[2]) / len2;
+                                    const float ab = std::hypot(a, b);
+                                    if (ab > 1e-4f)
+                                    {
+                                        const float cs = a / ab;
+                                        const float sn = b / ab;
+                                        auto rot_cols = [cs, sn](std::array<float, 4>& r)
+                                        {
+                                            const float r1 = r[1], r2 = r[2];
+                                            r[1] = cs * r1 + sn * r2;
+                                            r[2] = -sn * r1 + cs * r2;
+                                        };
+                                        rot_cols(constants.prev_uv_row0);
+                                        rot_cols(constants.prev_uv_row1);
+                                        rot_cols(constants.prev_w_row);
+                                    }
+                                }
+                            }
+                            if (interp_recording_active() && !interp.current->has_moving_3d)
+                            {
+                                for (size_t k = 0; k < 16; ++k)
+                                {
+                                    if (std::fabs(model_view[0][k] - prev_extra.model_view[k]) > 1e-5f)
+                                    {
+                                        interp.current->has_moving_3d = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        resolved = true;
+                    }
+                }
+                if (!resolved && is_car && has_mv && previous_vp980_valid &&
+                    curr_car_worlds[indexed_motion_mesh.owner].valid && prev_car_worlds[indexed_motion_mesh.owner].valid)
+                {
+                    using namespace DirectX;
+                    XMFLOAT4X4 mv_t(model_view[0].data()), inv_v(current_inv_view.data());
+                    XMFLOAT4X4 cw(curr_car_worlds[indexed_motion_mesh.owner].world.data());
+                    XMFLOAT4X4 pw(prev_car_worlds[indexed_motion_mesh.owner].world.data());
+                    XMFLOAT4X4 pvp(previous_vp980.data());
+                    const auto prev_comp_m = XMMatrixTranspose(XMLoadFloat4x4(&mv_t)) * XMLoadFloat4x4(&inv_v) *
+                        XMMatrixInverse(nullptr, XMLoadFloat4x4(&cw)) * XMLoadFloat4x4(&pw) * XMLoadFloat4x4(&pvp);
+                    if (!XMMatrixIsNaN(prev_comp_m) && !XMMatrixIsInfinite(prev_comp_m))
+                    {
+                        XMFLOAT4X4 pc_t;
+                        XMStoreFloat4x4(&pc_t, XMMatrixTranspose(prev_comp_m));
+                        std::array<float, 16> prev_comp_t{};
+                        std::memcpy(prev_comp_t.data(), &pc_t, sizeof(pc_t));
+                        uv_rows_from_comp(prev_comp_t, previous_viewport_offset, previous_size_scale, previous_raster_origin,
+                                          constants.prev_uv_row0, constants.prev_uv_row1, constants.prev_w_row);
+                        interp_prev_comp = prev_comp_t;
+                        resolved = true;
+                    }
+                }
+                if (!resolved && !is_car && static_prev_clip_valid)
+                {
                     std::array<float, 16> prev_comp_t{};
-                    std::memcpy(prev_comp_t.data(), &pc_t, sizeof(pc_t));
+                    for (unsigned r = 0; r < 4; ++r)
+                        for (unsigned c = 0; c < 4; ++c)
+                            prev_comp_t[r * 4 + c] =
+                                static_prev_clip[0 * 4 + r] * composite_matrix[0 * 4 + c] +
+                                static_prev_clip[1 * 4 + r] * composite_matrix[1 * 4 + c] +
+                                static_prev_clip[2 * 4 + r] * composite_matrix[2 * 4 + c] +
+                                static_prev_clip[3 * 4 + r] * composite_matrix[3 * 4 + c];
                     uv_rows_from_comp(prev_comp_t, previous_viewport_offset, previous_size_scale, previous_raster_origin,
                                       constants.prev_uv_row0, constants.prev_uv_row1, constants.prev_w_row);
+                    interp_is_static_world = true;
                     interp_prev_comp = prev_comp_t;
                     resolved = true;
                 }
-            }
-            if (!resolved && !is_car && static_prev_clip_valid)
-            {
-                std::array<float, 16> prev_comp_t{};
-                for (unsigned r = 0; r < 4; ++r)
-                    for (unsigned c = 0; c < 4; ++c)
-                        prev_comp_t[r * 4 + c] =
-                            static_prev_clip[0 * 4 + r] * composite_matrix[0 * 4 + c] +
-                            static_prev_clip[1 * 4 + r] * composite_matrix[1 * 4 + c] +
-                            static_prev_clip[2 * 4 + r] * composite_matrix[2 * 4 + c] +
-                            static_prev_clip[3 * 4 + r] * composite_matrix[3 * 4 + c];
-                uv_rows_from_comp(prev_comp_t, previous_viewport_offset, previous_size_scale, previous_raster_origin,
-                                  constants.prev_uv_row0, constants.prev_uv_row1, constants.prev_w_row);
-                interp_is_static_world = true;
-                interp_prev_comp = prev_comp_t;
-                resolved = true;
             }
         }
         if (resolved)
@@ -3390,12 +3452,23 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const bool same_bindings = reuse && shared_pass && !rebind && !blend_changed && !sampler_change && !new_bounds && !new_scissor;
         const bool same_state = same_bindings && !vertex_changed && !fragment_changed;
         const auto index_buffer = static_ib_draw ? static_ib : indexed_strip ? strip_index_buffer : polygon_indices;
+        const bool can_cull_batch = shared_pass && uses_draw_table && !check_geometry && !replay_group &&
+            !blend.enable_blend && draw_depth.enable_depth_test && draw_depth.enable_depth_write &&
+            !count_visibility && !(resolved_pipeline_key[4] & (1u << 16)) && !linear_w_course_bias &&
+            !vs_const_depth_bias && !showroom_floor_pass;
+        const uint32_t batch_bucket = (resolved_pipeline_key[4] & 4u) ? (resolved_pipeline_key[4] & 3u) : 3u;
+        auto key_no_cull = resolved_pipeline_key;
+        key_no_cull[4] &= ~7u;
+        const bool joins_cull_batch = cull_batch_active && can_cull_batch &&
+            cull_batch_is_table == table && cull_batch_indexed == indexed &&
+            key_no_cull == cull_batch_key && reuse && !blend_changed && !sampler_change &&
+            !new_bounds && !new_scissor && (!indexed || mesh_index_binding == index_buffer);
         if (profile_end_ms && same_bindings && !same_state && argument_count != group_start &&
             group_indexed == indexed && (!indexed || mesh_index_binding == index_buffer))
             ++profile_uniform_group_breaks;
-        if (shared_pass && (!same_state || group_indexed != indexed || (indexed && mesh_index_binding != index_buffer)))
+        if (shared_pass && !joins_cull_batch && (cull_batch_active || !same_state || group_indexed != indexed || (indexed && mesh_index_binding != index_buffer)))
         {
-            if (profile_end_ms && argument_count != group_start)
+            if (profile_end_ms && (argument_count != group_start || cull_batch_active))
             {
                 const bool index_change = group_indexed != indexed || (indexed && mesh_index_binding != index_buffer);
                 const unsigned changes = unsigned(!reuse) | (unsigned(rebind) << 1) | (unsigned(sampler_change) << 2) |
@@ -3451,6 +3524,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
             flush_mesh_group();
         }
+        const bool rebind_now = !joins_cull_batch && (!shared_pass || mesh_pipeline != pipeline);
         uint32_t draw_instance = slot;
         if (uses_draw_table)
         {
@@ -3683,7 +3757,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
             }
         }
         else if (shared_pass) mesh_draw_table_mode = 0;
-        if (rebind) SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (rebind_now) SDL_BindGPUGraphicsPipeline(pass, pipeline);
         if (blend_changed)
         {
             SDL_SetGPUBlendConstants(pass, {blend_constant_alpha, blend_constant_alpha, blend_constant_alpha, blend_constant_alpha});
@@ -3719,12 +3793,12 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 else SDL_PushGPUFragmentUniformData(cmd, 1, &constants, Uint32(vertex_bytes));
                 if (shared_pass) mesh_lighting_constants_current = true;
             }
-            else if (profile_end_ms && track_lighting && rebind) ++profile_lighting_uniform_reuses;
-            if (profile_end_ms && shared_pass && rebind && !vertex_changed) ++profile_vertex_uniform_reuses;
+            else if (profile_end_ms && track_lighting && rebind_now) ++profile_lighting_uniform_reuses;
+            if (profile_end_ms && shared_pass && rebind_now && !vertex_changed) ++profile_vertex_uniform_reuses;
         }
-        if (profile_end_ms && shared_pass && rebind && !material.diffuse && !sampler_change) ++profile_sampler_binding_reuses;
+        if (profile_end_ms && shared_pass && rebind_now && !material.diffuse && !sampler_change) ++profile_sampler_binding_reuses;
         if (!reuse || !shared_pass) SDL_BindGPUVertexBuffers(pass, 0, &binding, 1);
-        if (shared_pass)
+        if (shared_pass && !joins_cull_batch)
         {
             mesh_pipeline = pipeline;
             mesh_pipeline_key = resolved_pipeline_key;
@@ -3752,12 +3826,41 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         const auto start_index = (static_expanded_entry && static_expanded_entry->indexed) ? static_expanded_entry->ib_first_index : static_ib_draw ? direct->static_ib_first : indexed_strip ? strip_first_index : primitive == 8 ? 0u : fan_index_offset;
         if (shared_pass)
         {
-            const auto append = [&](const auto& args) {
-                std::memcpy(&draw_arguments[argument_count], &args, sizeof(args));
-                argument_count += sizeof(args) / sizeof(uint32_t);
-            };
-            if (indexed) append(SDL_GPUIndexedIndirectDrawCommand{uint32_t(count), 1, start_index, Sint32(first_vertex), draw_instance});
-            else append(SDL_GPUIndirectDrawCommand{uint32_t(count), 1, first_vertex, draw_instance});
+            if (joins_cull_batch || (can_cull_batch && argument_count == group_start))
+            {
+                if (!cull_batch_active)
+                {
+                    cull_batch_active = true;
+                    cull_batch_indexed = indexed;
+                    cull_batch_is_table = table;
+                    cull_batch_key = key_no_cull;
+                    cull_batch_pipelines = {};
+                }
+                cull_batch_pipelines[batch_bucket] = pipeline;
+                auto& dst_vec = cull_batch_cmds[batch_bucket];
+                const size_t pos = dst_vec.size();
+                if (indexed)
+                {
+                    const SDL_GPUIndexedIndirectDrawCommand cmd_args{uint32_t(count), 1, start_index, Sint32(first_vertex), draw_instance};
+                    dst_vec.resize(pos + indexed_words);
+                    std::memcpy(dst_vec.data() + pos, &cmd_args, sizeof(cmd_args));
+                }
+                else
+                {
+                    const SDL_GPUIndirectDrawCommand cmd_args{uint32_t(count), 1, first_vertex, draw_instance};
+                    dst_vec.resize(pos + plain_words);
+                    std::memcpy(dst_vec.data() + pos, &cmd_args, sizeof(cmd_args));
+                }
+            }
+            else
+            {
+                const auto append = [&](const auto& args) {
+                    std::memcpy(&draw_arguments[argument_count], &args, sizeof(args));
+                    argument_count += sizeof(args) / sizeof(uint32_t);
+                };
+                if (indexed) append(SDL_GPUIndexedIndirectDrawCommand{uint32_t(count), 1, start_index, Sint32(first_vertex), draw_instance});
+                else append(SDL_GPUIndirectDrawCommand{uint32_t(count), 1, first_vertex, draw_instance});
+            }
         }
         else if (replay_group && indirect)
         {

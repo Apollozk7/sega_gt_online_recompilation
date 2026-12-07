@@ -796,21 +796,25 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
             }
         }
         upload_static_buffer(static_ib, static_ib_cursor * 2, rebased.data(), ib_words * 2);
-        entry.rt_positions.resize(upload_verts);
-        for (uint32_t i = 0; i < upload_verts; ++i)
-            entry.rt_positions[i] = converted[i].position;
+        entry.rt_positions.clear();
         entry.rt_indices.clear();
-        if (count >= 3)
+        if (use_rtgi)
         {
-            entry.rt_indices.reserve((count - 2u) * 3u);
-            for (unsigned t = 0; t + 2u < count; ++t)
+            entry.rt_positions.resize(upload_verts);
+            for (uint32_t i = 0; i < upload_verts; ++i)
+                entry.rt_positions[i] = converted[i].position;
+            if (count >= 3)
             {
-                uint32_t i0 = rebased[t], i1 = rebased[t + 1u], i2 = rebased[t + 2u];
-                if (t & 1u) std::swap(i0, i1);
-                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-                entry.rt_indices.push_back(i0);
-                entry.rt_indices.push_back(i1);
-                entry.rt_indices.push_back(i2);
+                entry.rt_indices.reserve((count - 2u) * 3u);
+                for (unsigned t = 0; t + 2u < count; ++t)
+                {
+                    uint32_t i0 = rebased[t], i1 = rebased[t + 1u], i2 = rebased[t + 2u];
+                    if (t & 1u) std::swap(i0, i1);
+                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                    entry.rt_indices.push_back(i0);
+                    entry.rt_indices.push_back(i1);
+                    entry.rt_indices.push_back(i2);
+                }
             }
         }
     }
@@ -834,20 +838,24 @@ bool XboxGraphics::try_static_packed_draw(Cpu& cpu, uint32_t source, unsigned co
             }
         }
         upload_static_buffer(static_packed_vb, vb_first * sizeof(StaticVertex), converted.data(), count * sizeof(StaticVertex));
-        entry.rt_positions.resize(count);
-        for (unsigned i = 0; i < count; ++i)
-            entry.rt_positions[i] = converted[i].position;
+        entry.rt_positions.clear();
         entry.rt_indices.clear();
-        if (count >= 3)
+        if (use_rtgi)
         {
-            entry.rt_indices.reserve((count - 2u) * 3u);
-            for (unsigned t = 0; t + 2u < count; ++t)
+            entry.rt_positions.resize(count);
+            for (unsigned i = 0; i < count; ++i)
+                entry.rt_positions[i] = converted[i].position;
+            if (count >= 3)
             {
-                uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
-                if (t & 1u) std::swap(i0, i1);
-                entry.rt_indices.push_back(i0);
-                entry.rt_indices.push_back(i1);
-                entry.rt_indices.push_back(i2);
+                entry.rt_indices.reserve((count - 2u) * 3u);
+                for (unsigned t = 0; t + 2u < count; ++t)
+                {
+                    uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
+                    if (t & 1u) std::swap(i0, i1);
+                    entry.rt_indices.push_back(i0);
+                    entry.rt_indices.push_back(i1);
+                    entry.rt_indices.push_back(i2);
+                }
             }
         }
     }
@@ -1063,20 +1071,24 @@ bool XboxGraphics::try_static_array_draw(Cpu& cpu, uint32_t start, unsigned coun
     }
     upload_static_buffer(static_packed_vb, vb_first * sizeof(StaticVertex), converted.data(), count * sizeof(StaticVertex));
     static_packed_cursor += count;
-    entry.rt_positions.resize(count);
-    for (unsigned i = 0; i < count; ++i)
-        entry.rt_positions[i] = converted[i].position;
+    entry.rt_positions.clear();
     entry.rt_indices.clear();
-    if (count >= 3)
+    if (use_rtgi)
     {
-        entry.rt_indices.reserve((count - 2u) * 3u);
-        for (unsigned t = 0; t + 2u < count; ++t)
+        entry.rt_positions.resize(count);
+        for (unsigned i = 0; i < count; ++i)
+            entry.rt_positions[i] = converted[i].position;
+        if (count >= 3)
         {
-            uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
-            if (t & 1u) std::swap(i0, i1);
-            entry.rt_indices.push_back(i0);
-            entry.rt_indices.push_back(i1);
-            entry.rt_indices.push_back(i2);
+            entry.rt_indices.reserve((count - 2u) * 3u);
+            for (unsigned t = 0; t + 2u < count; ++t)
+            {
+                uint32_t i0 = t, i1 = t + 1u, i2 = t + 2u;
+                if (t & 1u) std::swap(i0, i1);
+                entry.rt_indices.push_back(i0);
+                entry.rt_indices.push_back(i1);
+                entry.rt_indices.push_back(i2);
+            }
         }
     }
 

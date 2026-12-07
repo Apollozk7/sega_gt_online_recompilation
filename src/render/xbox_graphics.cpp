@@ -138,6 +138,7 @@ XboxGraphics::XboxGraphics(SDL_Renderer* host)
     active_speedometer_mph.store(sgt::host::renderer_speedometer_mph(host), std::memory_order_relaxed);
     const auto settings = SDL_GetRendererProperties(host);
     high_quality_fonts = SDL_GetBooleanProperty(settings, "sgt.high_quality_fonts", true);
+    use_factory_paints = sgt::host::renderer_factory_paints(host);
     use_hd_textures = sgt::host::renderer_hd_textures(host);
     if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
         use_hd_textures = env_hd[0] != '0';
@@ -720,6 +721,7 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
                                              sgt::host::renderer_qol(f.renderer, "ps5_controller_prompts");
             f.road_paint = sgt::host::renderer_qol(f.renderer, "grounded_road_markings");
             f.pbr = sgt::host::renderer_pbr(f.renderer);
+            f.graphics.use_factory_paints = sgt::host::renderer_factory_paints(f.renderer);
             {
                 bool hd_on = sgt::host::renderer_hd_textures(f.renderer);
                 if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)
@@ -1131,6 +1133,11 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
         rtgi_frame = 0;
         rtgi_history_valid = false;
     }
+    else if (!prev_use_rtgi)
+    {
+        ++static_cache_generation;
+    }
+    prev_use_rtgi = use_rtgi;
     if (!use_ssr)
     {
         ssr_frame = 0;
@@ -1188,6 +1195,8 @@ void XboxGraphics::present(Cpu& cpu, uint32_t address, std::ostream& log)
     previous_vp980_valid = current_vp980_valid;
     current_vp980_valid = static_prev_clip_valid = false;
     std::swap(prev_draw_transforms, curr_draw_transforms);
+    std::swap(prev_draw_extra, curr_draw_extra);
+    cached_static_motion_epoch = 0;
     prev_motion_epoch = curr_motion_epoch;
     ++curr_motion_epoch;
     prev_car_worlds = curr_car_worlds;

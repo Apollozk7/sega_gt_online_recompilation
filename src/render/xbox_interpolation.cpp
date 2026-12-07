@@ -1167,6 +1167,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
                                     sgt::host::renderer_qol(g.renderer, "ps5_controller_prompts");
             g.use_road_paint = sgt::host::renderer_qol(g.renderer, "grounded_road_markings");
             g.use_pbr = sgt::host::renderer_pbr(g.renderer);
+            g.use_factory_paints = sgt::host::renderer_factory_paints(g.renderer);
             {
                 bool hd_on = sgt::host::renderer_hd_textures(g.renderer);
                 if (const char* env_hd = SDL_getenv("SGT_HD_TEXTURES"); env_hd && *env_hd)

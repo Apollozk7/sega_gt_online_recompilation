@@ -578,6 +578,10 @@ void XboxGraphics::sample_scene_camera(Cpu& cpu, bool race)
     camera.width = surface_clip.w;
     camera.height = surface_clip.h;
     camera.view_det = matrix_det3(camera.view);
+    for (unsigned r = 0; r < 4; ++r)
+        for (unsigned c = 0; c < 4; ++c)
+            current_view_t[r * 4 + c] = camera.view[c * 4 + r];
+    cached_static_motion_epoch = 0;
     camera.valid = true;
     // Sample authoritative per-stage lighting from guest RAM and push to GPU StageIbl buffer.
     stage_lighting = read_xbox_stage_lighting(cpu, &camera.view);
