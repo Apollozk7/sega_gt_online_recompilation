@@ -1,6 +1,7 @@
 #include "render/xbox_graphics.h"
 #include "audio/xbox_audio.h"
 #include "qol/photo_mode.h"
+#include "qol/factory_paints.h"
 #include "qol/xbox_qol.h"
 #include "xbox/runtime.h"
 #include "render/controller_icons.h"
@@ -1225,7 +1226,7 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
         const std::string_view caption = g.draw_unused_catalog_name ? "Unreleased & unfinished" :
                                          !g.backup_hint.empty() ? std::string_view(g.backup_hint) :
                                          std::string_view(qol_ov.hint);
-        if (ov_alpha > 2 && (!caption.empty() || !qol_ov.garage_bar.empty() || qol_ov.comparison.visible || qol_ov.parts_preview.visible))
+        if (ov_alpha > 2 && (!caption.empty() || !qol_ov.garage_bar.empty() || qol_ov.comparison.visible || qol_ov.parts_preview.visible || qol_ov.shop_paint.visible))
         {
             SDL_Rect safe{};
             SDL_GetRenderSafeArea(g.renderer, &safe);
@@ -1329,6 +1330,10 @@ void XboxGraphics::present_interp_display(bool blank, std::ostream& log)
             if (qol_ov.parts_preview.visible)
             {
                 draw_parts_shop_overlay(g.renderer, qol_ov, ov_alpha);
+            }
+            if (qol_ov.shop_paint.visible)
+            {
+                sgt::host::draw_shop_paint_overlay(g.renderer, qol_ov, ov_alpha);
             }
         }
         if (g.paint_studio)

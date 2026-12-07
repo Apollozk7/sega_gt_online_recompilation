@@ -230,14 +230,40 @@ void PaintStudio::update_shop_suppression(uint64_t now_ms)
     }
 }
 
-void PaintStudio::update_race_player_car(bool matches_garage_car, uint16_t slot, uint16_t model)
+void PaintStudio::set_race_slot_car(uint32_t race_slot, bool is_garage_car, uint16_t garage_slot, uint16_t model)
+{
+    if (race_slot >= race_slots_.size())
+    {
+        return;
+    }
+    std::lock_guard guard(lock_);
+    auto& binding = race_slots_[race_slot];
+    const bool next_active = is_garage_car && model < 175u;
+    const uint16_t next_slot = next_active ? garage_slot : 0u;
+    const uint16_t next_model = next_active ? model : 0xffffu;
+    if (binding.active != next_active || binding.garage_slot != next_slot || binding.model != next_model)
+    {
+        binding.active = next_active;
+        binding.garage_slot = next_slot;
+        binding.model = next_model;
+        refresh_resolved_cache_locked();
+    }
+}
+
+void PaintStudio::clear_race_slots()
 {
     std::lock_guard guard(lock_);
-    if (race_matches_garage_ != matches_garage_car || race_slot_ != slot || race_model_ != model)
+    bool changed = false;
+    for (auto& binding : race_slots_)
     {
-        race_matches_garage_ = matches_garage_car;
-        race_slot_ = slot;
-        race_model_ = model;
+        if (binding.active)
+        {
+            binding = {};
+            changed = true;
+        }
+    }
+    if (changed)
+    {
         refresh_resolved_cache_locked();
     }
 }
@@ -345,7 +371,7 @@ ResolvedPaint PaintStudio::resolve_from_paint(const CustomPaint& p)
 void PaintStudio::refresh_resolved_cache_locked()
 {
     cached_garage_paint_ = {};
-    cached_race_paint_ = {};
+    cached_race_paints_.fill({});
     if (!enabled_.load(std::memory_order_acquire))
     {
         return;
@@ -362,30 +388,33 @@ void PaintStudio::refresh_resolved_cache_locked()
             cached_garage_paint_ = resolve_from_paint(it->second);
         }
     }
-    if (race_matches_garage_ && race_model_ < 175u)
+    for (size_t i = 0; i < race_slots_.size(); ++i)
     {
-        const auto it = saved_paints_.find({race_slot_, race_model_});
-        if (it != saved_paints_.end())
+        const auto& b = race_slots_[i];
+        if (b.active && b.model < 175u)
         {
-            cached_race_paint_ = resolve_from_paint(it->second);
+            const auto it = saved_paints_.find({b.garage_slot, b.model});
+            if (it != saved_paints_.end())
+            {
+                cached_race_paints_[i] = resolve_from_paint(it->second);
+            }
         }
     }
 }
 
-ResolvedPaint PaintStudio::resolve_paint_for_draw(uint32_t scene_id, uint32_t car_owner) const
+ResolvedPaint PaintStudio::resolve_paint_for_draw(uint32_t scene_id, uint32_t car_owner, uint32_t race_model_id) const
 {
     if (!enabled_.load(std::memory_order_acquire))
-    {
-        return {};
-    }
-    // Only ever apply custom paint to the player's car (owner 0).
-    if (car_owner != 0u)
     {
         return {};
     }
     std::lock_guard guard(lock_);
     if (scene_id < 3u)
     {
+        if (car_owner != 0u)
+        {
+            return {};
+        }
         const uint64_t now = SDL_GetTicks();
         if (shop_suppress_ms_ != 0 && now >= shop_suppress_ms_ && (now - shop_suppress_ms_) <= k_shop_window_ms)
         {
@@ -393,7 +422,16 @@ ResolvedPaint PaintStudio::resolve_paint_for_draw(uint32_t scene_id, uint32_t ca
         }
         return cached_garage_paint_;
     }
-    return cached_race_paint_;
+    if (car_owner >= race_slots_.size())
+    {
+        return {};
+    }
+    const auto& b = race_slots_[car_owner];
+    if (!b.active || (race_model_id < 175u && uint32_t(b.model) != race_model_id))
+    {
+        return {};
+    }
+    return cached_race_paints_[car_owner];
 }
 
 void PaintStudio::load_locked()

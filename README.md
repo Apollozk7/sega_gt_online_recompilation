@@ -92,6 +92,7 @@ Standalone native **Windows & Linux** recompilation of **Sega GT Online** (Origi
 | Feature | Details |
 | :--- | :--- |
 | **PBR & lighting** | Clear-coat metallic car paint, inferred PBR materials, per-pixel track lighting, dynamic headlights, and live environment IBL |
+| **OEM Factory Car Paints** | All 813 paint slots across 175 cars upgraded to authentic manufacturer colors with per-paint PBR finishes (Solid Gloss, Classic Enamel, Metallic, Pearlescent, Deep Metallic, Polished Alloy, Race Gloss) and live Car Shop color name & finish labels beside the swatch (`Graphics → OEM car paints`) |
 | **AO & GI** | CORTAO ambient occlusion with one diffuse indirect bounce (SSGI), plus experimental DXR 1.1 path-traced GI (WIP) |
 | **Shadows & SSR** | Cascaded sun shadows, dedicated player-car shadow map, headlight shadows, contact shadows, and screen-space reflections |
 | **Post-processing** | Volumetric sun shafts, 16-bit HDR + GT7 tone mapping, auto-exposure, bloom, radial wheel motion blur, optical circular bokeh DoF, and FidelityFX CAS |

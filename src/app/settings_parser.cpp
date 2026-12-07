@@ -58,6 +58,7 @@ constexpr BoolGraphicsKey graphics_bool_keys[]{
     {"graphics_upgrades", &GraphicsSettings::graphics_upgrades},
     {"frame_generation", &GraphicsSettings::frame_generation},
     {"pbr", &GraphicsSettings::pbr},
+    {"factory_paints", &GraphicsSettings::factory_paints},
     {"screen_space_lighting", &GraphicsSettings::screen_space_lighting},
     {"gtao", &GraphicsSettings::gtao},
     {"shadows", &GraphicsSettings::shadows},

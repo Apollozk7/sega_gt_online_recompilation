@@ -61,6 +61,18 @@ struct XboxQolPartsPreview
     int bar_count = 0;
 };
 
+struct XboxQolShopPaint
+{
+    bool visible = false;
+    std::string name;
+    std::string finish;
+    uint8_t r = 255;
+    uint8_t g = 255;
+    uint8_t b = 255;
+    uint8_t index = 0;
+    uint8_t count = 0;
+};
+
 struct XboxQolOverlay
 {
     float ui_alpha = 1.f;
@@ -69,6 +81,7 @@ struct XboxQolOverlay
     bool garage_favourite = false;
     XboxQolComparison comparison;
     XboxQolPartsPreview parts_preview;
+    XboxQolShopPaint shop_paint;
 };
 
 void draw_parts_shop_overlay(SDL_Renderer* renderer, const XboxQolOverlay& ov, uint8_t ov_alpha);
@@ -201,6 +214,7 @@ private:
         bool is_mt = false;
         bool light_tuned = false;
         bool is_garage = false;
+        uint16_t garage_slot = 0;
         std::array<uint8_t, 0x284> garage_data{};
     };
 
@@ -226,6 +240,7 @@ private:
 
     // Showroom inspection / turntable state.
     uint64_t showroom_active_ms = 0;
+    uint64_t shop_paint_ms = 0;
     uint64_t showroom_controls_ms = 0;
     uint64_t showroom_room_ms = 0;
     uint64_t sell_active_ms = 0;

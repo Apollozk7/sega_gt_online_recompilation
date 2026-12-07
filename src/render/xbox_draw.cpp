@@ -7,6 +7,7 @@
 #include "render/original_shadows.h"
 #include "render/road_markings.h"
 #include "render/ui_text.h"
+#include "qol/factory_paints.h"
 #include "qol/xbox_qol.h"
 #include "xbox/memory.h"
 #include "xbox/runtime.h"
@@ -1317,12 +1318,27 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                 }
                 if (inferred.confidence) reviewed_texture = response.inputs.texture;
                 constants.pbr = {p.roughness, p.metallic, p.clear_coat, p.clear_coat_roughness};
-                if (paint_studio && indexed_car && p.surface == sgt::host::PbrSurface::Paint)
+                if (indexed_car && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX &&
+                    p.surface == sgt::host::PbrSurface::Paint)
                 {
-                    const auto cp = paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), indexed_mesh.owner);
-                    if (cp.active)
+                    bool applied_custom = false;
+                    if (paint_studio)
                     {
-                        constants.pbr = {cp.roughness, cp.metallic, cp.clear_coat, cp.clear_coat_roughness};
+                        const uint32_t race_model_id = (scene_id >= 3u && indexed_mesh.owner < 16u) ? cpu.rd32(0x523338u + indexed_mesh.owner * 4u) : 0xffffu;
+                        const auto cp = paint_studio->resolve_paint_for_draw(scene_id, indexed_mesh.owner, race_model_id);
+                        if (cp.active)
+                        {
+                            constants.pbr = {cp.roughness, cp.metallic, cp.clear_coat, cp.clear_coat_roughness};
+                            applied_custom = true;
+                        }
+                    }
+                    if (!applied_custom && (!renderer || sgt::host::renderer_factory_paints(renderer)))
+                    {
+                        const auto fp = sgt::host::resolve_factory_paint_pbr(cpu, scene_id, indexed_mesh.owner, indexed_mesh.model);
+                        if (fp.valid)
+                        {
+                            constants.pbr = {fp.roughness, fp.metallic, fp.clear_coat, fp.clear_coat_roughness};
+                        }
                     }
                 }
                 // The Xbox showroom floor is alpha-blended over an upside-down planar mirror copy
@@ -4450,9 +4466,11 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
                     if (mat_ok)
                     {
                         bool used_custom_paint = false;
-                        if (paint_studio && indexed_car && (cpu.rd8(indexed_material + 0xe0u) & 1u) != 0u)
+                        if (paint_studio && indexed_car && !indexed_mesh.rotating_wheel() && indexed_mesh.corner == UINT32_MAX &&
+                            (cpu.rd8(indexed_material + 0xe0u) & 1u) != 0u)
                         {
-                            const auto cp = paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), indexed_mesh.owner);
+                            const uint32_t race_model_id = (scene_id >= 3u && indexed_mesh.owner < 16u) ? cpu.rd32(0x523338u + indexed_mesh.owner * 4u) : 0xffffu;
+                            const auto cp = paint_studio->resolve_paint_for_draw(scene_id, indexed_mesh.owner, race_model_id);
                             if (cp.active)
                             {
                                 alb_r = srgb_lin(cp.r);

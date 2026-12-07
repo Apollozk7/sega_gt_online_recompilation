@@ -1539,6 +1539,10 @@ public:
         deferred_motion_material = 0;
         deferred_motion_mesh = {};
     }
+    bool factory_paints_enabled() const
+    {
+        return !renderer || sgt::host::renderer_factory_paints(renderer);
+    }
     sgt::host::ResolvedPaint resolve_custom_car_paint(const Cpu& cpu, uint32_t material) const
     {
         if (!paint_studio || !paint_studio->enabled() || !material)
@@ -1565,7 +1569,9 @@ public:
         {
             return {};
         }
-        return paint_studio->resolve_paint_for_draw(cpu.rd32(0x51fc60u), mesh.owner);
+        const uint32_t scene_id = cpu.rd32(0x51fc60u);
+        const uint32_t race_model_id = (scene_id >= 3u && mesh.owner < 16u) ? cpu.rd32(0x523338u + mesh.owner * 4u) : 0xffffu;
+        return paint_studio->resolve_paint_for_draw(scene_id, mesh.owner, race_model_id);
     }
     uint32_t read_completion(Cpu& cpu, std::ostream& log);
     void retire_visibility(Cpu&, std::ostream&, bool wait);

@@ -154,6 +154,7 @@ const Presentation presentation[]{
     {"graphics", "graphics_upgrades", graphics_section, L"Enhanced graphics", "Master switch for visual upgrades (Ctrl+G in game)"},
     {"graphics", "mirror_resolution_multiplier", graphics_section, L"Mirror resolution", nullptr},
     {"graphics", "pbr", graphics_section, L"Materials & lighting", "PBR car paint, track lighting and headlights"},
+    {"graphics", "factory_paints", graphics_section, L"OEM car paints", "Real manufacturer car colors, per-paint PBR finishes and Car Shop paint names"},
     {"graphics", "hd_textures", graphics_section, L"HD textures", "High-resolution PBR texture pack with normal, roughness and metalness maps"},
     {"graphics", "shadows", graphics_section, L"Shadows", "Cascaded, player car, headlight & screen-space shadows"},
     {"graphics", "screen_space_lighting", graphics_section, L"Screen Space Lighting", "Ambient occlusion and indirect diffuse light bounce"},

@@ -113,6 +113,7 @@ add_executable(sega_gt_online
     src/qol/parts_dyno_overlay.cpp
     src/qol/unused_cars_shop.cpp
     src/qol/photo_mode.cpp
+    src/qol/factory_paints.cpp
     src/qol/paint_studio.cpp
     src/qol/greek_localization.cpp
 )

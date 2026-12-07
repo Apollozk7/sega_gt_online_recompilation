@@ -166,6 +166,7 @@ bool apply_effect_switches(SDL_Renderer* renderer, const GraphicsSettings& setti
            SDL_SetBooleanProperty(props, "sgt.dynamic_reflections", settings.dynamic_reflections) &&
            SDL_SetBooleanProperty(props, "sgt.auto_exposure", settings.auto_exposure) &&
            SDL_SetBooleanProperty(props, "sgt.pbr", settings.pbr) &&
+           SDL_SetBooleanProperty(props, "sgt.factory_paints", settings.factory_paints) &&
            SDL_SetBooleanProperty(props, "sgt.gtao", settings.gtao) &&
            SDL_SetBooleanProperty(props, "sgt.ssr", settings.ssr) &&
            SDL_SetBooleanProperty(props, "sgt.ssgi", settings.ssgi) &&
@@ -306,12 +307,12 @@ void apply_graphics_shortcut(SDL_Renderer* renderer)
 bool effect_switches_changed(const GraphicsSettings& a, const GraphicsSettings& b)
 {
     return std::tie(a.fxaa, a.anisotropic_filtering, a.gran_turismo_7_tonemapping, a.motion_blur,
-                    a.depth_of_field, a.hd_textures, a.pbr, a.gtao, a.shadows, a.ssr,
+                    a.depth_of_field, a.hd_textures, a.pbr, a.factory_paints, a.gtao, a.shadows, a.ssr,
                     a.track_lighting, a.headlight_illumination, a.dynamic_reflections,
                     a.auto_exposure, a.fidelityfx_cas, a.ssgi, a.path_traced_gi, a.bloom,
                     a.volumetric_lighting) !=
            std::tie(b.fxaa, b.anisotropic_filtering, b.gran_turismo_7_tonemapping, b.motion_blur,
-                    b.depth_of_field, b.hd_textures, b.pbr, b.gtao, b.shadows, b.ssr,
+                    b.depth_of_field, b.hd_textures, b.pbr, b.factory_paints, b.gtao, b.shadows, b.ssr,
                     b.track_lighting, b.headlight_illumination, b.dynamic_reflections,
                     b.auto_exposure, b.fidelityfx_cas, b.ssgi, b.path_traced_gi, b.bloom,
                     b.volumetric_lighting);
@@ -735,6 +736,11 @@ bool renderer_hd_textures(SDL_Renderer* r)
 bool renderer_pbr(SDL_Renderer* r)
 {
     return read_upgraded_bool(r, "sgt.pbr", false);
+}
+
+bool renderer_factory_paints(SDL_Renderer* r)
+{
+    return read_upgraded_bool(r, "sgt.factory_paints", true);
 }
 
 bool renderer_gtao(SDL_Renderer* r)

@@ -1,4 +1,5 @@
 #include "qol/xbox_qol.h"
+#include "qol/factory_paints.h"
 #include "qol/paint_studio.h"
 #include "input/game_input.h"
 #include "app/graphics_settings.h"
@@ -511,6 +512,13 @@ void XboxQol::refresh_overlay_locked(uint64_t now)
         overlay.parts_preview.visible = false;
     }
 
+    const bool in_shop_paint = shop_paint_ms && (now - shop_paint_ms <= 200u);
+    const bool enhanced_paints = !renderer || host::renderer_factory_paints(renderer);
+    if (!in_shop_paint || !enhanced_paints || overlay.ui_alpha <= 0.01f || (paint_studio && paint_studio->is_open()))
+    {
+        overlay.shop_paint.visible = false;
+    }
+
     if (!in_change_car && !in_sell)
     {
         overlay.garage_bar.clear();
@@ -654,22 +662,6 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
             {
                 const uint32_t cur = c.rd32(0x4e4328u);
                 c.wr32(0x4e4328u, cur >= debit ? (cur - debit) : 0u);
-            }
-            if (c.rd32(0x51fc60u) >= 3u)
-            {
-                const uint16_t count = c.rd16(0x4e4488u);
-                const uint16_t slot = c.rd16(0x4e448au);
-                bool matches = false;
-                uint16_t model = 0xffffu;
-                if (count > 0u && count <= 351u && slot < count)
-                {
-                    model = c.rd16(0x4e4712u + uint32_t(slot) * 0x2a0u);
-                    if (model < 175u && c.rd32(0x523338u) == uint32_t(model))
-                    {
-                        matches = std::memcmp(c.host(0x51fc68u), c.host(0x4e448cu + uint32_t(slot) * 0x2a0u), 0x200u) == 0;
-                    }
-                }
-                paint_studio->update_race_player_car(matches, slot, model);
             }
         }
         update_showroom_camera(c);
@@ -913,6 +905,27 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                 {
                     idle_eligible_ms = now;
                     showroom_controls_ms = now;
+                    if (model < 175u)
+                    {
+                        const uint8_t paint_count = c.rd8(0x40c648u + uint32_t(model));
+                        if (const auto* spec = host::factory_paint_for_car(c, model, paint))
+                        {
+                            shop_paint_ms = now;
+                            overlay.shop_paint.visible = !renderer || host::renderer_factory_paints(renderer);
+                            overlay.shop_paint.name = spec->name;
+                            overlay.shop_paint.finish = host::factory_finish_label(spec->finish);
+                            overlay.shop_paint.r = spec->r;
+                            overlay.shop_paint.g = spec->g;
+                            overlay.shop_paint.b = spec->b;
+                            overlay.shop_paint.index = static_cast<uint8_t>(paint + 1u);
+                            overlay.shop_paint.count = paint_count;
+                        }
+                    }
+                }
+                else
+                {
+                    shop_paint_ms = 0;
+                    overlay.shop_paint.visible = false;
                 }
                 showroom_is_unused = (unused_showroom == shop);
                 if (shop != last_showroom_obj)
@@ -1190,8 +1203,99 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         return;
     }
 
-    // 10. Quick Battle Single Race custom opponents handpicker (Issue #18).
-    if (c.eip == 0x376c0 || c.eip == 0x880b8 || c.eip == 0x895dd || c.eip == 0x8b5d1 ||
+    // 9b. Career Garage Test Run setup (0xbcfe0): binds slot 0 directly from active garage car without calling 0x376c0.
+    if (c.eip == 0xbcfe0)
+    {
+        if (paint_studio)
+        {
+            paint_studio->clear_race_slots();
+            const uint16_t count = c.rd16(0x4e4488u);
+            const uint16_t slot = c.rd16(0x4e448au);
+            if (count > 0u && count <= 351u && slot < count)
+            {
+                const uint16_t model = c.rd16(0x4e4712u + uint32_t(slot) * 0x2a0u);
+                paint_studio->set_race_slot_car(0u, model < 175u, slot, model);
+            }
+        }
+        return;
+    }
+
+    // 10. Car profile assignment (0x376c0) & Quick Battle Single Race custom opponents handpicker (Issue #18).
+    if (c.eip == 0x376c0)
+    {
+        if (paint_studio)
+        {
+            const uint32_t race_slot = c.rd32(c.r[4] + 4u);
+            const uint32_t param2 = c.rd32(c.r[4] + 8u);
+            const uint32_t kind = c.rd32(c.r[4] + 12u);
+            const uint32_t src_ptr = c.rd32(c.r[4] + 16u);
+            if (kind != 4u && race_slot < 16u)
+            {
+                if (kind == 2u)
+                {
+                    const uint16_t count = c.rd16(0x4e4488u);
+                    if (count > 0u && count <= 351u && param2 < uint32_t(count))
+                    {
+                        const uint16_t model = c.rd16(0x4e4712u + param2 * 0x2a0u);
+                        paint_studio->set_race_slot_car(race_slot, model < 175u, uint16_t(param2), model);
+                    }
+                    else
+                    {
+                        paint_studio->set_race_slot_car(race_slot, false, 0u, 0xffffu);
+                    }
+                }
+                else if (kind == 3u)
+                {
+                    bool bound = false;
+                    const uint16_t count = c.rd16(0x4e4488u);
+                    if (count > 0u && count <= 351u && src_ptr >= 0x4e448cu &&
+                        src_ptr < 0x4e448cu + uint32_t(count) * 0x2a0u &&
+                        (src_ptr - 0x4e448cu) % 0x2a0u == 0u)
+                    {
+                        const uint16_t gslot = uint16_t((src_ptr - 0x4e448cu) / 0x2a0u);
+                        const uint16_t model = c.rd16(src_ptr + 0x286u);
+                        paint_studio->set_race_slot_car(race_slot, model < 175u, gslot, model);
+                        bound = true;
+                    }
+                    else
+                    {
+                        for (uint32_t s = 0; s < 4u; ++s)
+                        {
+                            const uint32_t save_obj = c.rd32(0x55c5c8u + s * 4u);
+                            if (save_obj < 0x10000u || save_obj >= 0x70000000u)
+                                continue;
+                            const uint32_t garage_base = c.rd32(save_obj + 0x76f4u);
+                            if (garage_base < 0x10000u || garage_base >= 0x70000000u)
+                                continue;
+                            const uint16_t gcount = c.rd16(garage_base + 0x160u);
+                            const uint32_t arr = garage_base + 0x164u;
+                            if (gcount > 0u && gcount <= 351u && src_ptr >= arr &&
+                                src_ptr < arr + uint32_t(gcount) * 0x2a0u &&
+                                (src_ptr - arr) % 0x2a0u == 0u)
+                            {
+                                const uint16_t gslot = uint16_t((src_ptr - arr) / 0x2a0u);
+                                const uint16_t model = c.rd16(src_ptr + 0x286u);
+                                paint_studio->set_race_slot_car(race_slot, model < 175u, gslot, model);
+                                bound = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!bound)
+                    {
+                        paint_studio->set_race_slot_car(race_slot, false, 0u, 0xffffu);
+                    }
+                }
+                else
+                {
+                    paint_studio->set_race_slot_car(race_slot, false, 0u, 0xffffu);
+                }
+            }
+        }
+        observe_custom_single_race(c, log);
+        return;
+    }
+    if (c.eip == 0x880b8 || c.eip == 0x895dd || c.eip == 0x8b5d1 ||
         c.eip == 0x8b631 || c.eip == 0x8b6c6 || c.eip == 0x8cd60 || c.eip == 0x8d120 ||
         c.eip == 0x8d4c5 || c.eip == 0x8d6eb || c.eip == 0x8e6fa)
     {

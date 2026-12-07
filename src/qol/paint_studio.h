@@ -69,13 +69,14 @@ public:
     // Called from guest hooks in XboxQol to publish the current scene and garage state.
     void update_garage_context(bool eligible_garage_ui, uint16_t slot, uint16_t model, uint32_t balance_units, uint64_t now_ms);
     void update_shop_suppression(uint64_t now_ms);
-    void update_race_player_car(bool matches_garage_car, uint16_t slot, uint16_t model);
+    void set_race_slot_car(uint32_t race_slot, bool is_garage_car, uint16_t garage_slot, uint16_t model);
+    void clear_race_slots();
 
     // Consumes queued credit deductions (in internal 1/100 credit units) on the guest thread.
     uint32_t consume_pending_debit_units();
 
-    // Hot-path query used by the D3DMaterial hook (runtime.cpp) and PBR/RTGI renderer (xbox_draw.cpp).
-    ResolvedPaint resolve_paint_for_draw(uint32_t scene_id, uint32_t car_owner) const;
+    // Hot-path query used by the D3DMaterial hook (sega_material_services.cpp) and PBR/RTGI renderer (xbox_draw.cpp).
+    ResolvedPaint resolve_paint_for_draw(uint32_t scene_id, uint32_t car_owner, uint32_t race_model_id = 0xffffu) const;
 
     // Input hooks (main.cpp & xbox_input.cpp).
     bool handle_event(const SDL_Event& event, bool photo_mode_active);
@@ -127,9 +128,13 @@ private:
     uint32_t balance_units_ = 0;
     uint32_t pending_debit_units_ = 0;
 
-    bool race_matches_garage_ = false;
-    uint16_t race_slot_ = 0;
-    uint16_t race_model_ = 0xffffu;
+    struct RaceCarBinding
+    {
+        bool active = false;
+        uint16_t garage_slot = 0;
+        uint16_t model = 0xffffu;
+    };
+    std::array<RaceCarBinding, 16> race_slots_{};
 
     std::map<CarKey, CustomPaint> saved_paints_;
     CustomPaint draft_{};
@@ -139,9 +144,9 @@ private:
     bool mouse_dragging_slider_ = false;
     int dragging_row_ = -1;
 
-    // Cached resolved paints for lock-free/minimal-contention hot-path lookup.
+    // Cached resolved paints for minimal-contention hot-path lookup.
     ResolvedPaint cached_garage_paint_{};
-    ResolvedPaint cached_race_paint_{};
+    std::array<ResolvedPaint, 16> cached_race_paints_{};
 
     std::array<uint8_t, 18> prev_pad_{};
     uint64_t last_repeat_ms_ = 0;

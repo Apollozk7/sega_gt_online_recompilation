@@ -1,4 +1,5 @@
 #include "qol/xbox_qol.h"
+#include "qol/paint_studio.h"
 #include <cstring>
 #include <ostream>
 
@@ -161,6 +162,7 @@ void XboxQol::observe_custom_single_race(Cpu& c, std::ostream& log)
                         const uint32_t car_addr = garage_base + uint32_t(garage_idx) * 0x2a0u + 0x164u;
                         std::memcpy(s.garage_data.data(), c.host(car_addr), 0x284u);
                         s.is_garage = true;
+                        s.garage_slot = garage_idx;
                         s.light_tuned = false;
                         std::memcpy(c.host(0x51fc68u + uint32_t(slot0) * 0x284u), s.garage_data.data(), 0x284u);
                     }
@@ -236,6 +238,10 @@ void XboxQol::observe_custom_single_race(Cpu& c, std::ostream& log)
                 const auto& s = custom_single_race_slots[slot];
                 if (s.is_garage)
                 {
+                    if (paint_studio)
+                    {
+                        paint_studio->set_race_slot_car(slot, true, s.garage_slot, uint16_t(s.car_id));
+                    }
                     std::memcpy(c.host(0x51fc68u + slot * 0x284u), s.garage_data.data(), 0x284u);
                     c.eip = c.pop32();
                     return;
