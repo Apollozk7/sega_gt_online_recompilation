@@ -351,6 +351,7 @@ private:
     uint32_t expanded_grid_pool = 0;
     uint32_t expanded_grid_course = UINT32_MAX;
     uint32_t expanded_grid_cars = 0;
+    bool ai_speed_tables_extended = false;
 
     // Parts Shop live dyno & stat preview state (emulation thread).
     uint64_t parts_preview_ms = 0;

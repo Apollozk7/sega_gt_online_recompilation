@@ -650,7 +650,7 @@ void XboxQol::prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, st
         6, 6, 6, 6, 6, 6, 6, 6
     };
 
-    // Hooked at 0x10d578 (return site of cross-page call 0x1062d0 inside 0x10d570, right before 0x10d4c0).
+    // Hooked at 0x10d578 (return site of cross-page call 0x1062d0 inside 0x10d570, right before 0x10d4c0 and 0x10b1f0).
     const uint32_t ai_obj = c.r[6];
     if (!ai_obj || c.rd8(ai_obj + 0x2du) == 1u)
     {
@@ -664,6 +664,43 @@ void XboxQol::prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, st
         return;
     }
 
+    // Extend the 10 AI rubberbanding float tables at 0x4362e0/0x4362e4 (5 levels x 2 tables) from 12 to 16 entries.
+    // Retail FUN_00108170 indexes these by race rank (0..total_cars-1); ranks 12..15 read past the 12-float tables
+    // into adjacent tables or 0.0f / pointer denormals / 5.0f on S-license / Season 2.
+    if (total_cars > 12u && !ai_speed_tables_extended)
+    {
+        const uint32_t pool = memory.allocate_pool(c, 10u * 16u * 4u);
+        if (pool)
+        {
+            for (uint32_t lvl = 0; lvl < 5u; ++lvl)
+            {
+                for (uint32_t which = 0; which < 2u; ++which)
+                {
+                    const uint32_t ptr_addr = 0x4362e0u + lvl * 20u + which * 4u;
+                    const uint32_t orig_ptr = c.rd32(ptr_addr);
+                    if (!orig_ptr)
+                    {
+                        continue;
+                    }
+                    const uint32_t dst_ptr = pool + (lvl * 2u + which) * 16u * 4u;
+                    uint32_t last_val = 0;
+                    for (uint32_t i = 0; i < 12u; ++i)
+                    {
+                        last_val = c.rd32(orig_ptr + i * 4u);
+                        c.wr32(dst_ptr + i * 4u, last_val);
+                    }
+                    for (uint32_t i = 12u; i < 16u; ++i)
+                    {
+                        c.wr32(dst_ptr + i * 4u, last_val);
+                    }
+                    c.wr32(ptr_addr, dst_ptr);
+                }
+            }
+            ai_speed_tables_extended = true;
+            log << "Extended 10 AI rubberbanding speed tables at 0x4362e0/0x4362e4 from 12 to 16 entries.\n" << std::flush;
+        }
+    }
+
     if (!grid_table_backed_up)
     {
         for (uint32_t i = 0; i < 48u; ++i)
@@ -671,32 +708,6 @@ void XboxQol::prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, st
             orig_grid_ptrs[i] = c.rd32(0x410618u + i * 4u);
         }
         grid_table_backed_up = true;
-    }
-
-    const uint8_t baked = k_baked_grid_slots[course_id];
-    if (total_cars <= baked || baked < 4u)
-    {
-        // Restore original retail table pointer if previously overridden.
-        if (c.rd32(0x410618u + course_id * 4u) != orig_grid_ptrs[course_id])
-        {
-            c.wr32(0x410618u + course_id * 4u, orig_grid_ptrs[course_id]);
-        }
-        return;
-    }
-
-    if (expanded_grid_course == course_id && expanded_grid_cars == total_cars && expanded_grid_pool != 0u)
-    {
-        c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
-        return;
-    }
-
-    if (!expanded_grid_pool)
-    {
-        expanded_grid_pool = memory.allocate_pool(c, 16u * 16u);
-        if (!expanded_grid_pool)
-        {
-            return;
-        }
     }
 
     auto read_f32 = [&](uint32_t addr) -> float
@@ -713,205 +724,322 @@ void XboxQol::prepare_course_starting_grid(Cpu& c, XboxVirtualMemory& memory, st
         c.wr32(addr, bits);
     };
 
-    const uint32_t orig_ptr = orig_grid_ptrs[course_id];
-    const float x0 = read_f32(orig_ptr + 0u), y0 = read_f32(orig_ptr + 4u), z0 = read_f32(orig_ptr + 8u), yaw0 = read_f32(orig_ptr + 12u);
-    const float x1 = read_f32(orig_ptr + 16u), y1 = read_f32(orig_ptr + 20u), z1 = read_f32(orig_ptr + 24u);
-    const float x2 = read_f32(orig_ptr + 32u), z2 = read_f32(orig_ptr + 40u);
-
     const uint32_t wp_ptr = c.rd32(0x523700u);
     const int wp_count = int(int16_t(c.rd16(ai_obj + 0x3eu)));
 
-    static constexpr float k_pi = 3.14159265358979323846f;
-    static constexpr float k_two_pi = 6.28318530717958647692f;
-    auto wrap_pi = [](float a) -> float
+    const uint8_t baked = k_baked_grid_slots[course_id];
+    if (total_cars <= baked || baked < 4u)
     {
-        while (a > k_pi) a -= k_two_pi;
-        while (a < -k_pi) a += k_two_pi;
-        return a;
-    };
-    auto wrap_2pi = [](float a) -> float
-    {
-        while (a < 0.f) a += k_two_pi;
-        while (a >= k_two_pi) a -= k_two_pi;
-        return a;
-    };
-
-    // Compact 6.0 units per staggered slot (12.0 per row in the same column), matching retail 16-car grids
-    // on Desert Super Ring (5.77) and Buffalo Hill (6.00) so all 16 cars fit cleanly on every track.
-    constexpr float k_step_s = 6.0f;
-
-    bool used_spline = false;
-    if (wp_ptr != 0u && wp_count >= 8 && wp_count <= 8192)
-    {
-        struct Waypoint
+        // Restore original retail table pointer if previously overridden.
+        if (c.rd32(0x410618u + course_id * 4u) != orig_grid_ptrs[course_id])
         {
-            float x, y, z, s;
-        };
-        std::vector<Waypoint> wp;
-        wp.reserve(size_t(wp_count));
-        float total_len = 0.f;
-        for (int i = 0; i < wp_count; ++i)
-        {
-            const uint32_t p = wp_ptr + uint32_t(i) * 0x14u;
-            const float wx = read_f32(p), wy = read_f32(p + 4u), wz = read_f32(p + 8u);
-            if (i > 0)
-            {
-                total_len += std::hypot(wx - wp.back().x, wz - wp.back().z);
-            }
-            wp.push_back({wx, wy, wz, total_len});
+            c.wr32(0x410618u + course_id * 4u, orig_grid_ptrs[course_id]);
         }
-        const float close_len = std::hypot(wp.front().x - wp.back().x, wp.front().z - wp.back().z);
-        total_len += close_len;
-
-        if (total_len > 200.f)
+    }
+    else if (expanded_grid_course == course_id && expanded_grid_cars == total_cars && expanded_grid_pool != 0u)
+    {
+        c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
+    }
+    else
+    {
+        if (!expanded_grid_pool)
         {
-            auto sample_pos = [&](float s, float& ox, float& oy, float& oz)
+            expanded_grid_pool = memory.allocate_pool(c, 16u * 16u);
+        }
+        if (expanded_grid_pool)
+        {
+            const uint32_t orig_ptr = orig_grid_ptrs[course_id];
+            const float x0 = read_f32(orig_ptr + 0u), y0 = read_f32(orig_ptr + 4u), z0 = read_f32(orig_ptr + 8u), yaw0 = read_f32(orig_ptr + 12u);
+            const float x1 = read_f32(orig_ptr + 16u), y1 = read_f32(orig_ptr + 20u), z1 = read_f32(orig_ptr + 24u);
+            const float x2 = read_f32(orig_ptr + 32u), z2 = read_f32(orig_ptr + 40u);
+
+            static constexpr float k_pi = 3.14159265358979323846f;
+            static constexpr float k_two_pi = 6.28318530717958647692f;
+            auto wrap_pi = [](float a) -> float
             {
-                while (s < 0.f) s += total_len;
-                while (s >= total_len) s -= total_len;
-                int lo = 0, hi = wp_count - 1;
-                while (lo < hi)
-                {
-                    const int mid = (lo + hi + 1) / 2;
-                    if (wp[size_t(mid)].s <= s) lo = mid;
-                    else hi = mid - 1;
-                }
-                const int nxt = (lo + 1) % wp_count;
-                const float s_start = wp[size_t(lo)].s;
-                const float s_end = (nxt == 0) ? total_len : wp[size_t(nxt)].s;
-                const float seg = (std::max)(1e-4f, s_end - s_start);
-                const float t = std::clamp((s - s_start) / seg, 0.f, 1.f);
-                ox = wp[size_t(lo)].x + (wp[size_t(nxt)].x - wp[size_t(lo)].x) * t;
-                oy = wp[size_t(lo)].y + (wp[size_t(nxt)].y - wp[size_t(lo)].y) * t;
-                oz = wp[size_t(lo)].z + (wp[size_t(nxt)].z - wp[size_t(lo)].z) * t;
+                while (a > k_pi) a -= k_two_pi;
+                while (a < -k_pi) a += k_two_pi;
+                return a;
             };
-            auto sample_tangent = [&](float s, float& tx, float& tz)
+            auto wrap_2pi = [](float a) -> float
             {
-                float ax = 0.f, ay = 0.f, az = 0.f;
-                float bx = 0.f, by = 0.f, bz = 0.f;
-                sample_pos(s - 2.0f, ax, ay, az);
-                sample_pos(s + 2.0f, bx, by, bz);
-                const float dx = bx - ax, dz = bz - az;
-                const float len = std::hypot(dx, dz);
-                if (len > 1e-4f)
+                while (a < 0.f) a += k_two_pi;
+                while (a >= k_two_pi) a -= k_two_pi;
+                return a;
+            };
+
+            // Compact 6.0 units per staggered slot (12.0 per row in the same column), matching retail 16-car grids
+            // on Desert Super Ring (5.77) and Buffalo Hill (6.00) so all 16 cars fit cleanly on every track.
+            constexpr float k_step_s = 6.0f;
+
+            bool used_spline = false;
+            if (wp_ptr != 0u && wp_count >= 8 && wp_count <= 8192)
+            {
+                struct Waypoint
                 {
-                    tx = dx / len;
-                    tz = dz / len;
+                    float x, y, z, s;
+                };
+                std::vector<Waypoint> wp;
+                wp.reserve(size_t(wp_count));
+                float total_len = 0.f;
+                for (int i = 0; i < wp_count; ++i)
+                {
+                    const uint32_t p = wp_ptr + uint32_t(i) * 0x14u;
+                    const float wx = read_f32(p), wy = read_f32(p + 4u), wz = read_f32(p + 8u);
+                    if (i > 0)
+                    {
+                        total_len += std::hypot(wx - wp.back().x, wz - wp.back().z);
+                    }
+                    wp.push_back({wx, wy, wz, total_len});
+                }
+                const float close_len = std::hypot(wp.front().x - wp.back().x, wp.front().z - wp.back().z);
+                total_len += close_len;
+
+                if (total_len > 200.f)
+                {
+                    auto sample_pos = [&](float s, float& ox, float& oy, float& oz)
+                    {
+                        while (s < 0.f) s += total_len;
+                        while (s >= total_len) s -= total_len;
+                        int lo = 0, hi = wp_count - 1;
+                        while (lo < hi)
+                        {
+                            const int mid = (lo + hi + 1) / 2;
+                            if (wp[size_t(mid)].s <= s) lo = mid;
+                            else hi = mid - 1;
+                        }
+                        const int nxt = (lo + 1) % wp_count;
+                        const float s_start = wp[size_t(lo)].s;
+                        const float s_end = (nxt == 0) ? total_len : wp[size_t(nxt)].s;
+                        const float seg = (std::max)(1e-4f, s_end - s_start);
+                        const float t = std::clamp((s - s_start) / seg, 0.f, 1.f);
+                        ox = wp[size_t(lo)].x + (wp[size_t(nxt)].x - wp[size_t(lo)].x) * t;
+                        oy = wp[size_t(lo)].y + (wp[size_t(nxt)].y - wp[size_t(lo)].y) * t;
+                        oz = wp[size_t(lo)].z + (wp[size_t(nxt)].z - wp[size_t(lo)].z) * t;
+                    };
+                    auto sample_tangent = [&](float s, float& tx, float& tz)
+                    {
+                        float ax = 0.f, ay = 0.f, az = 0.f;
+                        float bx = 0.f, by = 0.f, bz = 0.f;
+                        sample_pos(s - 2.0f, ax, ay, az);
+                        sample_pos(s + 2.0f, bx, by, bz);
+                        const float dx = bx - ax, dz = bz - az;
+                        const float len = std::hypot(dx, dz);
+                        if (len > 1e-4f)
+                        {
+                            tx = dx / len;
+                            tz = dz / len;
+                        }
+                        else
+                        {
+                            tx = 1.f;
+                            tz = 0.f;
+                        }
+                    };
+                    auto project_xyz = [&](float px, float py, float pz, float fwd_x, float fwd_z, float& out_s, float& out_lat, float& out_cy)
+                    {
+                        float best_aligned_d2 = 1e30f;
+                        float aligned_s = 0.f, aligned_lat = 0.f, aligned_cy = 0.f;
+                        float best_any_d2 = 1e30f;
+                        float any_s = 0.f, any_lat = 0.f, any_cy = 0.f;
+                        for (int i = 0; i < wp_count; ++i)
+                        {
+                            const int j = (i + 1) % wp_count;
+                            const float ax = wp[size_t(i)].x, ay = wp[size_t(i)].y, az = wp[size_t(i)].z;
+                            const float bx = wp[size_t(j)].x, by = wp[size_t(j)].y, bz = wp[size_t(j)].z;
+                            const float dx = bx - ax, dy = by - ay, dz = bz - az;
+                            const float len2 = dx * dx + dz * dz;
+                            const float t = len2 > 1e-6f ? std::clamp(((px - ax) * dx + (pz - az) * dz) / len2, 0.f, 1.f) : 0.f;
+                            const float cx = ax + dx * t, cy = ay + dy * t, cz = az + dz * t;
+                            const float d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy) + (pz - cz) * (pz - cz);
+                            const float seg_len = std::sqrt(len2);
+                            const float inv = seg_len > 1e-4f ? 1.f / seg_len : 0.f;
+                            const float tx = dx * inv, tz = dz * inv;
+                            const float rx = tz, rz = -tx;
+                            const float cand_s = wp[size_t(i)].s + seg_len * t;
+                            const float cand_lat = (px - cx) * rx + (pz - cz) * rz;
+                            if (d2 < best_any_d2)
+                            {
+                                best_any_d2 = d2;
+                                any_s = cand_s;
+                                any_lat = cand_lat;
+                                any_cy = cy;
+                            }
+                            if ((tx * fwd_x + tz * fwd_z) > 0.3f && d2 < best_aligned_d2)
+                            {
+                                best_aligned_d2 = d2;
+                                aligned_s = cand_s;
+                                aligned_lat = cand_lat;
+                                aligned_cy = cy;
+                            }
+                        }
+                        if (best_aligned_d2 < 1e29f)
+                        {
+                            out_s = aligned_s;
+                            out_lat = aligned_lat;
+                            out_cy = aligned_cy;
+                        }
+                        else
+                        {
+                            out_s = any_s;
+                            out_lat = any_lat;
+                            out_cy = any_cy;
+                        }
+                    };
+
+                    const float fwd0_x = std::sin(yaw0);
+                    const float fwd0_z = std::cos(yaw0);
+                    float s0 = 0.f, lat0 = 0.f, cy0 = 0.f;
+                    float s1 = 0.f, lat1 = 0.f, cy1 = 0.f;
+                    project_xyz(x0, y0, z0, fwd0_x, fwd0_z, s0, lat0, cy0);
+                    project_xyz(x1, y1, z1, fwd0_x, fwd0_z, s1, lat1, cy1);
+                    const float dy0 = y0 - cy0;
+
+                    // Keep the retail two-column stagger centered cleanly within road width (avoid curb/wall clips on curves).
+                    const float mid_lat = 0.5f * (lat0 + lat1);
+                    float half_sep = 0.5f * std::abs(lat0 - lat1);
+                    half_sep = std::clamp(half_sep, 2.8f, 4.5f);
+                    const float sign0 = (lat0 >= lat1) ? 1.f : -1.f;
+                    const float eff_lat0 = std::clamp(mid_lat + sign0 * half_sep, -6.0f, 6.0f);
+                    const float eff_lat1 = std::clamp(mid_lat - sign0 * half_sep, -6.0f, 6.0f);
+
+                    float t0x = 1.f, t0z = 0.f;
+                    sample_tangent(s0, t0x, t0z);
+                    const float theta0 = std::atan2(t0x, t0z);
+
+                    for (uint32_t k = 0; k < 16u; ++k)
+                    {
+                        const uint32_t dst = expanded_grid_pool + k * 16u;
+                        if (k == 0u)
+                        {
+                            write_f32(dst + 0u, x0);
+                            write_f32(dst + 4u, y0);
+                            write_f32(dst + 8u, z0);
+                            write_f32(dst + 12u, yaw0);
+                            continue;
+                        }
+                        const float sk = s0 - float(k) * k_step_s;
+                        float cx = 0.f, cy = 0.f, cz = 0.f;
+                        float tx = 1.f, tz = 0.f;
+                        sample_pos(sk, cx, cy, cz);
+                        sample_tangent(sk, tx, tz);
+                        const float rx = tz, rz = -tx;
+                        const float lat = (k % 2u == 0u) ? eff_lat0 : eff_lat1;
+                        const float dtheta = wrap_pi(std::atan2(tx, tz) - theta0);
+                        write_f32(dst + 0u, cx + rx * lat);
+                        write_f32(dst + 4u, cy + dy0);
+                        write_f32(dst + 8u, cz + rz * lat);
+                        write_f32(dst + 12u, wrap_2pi(yaw0 + dtheta));
+                    }
+                    used_spline = true;
+                }
+            }
+
+            if (!used_spline)
+            {
+                float bx = x2 - x0, bz = z2 - z0;
+                const float blen = std::hypot(bx, bz);
+                if (blen > 1e-4f)
+                {
+                    bx /= blen;
+                    bz /= blen;
                 }
                 else
                 {
-                    tx = 1.f;
-                    tz = 0.f;
+                    bx = -std::sin(yaw0);
+                    bz = -std::cos(yaw0);
                 }
-            };
-            auto project_xz = [&](float px, float pz, float& out_s, float& out_lat, float& out_cy)
-            {
-                float best_d2 = 1e30f;
-                out_s = 0.f;
-                out_lat = 0.f;
-                out_cy = 0.f;
-                for (int i = 0; i < wp_count; ++i)
+                const float off_x = x1 - x0 - bx * ((x1 - x0) * bx + (z1 - z0) * bz);
+                const float off_z = z1 - z0 - bz * ((x1 - x0) * bx + (z1 - z0) * bz);
+                for (uint32_t k = 0; k < 16u; ++k)
                 {
-                    const int j = (i + 1) % wp_count;
-                    const float ax = wp[size_t(i)].x, az = wp[size_t(i)].z;
-                    const float bx = wp[size_t(j)].x, bz = wp[size_t(j)].z;
-                    const float dx = bx - ax, dz = bz - az;
-                    const float len2 = dx * dx + dz * dz;
-                    const float t = len2 > 1e-6f ? std::clamp(((px - ax) * dx + (pz - az) * dz) / len2, 0.f, 1.f) : 0.f;
-                    const float cx = ax + dx * t, cz = az + dz * t;
-                    const float d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
-                    if (d2 < best_d2)
-                    {
-                        best_d2 = d2;
-                        const float seg_len = std::sqrt(len2);
-                        out_s = wp[size_t(i)].s + seg_len * t;
-                        out_cy = wp[size_t(i)].y + (wp[size_t(j)].y - wp[size_t(i)].y) * t;
-                        const float inv = seg_len > 1e-4f ? 1.f / seg_len : 0.f;
-                        const float rx = dz * inv, rz = -dx * inv;
-                        out_lat = (px - cx) * rx + (pz - cz) * rz;
-                    }
-                }
-            };
-
-            float s0 = 0.f, lat0 = 0.f, cy0 = 0.f;
-            float s1 = 0.f, lat1 = 0.f, cy1 = 0.f;
-            project_xz(x0, z0, s0, lat0, cy0);
-            project_xz(x1, z1, s1, lat1, cy1);
-            const float dy0 = y0 - cy0;
-
-            // Keep the retail two-column stagger centered cleanly within road width (avoid curb/wall clips on curves).
-            const float mid_lat = 0.5f * (lat0 + lat1);
-            float half_sep = 0.5f * std::abs(lat0 - lat1);
-            half_sep = std::clamp(half_sep, 2.8f, 4.5f);
-            const float sign0 = (lat0 >= lat1) ? 1.f : -1.f;
-            const float eff_lat0 = std::clamp(mid_lat + sign0 * half_sep, -6.0f, 6.0f);
-            const float eff_lat1 = std::clamp(mid_lat - sign0 * half_sep, -6.0f, 6.0f);
-
-            float t0x = 1.f, t0z = 0.f;
-            sample_tangent(s0, t0x, t0z);
-            const float theta0 = std::atan2(t0x, t0z);
-
-            for (uint32_t k = 0; k < 16u; ++k)
-            {
-                const uint32_t dst = expanded_grid_pool + k * 16u;
-                if (k == 0u)
-                {
-                    write_f32(dst + 0u, x0);
-                    write_f32(dst + 4u, y0);
-                    write_f32(dst + 8u, z0);
+                    const uint32_t dst = expanded_grid_pool + k * 16u;
+                    const float dist = float(k) * k_step_s;
+                    const float lx = (k % 2u == 0u) ? 0.f : off_x;
+                    const float lz = (k % 2u == 0u) ? 0.f : off_z;
+                    write_f32(dst + 0u, x0 + bx * dist + lx);
+                    write_f32(dst + 4u, (k % 2u == 0u) ? y0 : y1);
+                    write_f32(dst + 8u, z0 + bz * dist + lz);
                     write_f32(dst + 12u, yaw0);
-                    continue;
                 }
-                const float sk = s0 - float(k) * k_step_s;
-                float cx = 0.f, cy = 0.f, cz = 0.f;
-                float tx = 1.f, tz = 0.f;
-                sample_pos(sk, cx, cy, cz);
-                sample_tangent(sk, tx, tz);
-                const float rx = tz, rz = -tx;
-                const float lat = (k % 2u == 0u) ? eff_lat0 : eff_lat1;
-                const float dtheta = wrap_pi(std::atan2(tx, tz) - theta0);
-                write_f32(dst + 0u, cx + rx * lat);
-                write_f32(dst + 4u, cy + dy0);
-                write_f32(dst + 8u, cz + rz * lat);
-                write_f32(dst + 12u, wrap_2pi(yaw0 + dtheta));
             }
-            used_spline = true;
+
+            c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
+            expanded_grid_course = course_id;
+            expanded_grid_cars = total_cars;
+            log << "Synthesized 16-car starting grid for course " << course_id << " (baked " << int(baked)
+                << " slots, total " << total_cars << ", " << (used_spline ? "spline" : "linear")
+                << ", wp=" << wp_count << ").\n" << std::flush;
         }
     }
 
-    if (!used_spline)
+    // Sync each car's initial AI lookahead waypoints to its actual grid slot when >6 cars are on a circuit course.
+    // Retail FUN_001062d0 hardcodes ai+0x40 and ai+0xb0..0xd0 to start_line_wp+3..5, which sits around the final
+    // corner for back-of-grid cars on 8..16-car grids, causing AI cars to steer off-track into walls/grass at start.
+    const uint32_t race_type = c.rd32(0x52325cu);
+    const bool rolling_start = (race_type == 3u) || (race_type == 6u && (c.rd32(0x4e4300u) & 0x2000u) != 0u);
+    if (total_cars > 6u && !rolling_start && course_id != 0x10u && course_id != 0x11u &&
+        wp_ptr != 0u && wp_count >= 8 && wp_count <= 8192)
     {
-        float bx = x2 - x0, bz = z2 - z0;
-        const float blen = std::hypot(bx, bz);
-        if (blen > 1e-4f)
+        const uint32_t grid_table = c.rd32(0x410618u + course_id * 4u);
+        const uint32_t grid_slot = c.rd8(ai_obj + 0x2bu);
+        if (grid_table != 0u && grid_slot < total_cars)
         {
-            bx /= blen;
-            bz /= blen;
-        }
-        else
-        {
-            bx = -std::sin(yaw0);
-            bz = -std::cos(yaw0);
-        }
-        const float off_x = x1 - x0 - bx * ((x1 - x0) * bx + (z1 - z0) * bz);
-        const float off_z = z1 - z0 - bz * ((x1 - x0) * bx + (z1 - z0) * bz);
-        for (uint32_t k = 0; k < 16u; ++k)
-        {
-            const uint32_t dst = expanded_grid_pool + k * 16u;
-            const float dist = float(k) * k_step_s;
-            const float lx = (k % 2u == 0u) ? 0.f : off_x;
-            const float lz = (k % 2u == 0u) ? 0.f : off_z;
-            write_f32(dst + 0u, x0 + bx * dist + lx);
-            write_f32(dst + 4u, (k % 2u == 0u) ? y0 : y1);
-            write_f32(dst + 8u, z0 + bz * dist + lz);
-            write_f32(dst + 12u, yaw0);
+            const uint32_t slot_addr = grid_table + grid_slot * 16u;
+            const float gx = read_f32(slot_addr + 0u);
+            const float gy = read_f32(slot_addr + 4u);
+            const float gz = read_f32(slot_addr + 8u);
+            const float gyaw = read_f32(slot_addr + 12u);
+            const float fwd_x = std::sin(gyaw);
+            const float fwd_z = std::cos(gyaw);
+
+            int best_aligned = -1;
+            float best_aligned_d2 = 1e30f;
+            int best_any = 0;
+            float best_any_d2 = 1e30f;
+            for (int i = 0; i < wp_count; ++i)
+            {
+                const uint32_t p = wp_ptr + uint32_t(i) * 0x14u;
+                const float wx = read_f32(p);
+                const float wy = read_f32(p + 4u);
+                const float wz = read_f32(p + 8u);
+                const float d2 = (gx - wx) * (gx - wx) + (gy - wy) * (gy - wy) + (gz - wz) * (gz - wz);
+                if (d2 < best_any_d2)
+                {
+                    best_any_d2 = d2;
+                    best_any = i;
+                }
+                const uint32_t pn = wp_ptr + uint32_t((i + 1) % wp_count) * 0x14u;
+                const float tx = read_f32(pn) - wx;
+                const float tz = read_f32(pn + 8u) - wz;
+                const float tlen = std::hypot(tx, tz);
+                if (tlen > 1e-4f && ((tx * fwd_x + tz * fwd_z) / tlen) > 0.2f && d2 < best_aligned_d2)
+                {
+                    best_aligned_d2 = d2;
+                    best_aligned = i;
+                }
+            }
+
+            const int car_wp = (best_aligned >= 0) ? best_aligned : best_any;
+            const int next_wp = (car_wp + 1) % wp_count;
+            const int lookahead_wp = (next_wp + 5) % wp_count;
+
+            c.wr16(ai_obj + 0x3au, uint16_t(next_wp));
+            c.wr16(ai_obj + 0x3cu, uint16_t(next_wp));
+            c.wr16(ai_obj + 0x36u, uint16_t(next_wp));
+            c.wr16(ai_obj + 0x38u, uint16_t(next_wp));
+            c.wr16(ai_obj + 0x40u, uint16_t(lookahead_wp));
+
+            auto copy_wp_xyz = [&](int idx, uint32_t dst_addr)
+            {
+                const uint32_t src = wp_ptr + uint32_t((idx % wp_count + wp_count) % wp_count) * 0x14u;
+                c.wr32(dst_addr + 0u, c.rd32(src + 0u));
+                c.wr32(dst_addr + 4u, c.rd32(src + 4u));
+                c.wr32(dst_addr + 8u, c.rd32(src + 8u));
+            };
+            copy_wp_xyz(lookahead_wp + 2, ai_obj + 0xb0u);
+            copy_wp_xyz(lookahead_wp + 1, ai_obj + 0xbcu);
+            copy_wp_xyz(lookahead_wp, ai_obj + 0xc8u);
         }
     }
-
-    c.wr32(0x410618u + course_id * 4u, expanded_grid_pool);
-    expanded_grid_course = course_id;
-    expanded_grid_cars = total_cars;
-    log << "Synthesized 16-car starting grid for course " << course_id << " (baked " << int(baked)
-        << " slots, total " << total_cars << ", " << (used_spline ? "spline" : "linear")
-        << ", wp=" << wp_count << ").\n" << std::flush;
 }
