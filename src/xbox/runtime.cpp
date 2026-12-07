@@ -3378,6 +3378,32 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
         cpu.pf = 1;
         return cpu.pop32();
     });
+    // Retail FUN_000300d0 / FUN_000300f0 back up and restore the player's CarProfile
+    // (0xa1 dwords = 0x284 bytes at 0x51fc68) using CarProfile slot 15 (0x522224) as scratch,
+    // assuming offline Career races never exceed 6 cars. On a 16-car grid, slot 15 is live AI
+    // car #15: 0x300d0 overwrote AI #15 with the player's car stats (multiplied by AI scaling),
+    // and 0x300f0 copied AI #15's mutated profile back over player slot 0 on race exit, breaking
+    // post-race Replay playback. Keep the player profile backup off-grid instead.
+    static std::array<uint8_t, 0x284u> player_car_profile_backup{};
+    static bool player_car_profile_backup_valid = false;
+    player_car_profile_backup.fill(0u);
+    player_car_profile_backup_valid = false;
+    fast_dispatch.add_service(0x300d0u, [](Cpu& cpu, XboxFiles&, XboxGraphics*, XboxInput*, XboxAudio&, std::ostream&) -> uint32_t
+    {
+        std::memcpy(player_car_profile_backup.data(), cpu.host(0x51fc68u), player_car_profile_backup.size());
+        player_car_profile_backup_valid = true;
+        cpu.r[1] = 0u;
+        return cpu.pop32();
+    });
+    fast_dispatch.add_service(0x300f0u, [](Cpu& cpu, XboxFiles&, XboxGraphics*, XboxInput*, XboxAudio&, std::ostream&) -> uint32_t
+    {
+        if (player_car_profile_backup_valid)
+        {
+            std::memcpy(cpu.host(0x51fc68u), player_car_profile_backup.data(), player_car_profile_backup.size());
+        }
+        cpu.r[1] = 0u;
+        return cpu.pop32();
+    });
     if (graphics) fast_dispatch.add_tag(0x2078f0, 2);
     for (uint32_t pc : {
         0x1461au, 0x15655u, 0x17657u, 0x2260bu, 0x22658u, 0x2cf90u, 0x2fa90u, 0x2fe10u, 0x2fe40u, 0x2fea4u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x376c0u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
