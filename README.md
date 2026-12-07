@@ -1,94 +1,80 @@
-# Sega GT Online — PC Recompilation
+# Sega GT Online — Native PC Recompilation
 
-![Sega GT Online PC Recompilation — Mitsubishi Lancer Evolution VI Showroom](docs/media/compare-showroom-on.png)
+![Sega GT Online Native PC Recompilation — Buffalo Hill with Optical Bokeh Depth of Field](docs/media/compare-dof-on.png)
 
-Standalone native **Windows & Linux** recompilation of **Sega GT Online** (Original Xbox).
+Standalone native **Windows & Linux** recompilation of **Sega GT Online** (Original Xbox) — original Xbox game logic statically translated to C++, paired with a modern **Direct3D 12 & Vulkan** renderer, **Photo Mode**, **Custom Paint Studio**, **Parts Shop Live Dyno**, **Career Randomizer**, **DualSense & wheel rigs**, and **System Link** in one self-updating executable.
 
-> **[Download Latest Release (Windows & Linux x64)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)** · **[Optional HD Texture Pack (775 MB)](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)** · **[Project Page](https://panoskarabelas.com/ports/sega-gt-online/)**
+[![Download Latest Release](https://img.shields.io/badge/Download-Latest%20Release-d5f49b?style=for-the-badge&logo=github&logoColor=131b10)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
+[![Linux x64](https://img.shields.io/badge/Linux-x64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
+[![HD Texture Pack](https://img.shields.io/badge/HD%20Texture%20Pack-775%20MB-8fceff?style=for-the-badge)](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)
 
----
-
-## Platforms
-
-[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
-[![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)
-
-- **Windows:** `sega_gt_online_windows.exe`
-- **Linux:** `sega_gt_online_linux`
+> **[Project Page & Interactive Sliders](https://panoskarabelas.com/ports/sega-gt-online/)** · **[Report a Bug / Suggest a Feature](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**
 
 ---
 
-## How It Works
+## Quick Start
 
-- **Original Xbox code** is statically recompiled into C++, keeping exact physics, AI, rules, menus, and career progression.
-- **Native PC subsystems** run on **SDL3**: Direct3D 12 & Vulkan rendering, modern lighting and post-processing, HRTF 3D audio, DualSense & steering wheel input, local saves, and System Link multiplayer.
-- **Single self-updating binary**: launcher, shaders, patched SDL3, and runtime libraries are all bundled inside one executable.
+1. **Download** the standalone executable from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)**:
+   - **Windows:** `sega_gt_online_windows.exe` — drop in any writable folder and run.
+   - **Linux:** `sega_gt_online_linux` — `chmod +x sega_gt_online_linux` and run.
+2. **Select your legally owned European Sega GT Online Xbox ISO** in the launcher and hit **Play** (your ISO is never modified).
+3. **Optional HD Texture Pack (775 MB):** download **[sega_gt_online_hd_textures.zip](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)** and extract `textures/` next to the binary — **Graphics → HD textures** unlocks automatically.
+4. **Live Comparison (`Ctrl+G`) & Auto-Updates:** press **`Ctrl+G`** anytime in-game to flip visual upgrades on or off live. Both platforms self-update from GitHub Releases with SHA-256 verification and save crash dumps in `crashdumps/`.
 
 ---
 
 ## Before & After (`Ctrl+G`)
 
-Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
+*(Drag full-width interactive comparison sliders on **[panoskarabelas.com/ports/sega-gt-online](https://panoskarabelas.com/ports/sega-gt-online/)**.)*
 
-### Car Showroom — PBR Paint & Reflections
-*Restores true metallic paint color with clear-coat PBR, live IBL, CORTAO ambient occlusion, and grounded floor reflections.*
+### Car Showroom — PBR Metallic Paint & Floor Reflections
+*Clear-coat PBR car paint, live IBL, CORTAO ambient occlusion, and grounded screen-space reflections.*
 
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
 | ![Mitsubishi Lancer Evolution VI showroom with upgrades off](docs/media/compare-showroom-off.png) | ![Mitsubishi Lancer Evolution VI showroom with upgrades on](docs/media/compare-showroom-on.png) |
 
-### In-Game — Sun Shafts, Shadows & Tone Mapping
-*Volumetric sun shafts, cascaded track & car shadows, PBR materials, and GT7 tone mapping.*
+### Optical Depth of Field — Linear-HDR Circular Bokeh
+*Thin-lens circular bokeh focused on your car, keeping nearby rivals and tarmac tack-sharp while softly blurring the background.*
+
+| Depth of Field Off | Depth of Field On |
+| :---: | :---: |
+| ![Buffalo Hill with depth of field off](docs/media/compare-dof-off.png) | ![Buffalo Hill with depth of field on](docs/media/compare-dof-on.png) |
+
+### In-Game — Sun Shafts, Cascaded Shadows & GT7 Tone Mapping
+*Volumetric sun shafts, cascaded track & car shadows, 2K PBR tarmac, and 16-bit HDR GT7 highlight tone mapping.*
 
 | Original (`Ctrl+G` off) | Enhanced (`Ctrl+G` on) |
 | :---: | :---: |
 | ![Toyota Celica 1600GT in-game with upgrades off](docs/media/compare-race-off.png) | ![Toyota Celica 1600GT in-game with upgrades on](docs/media/compare-race-on.png) |
 
-### Depth of Field
-*Linear-HDR circular bokeh focused on your car, keeping nearby cars and track sharp while softly blurring the background.*
+---
 
-| Original (`depth_of_field = false`) | Depth of Field (`depth_of_field = true`) |
-| :---: | :---: |
-| ![Buffalo Hill with depth of field off](docs/media/compare-dof-off.png) | ![Buffalo Hill with depth of field on](docs/media/compare-dof-on.png) |
+## Feature Showcase
 
-### Optional HD Texture Pack — PBR Surfaces & 4× UI
-*Curated upgrade for the textures you see most: 2K PBR track, showroom, garage, and tire materials (albedo, tangent normal, roughness/metalness) plus 4× remastered menus, logos, badges, and HUD in hardware BC7/BC5. Extract `textures/` next to the executable and **Graphics → HD textures** unlocks automatically.*
-
-![HD UI panels, logos, and license badges from the optional HD texture pack](docs/media/hd-textures-showcase.png)
-
-### Feature Highlights
-
-#### Photo Mode (`P` / `L3+R3`)
-*Freeze any 3D race, replay, showroom, or garage scene with full 6-DoF Free Cam and Orbit Car controls, adjustable focal length and roll, optical thin-lens bokeh depth of field, 6 real-time color filter presets, exposure/contrast/saturation/temperature/vignette/film grain grading, composition grids, cinematic letterbox, and clean HUD-less lossless PNG export.*
+### Photo Mode (`P` / `L3+R3`)
+*Freeze any 3D race, replay, showroom, or garage scene with 6-DoF Free Cam & Orbit Car, 18°–90° focal length, ±45° roll, optical thin-lens bokeh DoF, 6 real-time color grading presets, composition grids, cinematic letterbox, and clean HUD-less lossless PNG capture.*
 
 ![Photo Mode in Sega GT Online showing Orbit Car framing, Rule of Thirds grid, and real-time color grading controls](docs/media/photo-mode.png)
 
-#### Hood Camera & High-Res Mirror
-*Adds a chassis-mounted hood camera to the camera cycle, alongside cascaded shadows, sun shafts, and independent mirror scaling.*
-
-![Chassis-mounted hood camera with shadows and volumetric sunlight](docs/media/hood-camera.png)
-
-#### Motion Blur & Spinning Wheels
-*Depth-aware camera/object motion blur plus curved radial blur on spinning wheel spokes while keeping tires, arches, calipers, and HUD sharp.*
-
-![Toyota Celica 1600GT in motion with curved radial wheel motion blur](docs/media/radial-wheel-motion-blur.png)
-
-#### Handpick Single Race Opponents
-*Optional `Mods` toggle turning Quick Battle Single Race into a 6-car grid picker — choose every AI car, paint color, Light Tuned setup, or Career Garage build.*
-
-![6-car grid picker in Quick Battle Single Race](docs/media/handpick-opponents.png)
-
-#### Restored Online Upgrade Parts
-*Enabled by default: unlocks all 7 discontinued Xbox Live upgrade parts across SEGA GT 2002 Official Races (with retroactive save unlocks) and replaces placeholder names with clear motorsport tiers.*
-
-![Parts Shop showing restored online upgrades and cleaned-up tier names](docs/media/online-upgrade-parts.png)
-
-#### 11 Cut Cars & Greek Localization
-| **11 Cut Cars Restored**<br>Optional *Unreleased & Unfinished* maker unlocking 11 cut models left on the disc | **Greek Localization & 4× HD Fonts**<br>Full Greek translation alongside the 6 original European languages with 4× HD fonts |
+### Widescreen Racing, Hood Camera & Radial Wheel Blur
+| **16:9 Widescreen & 4× HD Fonts**<br>Unlocked up to 1000 FPS with auto-anchored HUD & 60 Hz Xbox physics | **Hood Camera & High-Res Mirror**<br>Chassis-mounted hood view with cascaded shadows & 1×–8× mirror scale |
 | :---: | :---: |
-| ![11 cut models in Car Maker Select](docs/media/unreleased-cars.png) | ![Greek localization in SEGA GT 2002 career menu](docs/media/language-greek.png) |
+| ![Lotus Exige overtaking Toyota MR2 in 16:9 widescreen](docs/media/race-action.png) | ![Chassis-mounted hood camera with shadows and volumetric sunlight](docs/media/hood-camera.png) |
 
-*(Interactive drag-slider comparisons on [panoskarabelas.com/ports/sega-gt-online](https://panoskarabelas.com/ports/sega-gt-online/).)*
+| **Curved Radial Wheel Motion Blur**<br>Depth-aware camera/object blur + curved blur on spinning wheel spokes | **Restored Online Upgrade Parts**<br>All 7 Xbox Live parts integrated into Career with clean motorsport tiers |
+| :---: | :---: |
+| ![Toyota Celica 1600GT in motion with curved radial wheel motion blur](docs/media/radial-wheel-motion-blur.png) | ![Parts Shop showing restored online upgrades and cleaned-up tier names](docs/media/online-upgrade-parts.png) |
+
+### Mods, Cut Cars & Localization
+| **Handpick 6-Car Grids**<br>Choose every Quick Battle rival, paint, Light Tuned setup, or Garage build | **11 Cut Disc Cars Restored**<br>Optional *Unreleased & Unfinished* maker unlocking cut Xbox disc models |
+| :---: | :---: |
+| ![6-car grid picker in Quick Battle Single Race](docs/media/handpick-opponents.png) | ![11 cut models in Car Maker Select](docs/media/unreleased-cars.png) |
+
+| **Greek Localization & 4× HD Fonts**<br>Full Greek translation alongside all 6 original European languages | **Optional HD Texture Pack (775 MB)**<br>2K PBR track/showroom/garage/tire surfaces + 4× remastered BC7/BC5 UI |
+| :---: | :---: |
+| ![Greek localization in SEGA GT 2002 career menu](docs/media/language-greek.png) | ![HD UI panels, logos, and license badges from the optional HD texture pack](docs/media/hd-textures-showcase.png) |
 
 ---
 
@@ -100,61 +86,54 @@ Press **`Ctrl+G`** anytime in-game to toggle visual upgrades on or off live.
 
 ---
 
-## Features
+## Complete Feature Overview
 
-### Graphics (All Optional — Toggle Live with `Ctrl+G`)
+### Renderer & Visual Upgrades *(All Optional — Toggle Live with `Ctrl+G`)*
 | Feature | Details |
 | :--- | :--- |
-| **PBR & lighting** | Clear-coat car paint, inferred PBR materials, per-pixel track lighting, dynamic headlights, and live IBL |
-| **HD texture pack (optional)** | Curated 2K PBR surfaces (roads, grass, curbs, showroom, garage, tires) and 4× remastered UI/menus/badges in BC7/BC5 |
-| **AO & GI** | CORTAO ambient occlusion with one diffuse indirect bounce (SSGI) |
-| **Shadows & SSR** | Cascaded sun shadows, player-car shadow map, headlight shadows, contact shadows, and screen-space reflections |
-| **Post-processing** | Volumetric sun shafts, 16-bit HDR + GT7 tone mapping, auto-exposure, bloom, radial wheel motion blur, optical bokeh DoF, and FidelityFX CAS |
+| **PBR & lighting** | Clear-coat metallic car paint, inferred PBR materials, per-pixel track lighting, dynamic headlights, and live environment IBL |
+| **AO & GI** | CORTAO ambient occlusion with one diffuse indirect bounce (SSGI), plus experimental DXR 1.1 path-traced GI (WIP) |
+| **Shadows & SSR** | Cascaded sun shadows, dedicated player-car shadow map, headlight shadows, contact shadows, and screen-space reflections |
+| **Post-processing** | Volumetric sun shafts, 16-bit HDR + GT7 tone mapping, auto-exposure, bloom, radial wheel motion blur, optical circular bokeh DoF, and FidelityFX CAS |
+| **HD Texture Pack (optional)** | Curated 2K PBR surfaces (roads, grass, curbs, gravel, snow, showroom, garage, tires) and 4× remastered UI/menus/badges in BC7/BC5 |
 | **Filtering** | 16× anisotropic filtering on 3D surfaces and smooth UI filtering |
 
-### Display & Audio
+### Display, Camera & Audio
 | Feature | Details |
 | :--- | :--- |
-| **Graphics API & display** | Native Direct3D 12 (default) or Vulkan; Windowed, Borderless, or Fullscreen (`Alt+Enter`) |
+| **Graphics API & display** | Native Direct3D 12 (default on Windows) or Vulkan (Windows & Linux); Windowed, Borderless, or Fullscreen (`Alt+Enter`) |
 | **Scale & upscaling** | Up to 12× internal scale (`7680×5760`), independent 1×–8× mirror scale, DLSS/DLAA, FSR, XeSS, and 2× Frame Generation (DX12) |
-| **Aspect & frame rate** | 4:3, 16:9, or 21:9 with auto-anchored HUD; 30–1000 FPS cap (or uncapped) while physics stay at 60 Hz |
+| **Aspect & frame rate** | 4:3, 16:9, or 21:9 with auto-anchored HUD; 30–1000 FPS cap (or uncapped) while simulation physics remain at 60 Hz |
+| **Live camera & FOV** | Driving FOV (`40°–85°`), speed FOV (`+0°–15°`), chase distance (`-2.0 m` to `+3.0 m`), height (`-0.4 m` to `+1.2 m`), yaw stiffness, look-to-apex (`0°–15°`), hood camera, and 360° right-stick orbit |
 | **Fonts & audio** | 4× re-rasterized HD bitmap fonts, HRTF 3D spatial audio, and Xbox custom soundtrack (`MUSIC` / `ST.DB`) support |
 
-### Controls
+### Garage, Tuning, Mods & Randomizer
 | Feature | Details |
 | :--- | :--- |
-| **Modern & classic layouts** | GT7-style triggers/shifting or classic Xbox controls |
-| **PS5 DualSense** | Adaptive trigger resistance, grip-loss pulses, enhanced haptics, and PlayStation button prompts |
-| **Steering wheels & rigs** | Built-in calibration (`Wheel > Calibrate controls`) for wheels, USB pedals, clutch, handbrake, paddles, H-shifters, and force feedback |
+| **Parts Shop Live Dyno** | Real-time torque/HP curves vs. preview RPM, grip, braking, suspension stiffness/ride height, and GT/Works Spec trade-off stat card |
+| **Custom Paint & Finish Studio** *(Mod)* | Respray any Garage car (`K` / `X` / `Square`): live HSV color, 12 automotive swatches, 7 PBR finishes (Gloss, Pearlescent, Metallic, Satin, Matte, Chrome), `$1,500` respray & free factory restore |
+| **Restored Xbox Live content** *(Default ON)* | All 9 discontinued Xbox Live prize cars and 7 online upgrade parts integrated across Career with retroactive unlocks (both toggleable) |
+| **Expanded Career mods** *(Default OFF)* | `8–16` car Career grids with spline-following starts, `1.5×–3×` Career prize multiplier, `+1` to `+20` extra laps, 6-car Quick Battle opponent picker, 11 cut disc cars (*Unreleased & Unfinished*), unrestricted upgrades, and race cheats |
+| **Seeded Career randomizer** *(Live)* | Shared-seed shuffles for Car Shop availability & prices (with Day-1 starter protection), prize cars, AI rivals, starter car, and custom New Career cash (`$13,000`–`$1,000,000`) |
+| **Showroom, QoL & System Link** | Showroom inspect/zoom/hide-UI, 360° parts preview, garage sorting & favourites, live `km/h` ↔ `MPH`, 7 languages (+ Greek), save backups & Sega GT 2002 save import, and 6-PC UDP System Link (`port 37680`) |
 
-### Game, Online & Quality of Life
+### Controls & Hardware
 | Feature | Details |
 | :--- | :--- |
-| **Every mode** | Full SEGA GT 2002 career, Quick Battle (1–4P split-screen & Watch), Chronicle, Gathering, Time Attack, and Replay Studio |
-| **Restored Xbox Live content** | All 9 Xbox Live prize cars and 7 online upgrade parts integrated into Career by default (both toggleable) |
-| **Mods (optional, default off)** | Custom Car Paint & Finish Studio in the Garage (`K` / `X` / `Square`: live HSV color, 12 automotive swatches, 7 PBR finishes from Gloss & Pearlescent to Satin/Matte/Chrome, `$1,500` per respray, free factory restore), expanded Career grids (`8–16` cars on Official & circuit Event Races with spline-following starting grids), independent Career cash prize multiplier (`1.5×–3×`), extra race laps (`+1` to `+20`), Quick Battle 6-car opponent picker, 11 cut disc cars (*Unreleased & Unfinished* maker), unrestricted Parts Shop upgrades, and race cheats |
-| **Career randomizer (live, seeded)** | All cars buyable in Car Shop, shuffled car prices with Day-1 starter protection, randomized Career prize cars (`Shuffle` or `Any car`), randomized Career AI rivals (`Class-matched` or `Any car`), random New Career starter car (`Starter tier <= $20k` or `Any car`), and custom New Career starting cash (`$13,000` to `$1,000,000`) driven by a shared seed |
-| **Camera & FOV (live)** | Adjustable driving FOV (`40°–85°`), dynamic speed FOV (`+0°–15°`), chase camera distance (`-2.0 m` to `+3.0 m`), height (`-0.4 m` to `+1.2 m`), yaw stiffness (original loose to rigid), look-to-apex (`0°–15°`), hood camera, and 360° right-stick orbit |
-| **Photo Mode (`P` / `L3+R3`)** | Freezes any 3D scene with Free Cam & Orbit Car, focal length (`18°–90°`), camera roll (`±45°`), optical thin-lens bokeh DoF (Auto Car / Manual / Off), 6 color presets (`Cinematic`, `Warm Sunset`, `Cool Drift`, `Classic Film`, `B&W Noir`, `Vintage 2002`), exposure/contrast/saturation/temperature/vignette/grain, composition grids, cinematic letterbox (`2.39:1` / `16:9`), and clean HUD-less lossless PNG capture |
-| **Showroom & garage** | Showroom inspect/zoom/hide-UI, stock spec comparison, 360° parts preview, live Parts Shop torque-curve dyno & chassis stat card (comparing current vs. preview RPM curves, grip, braking, suspension stiffness/ride height, and GT/Works Spec trade-offs), and garage sorting & favourites |
-| **QoL & multiplayer** | Live `km/h` ↔ `MPH` toggle, quick retry, AI difficulty, Skip Intro, rotating save backups, Sega GT 2002 save import, UDP System Link (up to 6 PCs, port `37680`), and 7 languages (6 original + Greek) |
+| **Modern & classic layouts** | GT7-style analog triggers/shifting or classic Xbox controls |
+| **PS5 DualSense** | Adaptive trigger resistance, tire grip-loss pulses, enhanced haptics, and PlayStation button prompts |
+| **Steering wheels & rigs** | Built-in calibration (`Wheel > Calibrate controls`) for wheel bases, USB pedals, clutch, handbrake, paddles, H-shifters, and force feedback |
+
+### Original Xbox Bug Fixes
+- **Same-frame photo-finish ties** — Original Xbox ranked finishers by integer 60 Hz ticks, awarding duplicate `1st` places on same-frame finishes. Ties now resolve by continuous track progress past the line.
 
 ---
 
-## Original Xbox Bug Fixes
+## How It Works
 
-- **Same-frame photo-finish ties** — Original Xbox ranked finishers by integer 60 Hz ticks, awarding duplicate `1st` places when two cars crossed on the same frame. Finishes are now resolved by continuous track progress past the line.
-
----
-
-## Download & Install
-
-1. **Download** from **[GitHub Releases](https://github.com/PanosK92/sega_gt_online_recompilation/releases/latest)**:
-   - **Windows:** place `sega_gt_online_windows.exe` in any writable folder and run it.
-   - **Linux:** place `sega_gt_online_linux` in any writable folder, `chmod +x sega_gt_online_linux`, and run it.
-2. **Select your legally owned European Sega GT Online Xbox ISO** in the launcher and hit Play.
-3. **Optional HD texture pack**: download **[sega_gt_online_hd_textures.zip (775 MB)](https://www.dropbox.com/scl/fi/ftibrjxyeoxjjx9vdenf7/sega_gt_online_hd_textures.zip?rlkey=lp341sw8mdpdwcmwkfj6cd6i8&dl=1)** and extract `textures/` next to the executable to unlock **Graphics → HD textures**.
-4. **Auto-updates & crash reports**: the app checks GitHub Releases on launch (SHA-256 verified in-place updates) and saves crash dumps in `crashdumps/` with a quick link to **[GitHub Issues](https://github.com/PanosK92/sega_gt_online_recompilation/issues)**.
+- **Original Xbox code** is statically recompiled into C++, preserving exact physics, AI, rules, menus, and career progression.
+- **Native PC subsystems** run on **SDL3**: Direct3D 12 & Vulkan rendering, modern lighting and post-processing, HRTF 3D audio, DualSense & steering wheel input, local saves, and System Link multiplayer.
+- **Single self-updating binary**: launcher, shaders, patched SDL3, and runtime libraries are all bundled inside one executable.
 
 ---
 
