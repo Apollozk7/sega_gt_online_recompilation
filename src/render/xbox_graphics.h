@@ -1401,7 +1401,8 @@ class XboxGraphics
         bool reflections_then_primary{}, unlit_reflection_base{}, reflective_texture{}, cube_primary_cube{};
         bool masked_highlight_alpha{}, masked_texture{}, additive_base{}, skip_unused_t1{};
         bool single_reflection{}, planar_detail{}, reflection_before_texture{};
-        bool reflection_then_texture{}, planar_detail_reflections{}, planar_reflections{};
+        bool reflection_then_texture{}, planar_detail_reflections{}, planar_masked_plain{};
+        bool planar_masked_texture{}, planar_blended_base{}, planar_reflections{};
         bool three_planar{}, reflection_texture_reflection{}, reflections{};
         struct TextureSlots
         {

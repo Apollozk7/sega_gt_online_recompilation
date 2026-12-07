@@ -261,10 +261,10 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
         result.a *= coverage;
     }
 #elif defined(XBOX_PLANAR_PAIR)
-    bool hasDiffuseMap = alphaTest.w == 3 || alphaTest.w == 17;
+    bool hasDiffuseMap = alphaTest.w == 3 || alphaTest.w == 17 || reflectionBlend.z == 3;
     float4 first = samplePlanar(source, textureSampler, hasDiffuseMap ? uvq.xy / uvq.z : env1.xy / env1.z, opaqueTaps.x);
     float4 base = hasDiffuseMap ? colorRange(color * first) : float4(lerp(color.rgb, first.rgb, dotFactor.a), color.a);
-    if (alphaTest.w == 13) base.rgb = colorRange(color.rgb + first.rgb);
+    if (alphaTest.w == 13) base = float4(colorRange(color.rgb + first.rgb), color.a);
     float2 highlightUV = hasDiffuseMap ? env1.xy / env1.z : env2.xy / env2.z;
     float3 highlight = samplePlanar(highlightMap, highlightSampler, highlightUV, opaqueTaps.y).rgb;
     float alpha = alphaTest.w == 4 ? base.a * secondaryColor.a : base.a;
@@ -273,25 +273,59 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     if (alphaTest.w == 25) result *= color;
 #elif defined(XBOX_PLANAR_REFLECTIONS)
     float4 first = samplePlanar(source, textureSampler, uvq.xy / uvq.z, opaqueTaps.x);
-    float3 reflection1 = samplePlanar(remap1, sampler1, env1.xy / env1.z, opaqueTaps.y).rgb;
-    float3 reflection2 = samplePlanar(remap2, sampler2, env2.xy / env2.z, opaqueTaps.z).rgb;
     float4 result;
-    if (alphaTest.w == 14)
-        result = colorRange(float4(colorRange(lerp(color.rgb, reflection1, dotFactor.a) + reflection2), color.a) * first);
-    else if (alphaTest.w == 6 || alphaTest.w == 10)
+    if (reflectionBlend.z == 7)
     {
-        float3 mixed = lerp(color.rgb, reflection1, dotFactor.a);
-        result = float4(colorRange(mixed * first.rgb + reflection2),
-                        color.a * first.a * (alphaTest.w == 10 ? secondaryColor.a : 1));
+        float4 second = remap1.Sample(sampler1, maskUV.xy / maskUV.z);
+        float3 refl = samplePlanar(remap2, sampler2, env1.xy / env1.z, opaqueTaps.z).rgb;
+        result = colorRange(color * lerp(first, second, dotFactor.a));
+        result.rgb = colorRange(lerp(result.rgb, refl, dotFactor.a));
     }
-    else if (alphaTest.w == 25)
-        result = float4(colorRange(lerp(first.rgb, reflection1, dotFactor.a) + reflection2), first.a) * colorRange(color);
     else
     {
-        float4 material = reflectionBlend.z == 1 ? float4(lerp(color.rgb, first.rgb, dotFactor.a), color.a) : colorRange(color * first);
-        if (reflectionBlend.w != 0) material = colorRange(material * color);
-        float3 base = applyReflection(material.rgb, reflection1, reflectionBlend.x);
-        result = colorRange(float4(applyReflection(base, reflection2, reflectionBlend.y), material.a));
+        float3 reflection1 = samplePlanar(remap1, sampler1, env1.xy / env1.z, opaqueTaps.y).rgb;
+        float4 reflection2Tap = samplePlanar(remap2, sampler2, env2.xy / env2.z, opaqueTaps.z);
+        float3 reflection2 = reflection2Tap.rgb;
+        if (alphaTest.w == 14)
+            result = colorRange(float4(colorRange(lerp(color.rgb, reflection1, dotFactor.a) + reflection2), color.a) * first);
+        else if (alphaTest.w == 6 || alphaTest.w == 10)
+        {
+            float3 mixed = lerp(color.rgb, reflection1, dotFactor.a);
+            result = float4(colorRange(mixed * first.rgb + reflection2),
+                            color.a * first.a * (alphaTest.w == 10 ? secondaryColor.a : 1));
+        }
+        else if (alphaTest.w == 25 || alphaTest.w == 36)
+        {
+            float4 base2 = alphaTest.w == 36 ? colorRange(color * first) : first;
+            result = float4(colorRange(lerp(base2.rgb, reflection1, dotFactor.a) + reflection2), base2.a) * colorRange(color);
+        }
+        else if (reflectionBlend.z == 6)
+        {
+            float3 painted = colorRange(colorRange(first.rgb + reflection1) * color.rgb);
+            result = float4(lerp(painted, reflection2, dotFactor.a), saturate(first.a * color.a));
+        }
+        else if (alphaTest.w == 0 || alphaTest.w == 4)
+        {
+            float weight = saturate(first.r * dotFactor.a + dotFactor.b);
+            float3 base = lerp(color.rgb, reflection1, weight);
+            float alpha = color.a * (alphaTest.w == 4 ? saturate(secondaryColor.a + reflection2Tap.a) : 1);
+            result = colorRange(float4(base + reflection2, alpha));
+        }
+        else
+        {
+            float4 material = colorRange(color * first);
+            if (reflectionBlend.z == 5)
+                material = first;
+            else if (reflectionBlend.z == 4)
+                material = colorRange(color * color);
+            else if (reflectionBlend.z >= 2)
+                material = float4(colorRange(color.rgb + first.rgb - (reflectionBlend.z == 2 ? .5 : 0)), color.a);
+            else if (reflectionBlend.z == 1)
+                material = float4(lerp(color.rgb, first.rgb, dotFactor.a), color.a);
+            if (reflectionBlend.w != 0) material = colorRange(material * color);
+            float3 base = applyReflection(material.rgb, reflection1, reflectionBlend.x);
+            result = colorRange(float4(applyReflection(base, reflection2, reflectionBlend.y), material.a));
+        }
     }
 #elif defined(XBOX_FOUR_TAP)
     float4 t0 = source.Sample(textureSampler, uvq.xy / uvq.z);
@@ -365,7 +399,16 @@ float4 shade(float4 position, float4 color, float3 uvq, float3 env1, float3 env2
     float4 texel = samplePlanar(source, textureSampler, uvq.xy / uvq.z, opaqueTaps.x);
     float4 result;
 #ifdef XBOX_TEXTURED_THREE_PLANAR
-    if (reflectionBlend.w != 0)
+    if (reflectionBlend.w == 2)
+    {
+        float weight = saturate(remap1.Sample(sampler1, maskUV.xy / maskUV.z).r * dotFactor.a + dotFactor.b);
+        float4 material = colorRange(color * texel);
+        float3 reflected = samplePlanar(remap2, sampler2, env1.xy / env1.z, opaqueTaps.z).rgb;
+        float4 highlight = samplePlanar(remap3, sampler3, env2.xy / env2.z, opaqueTaps.w);
+        float alpha = material.a * (alphaTest.w == 4 ? saturate(secondaryColor.a + highlight.a) : 1);
+        result = colorRange(float4(lerp(material.rgb, reflected, weight) + highlight.rgb, alpha));
+    }
+    else if (reflectionBlend.w != 0)
     {
         float4 detail = remap1.Sample(sampler1, maskUV.xy / maskUV.z);
         float4 material = colorRange(colorRange(color * texel) * detail);

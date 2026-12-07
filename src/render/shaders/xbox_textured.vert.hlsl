@@ -278,7 +278,7 @@ Output main(DrawVertex v
         if (reflectOptions.y != 0) n = normalize(n);
         float3 eye = float3(dot(p, model[0]), dot(p, model[1]), dot(p, model[2]));
         float3 direction = reflect(reflectOptions.z != 0 ? float3(0,0,1) : normalize(eye), n);
-        float4 normalCoord = reflectOptions.w != 0 ? v.texcoord : float4(n, v.texcoord.w);
+        float4 normalCoord = (reflectOptions.w != 0 && reflectOptions.w != 9) ? v.texcoord : float4(n, v.texcoord.w);
         o.uvq = float3(dot(normalCoord, texmat[0]), dot(normalCoord, texmat[1]), dot(normalCoord, texmat[3]));
         float4 reflected = float4(direction, 1);
         if (reflectOptions.w == 4 || reflectOptions.w == 6)

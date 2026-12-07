@@ -2111,7 +2111,7 @@ void XboxGraphics::draw_textured_vertices(Cpu& cpu, std::ostream& log, const Pac
         constants.model = model_view[0];
         constants.inverse = inverse_model_view[0];
         constants.reflect_options = {1, float(normalize_normals), float(infinite_texgen_viewer),
-                                    material.planar_detail_reflections ? 8.f : material.textured_three_planar ? 7.f : material.three_planar ? 6.f : (material.detail_reflections || material.blended_base_cube) ? 5.f : (material.reflected_base || planar_base) ? 4.f : material.planar_reflections ? 3.f : (material.triple_cube || material.textured_three_reflections) ? 2.f : float(material.pair_before_texture || material.reflection_before_texture || material.single_reflection || material.reflective_texture || material.masked_texture)};
+                                    material.planar_masked_plain ? 9.f : (material.planar_detail_reflections || material.planar_blended_base) ? 8.f : material.textured_three_planar ? 7.f : material.three_planar ? 6.f : (material.detail_reflections || material.blended_base_cube) ? 5.f : (material.reflected_base || planar_base) ? 4.f : material.planar_reflections ? 3.f : (material.triple_cube || material.textured_three_reflections) ? 2.f : float(material.pair_before_texture || material.reflection_before_texture || material.single_reflection || material.reflective_texture || material.masked_texture)};
         for (unsigned i = 0; i < 4; ++i)
         {
             const auto& source = texture_units[material.slots.matrix_units[i]];

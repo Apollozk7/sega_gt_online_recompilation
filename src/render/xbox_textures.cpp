@@ -1485,7 +1485,7 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
     mix_raw_base = matches(0, 0x08200000, 0xc00, 0x18200000, 0xc00);
     // This showroom material blends the primary with cube T0 before
     // multiplying by its UV base T1. T2 and T3 then blend and add.
-    cube_before_base = fixed && prog_control == 4 && prog_textures == 0x18c23 &&
+    cube_before_base = fixed && prog_control == 4 && (prog_textures == 0x18c23 || prog_textures == 0x8421) &&
         matches(0, 0x08113104, 0xc00, 0x2014, 0xc00) &&
         matches(1, 0x090c0000, 0xc00, 0x191c0000, 0xc00) && blend_second &&
         matches(3, 0x0b20200c, 0xc00, 0x201c, 0xc00);
@@ -1515,7 +1515,7 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
     double_detail = detail_modulate && stage.rgb_outputs == 0x10c00;
     mix_modulated_base = matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00);
     const bool mix_rgba = matches(1, 0x0911310c, 0xc00, 0x1911311c, 0xc00);
-    blended_base_cube = fixed && prog_control == 4 && prog_textures == 0x18421 &&
+    blended_base_cube = fixed && prog_control == 4 && (prog_textures == 0x18421 || prog_textures == 0x8421) &&
         mix_raw_base && mix_rgba && matches(2, 0x040c0000, 0xc00, 0x141c0000, 0xc00) &&
         matches(3, 0x0b11310c, 0xc00, 0x201c, 0xc00);
     two_texture_blend = fixed && prog_control == 2 && prog_textures == 0x21 && mix_raw_base && mix_rgba;
@@ -1540,61 +1540,65 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
         blend_second && matches(3, 0x0b20200c, 0xc00, 0x201c, 0xc00);
     // Champion grid material: T0 + V0 biased by -0.5, followed by
     // interpolation with cube T1 and addition of cube T2.
-    biased_base = fixed && prog_control == 3 && prog_textures == 0xc61 &&
+    biased_base = fixed && prog_control == 3 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
         matches(0, 0x08202004, 0x8c00, 0x2014, 0xc00) && blend_first && add_second;
-    added_base = fixed && prog_control == 3 && prog_textures == 0xc61 &&
+    added_base = fixed && prog_control == 3 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
         add_primary_texture && blend_first && add_second;
-    squared_reflection_base = fixed && prog_control == 3 && prog_textures == 0xc61 &&
+    squared_reflection_base = fixed && prog_control == 3 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
         matches(0, 0x04040000, 0xc00, 0x14140000, 0xc00) && blend_first && add_second;
     reflections_then_primary = fixed && prog_control == 4 && (prog_textures == 0x8421 || prog_textures == 0x8c61) &&
-        (mix_raw_base || (prog_textures == 0x8c61 && mix_modulated_base)) && blend_first && add_second && matches(3, 0x040c0000, 0xc00, 0x141c0000, 0xc00);
+        (mix_raw_base || mix_modulated_base) && blend_first && add_second && matches(3, 0x040c0000, 0xc00, 0x141c0000, 0xc00);
     const bool planar_then_primary = reflections_then_primary && prog_textures == 0x8421;
-    unlit_reflection_base = fixed && prog_control == 3 && prog_textures == 0xc61 &&
+    unlit_reflection_base = fixed && prog_control == 3 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
         mix_raw_base && blend_first && add_second;
     // The unused Veyron samples cubes in T1 and T3. Stage two uses primary
     // color and the preceding sum, with no fetch from the enabled T2.
-    cube_primary_cube = fixed && prog_control == 4 && prog_textures == 0x18461 &&
+    cube_primary_cube = fixed && prog_control == 4 && (prog_textures == 0x18461 || prog_textures == 0x8421) &&
         mix_raw_base && add_first && matches(2, 0x040c0000, 0xc00, 0x141c0000, 0xc00) &&
         matches(3, 0x0b11310c, 0xc00, 0x201c, 0xc00);
     reflective_texture = cube_primary_cube || unlit_reflection_base || reflections_then_primary || squared_reflection_base || added_base || biased_base || late_reflection_pair || (fixed && prog_control == 3 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
         (reflected_base || matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00)) &&
         (blend_first || add_first) && (blend_second || add_second));
     masked_highlight_alpha = matches(4, 0, 0, 0xddd51010, 0xc0);
-    masked_texture = fixed && prog_control == 0x11105 && prog_textures == 0x18c21 &&
+    masked_texture = fixed && prog_control == 0x11105 && (prog_textures == 0x18c21 || prog_textures == 0x8421) &&
         matches(0, 0, 0, 0xc9d130c1, 0xc00) && matches(1, 0xc520cb20, 0x500, 0xd530db30, 0x500) &&
         matches(2, 0xc8c40000, 0xd0, 0xd8d41010, 0xd0) && matches(3, 0x1ccacd3c, 0xc00, 0x1cdadd3c, 0xc00) &&
         (matches(4, 0, 0, 0xdd301010, 0xc0) || masked_highlight_alpha);
-    additive_base = fixed && prog_control == 2 && prog_textures == 0x61 && add_primary_texture && blend_first;
+    const bool masked_plain = fixed && prog_control == 0x11104 && (prog_textures == 0xc61 || prog_textures == 0x421) &&
+        matches(0, 0, 0, 0xc8d130c1, 0xc00) && matches(1, 0xc520ca20, 0x500, 0xd530da30, 0x500) &&
+        matches(2, 0x1cc9c43c, 0xc00, 0x1cd9d43c, 0xc00) &&
+        (matches(3, 0, 0, 0xd4301010, 0xc0) || matches(3, 0, 0, 0xd4d51010, 0xc0));
+    additive_base = fixed && prog_control == 2 && (prog_textures == 0x61 || prog_textures == 0x21) && add_primary_texture && blend_first;
     // Some showroom bodies multiply the UV base by primary in stage one.
     // Only the cube in T2 contributes to the result of the third stage.
-    const bool late_single_cube = fixed && prog_control == 3 && prog_textures == 0xc21 &&
+    const bool late_single_cube = fixed && prog_control == 3 && (prog_textures == 0xc21 || prog_textures == 0x421) &&
         mix_raw_base && matches(1, 0x040c0000, 0xc00, 0x141c0000, 0xc00) && add_second;
     skip_unused_t1 = late_reflection_pair || late_single_cube;
     single_reflection = late_single_cube || additive_base || (fixed && prog_control == 2 && (prog_textures == 0x61 || prog_textures == 0x21) &&
         matches(0, 0x08040000, 0xc00, 0x18140000, 0xc00) && (blend_first || add_first));
     const bool planar_then_cube = reflected_base && prog_control == 2 && prog_textures == 0x61 && (blend_first || add_first);
-    planar_detail = single_reflection && prog_textures == 0x21;
+    planar_detail = single_reflection && (prog_textures == 0x21 || (late_single_cube && prog_textures == 0x421));
     reflection_before_texture = planar_texture_planar || (fixed && ((prog_control == 2 && (prog_textures == 0x23 || prog_textures == 0x21)) ||
                                               (prog_control == 3 && prog_textures == 0xc23)) &&
         matches(0, 0x08113104, 0xc00, 0x2014, 0xc00) && matches(1, 0x090c0000, 0xc00, 0x191c0000, 0xc00));
     reflection_then_texture = reflection_before_texture && prog_control == 2;
     const bool planar_before_texture = reflection_then_texture && prog_textures == 0x21;
     planar_detail_reflections = detail_reflections && prog_textures == 0x8421;
-    planar_reflections = planar_detail_reflections || planar_texture_planar || planar_then_primary || planar_before_texture || planar_pair_before_texture || textured_three_planar || planar_pair || planar_detail || (reflective_texture && prog_textures == 0x421) || (late_reflection_pair && prog_textures == 0x8421);
+    planar_masked_plain = masked_plain && prog_textures == 0x421;
+    planar_masked_texture = masked_texture && prog_textures == 0x8421;
+    planar_blended_base = blended_base_cube && prog_textures == 0x8421;
+    planar_reflections = planar_detail_reflections || planar_masked_plain || planar_masked_texture || planar_blended_base || planar_texture_planar || planar_then_primary || planar_before_texture || planar_pair_before_texture || textured_three_planar || planar_pair || planar_detail || (reflective_texture && prog_textures == 0x421) || (cube_primary_cube && prog_textures == 0x8421) || (late_reflection_pair && prog_textures == 0x8421);
     three_planar = reflected_base && planar_reflections;
     reflection_texture_reflection = reflection_before_texture && prog_control == 3 &&
         (matches(2, 0x0a20200c, 0xc00, 0x201c, 0xc00) ||
          matches(2, 0x0a20200c, 0xc00, 0x151c0000, 0xc00));
-    reflections = blended_base_cube || detail_reflections || reflection_then_texture || textured_three_reflections || planar_then_cube || pair_before_texture || reflection_texture_reflection || single_reflection || masked_texture || reflection_only || reflective_texture || (fixed && prog_control == 0x11104 && prog_textures == 0xc61 &&
-        matches(0, 0, 0, 0xc8d130c1, 0xc00) && matches(1, 0xc520ca20, 0x500, 0xd530da30, 0x500) &&
-        matches(2, 0x1cc9c43c, 0xc00, 0x1cd9d43c, 0xc00) &&
-        (matches(3, 0, 0, 0xd4301010, 0xc0) || matches(3, 0, 0, 0xd4d51010, 0xc0)));
+    reflections = blended_base_cube || detail_reflections || reflection_then_texture || textured_three_reflections || planar_then_cube || pair_before_texture || reflection_texture_reflection || single_reflection || masked_texture || reflection_only || reflective_texture || masked_plain;
     // Variants reflect the actual 2D/cube sampler types required by SDL.
     struct FragmentShader { bool selected; const char* name; unsigned samplers; };
     const FragmentShader shaders[]{
         {four_tap, "xbox_four_tap", 4},
         {planar_before_texture || planar_pair || planar_detail, "xbox_planar_pair", 2},
-        {textured_three_planar || planar_detail_reflections, "xbox_textured_three_planar", 4},
+        {textured_three_planar || planar_detail_reflections || planar_masked_texture, "xbox_textured_three_planar", 4},
         {planar_reflections, "xbox_planar_reflections", 3},
         {textured_three_reflections, "xbox_textured_three_cubes", 4},
         {triple_cube, "xbox_triple_cube", 3},
@@ -1665,12 +1669,14 @@ void XboxGraphics::MaterialState::decode(const MaterialProgram& program)
         auto& options = fragment_blend[enabled];
         options = {float(late_reflection_pair || blend_first), float(!late_reflection_pair && blend_second), biased_base ? 2.f : float(reflected_base), float(reflection_pair && add_secondary_alpha)};
         if (planar_detail_reflections) options[3] = 1;
+        if (planar_masked_texture) options[3] = 2;
         if (projector) options[2] = float(enabled);
         if (late_reflection_pair && repeated_primary) options[3] = 1;
-        if (added_base) options[2] = 3;
+        if (added_base || (additive_base && prog_textures == 0x21)) options[2] = 3;
         if (squared_reflection_base) options[2] = 4;
         if (unlit_reflection_base) options[2] = 5;
         if (cube_primary_cube) options[2] = 6;
+        if (planar_blended_base) options[2] = 7;
         if (textured_three_reflections) options[2] = cube_before_base ? 3.f : mix_raw_base ? 2.f : float(add_primary_texture);
         if (projector_detail || (dual_projector && dual_projector_detail)) options[1] = 1;
         if (dual_projector) options[3] = 1;
