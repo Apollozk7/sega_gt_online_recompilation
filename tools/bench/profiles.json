@@ -1,0 +1,31 @@
+{
+  "_comment": "Named settings profiles for tools/bench/sgt_bench.py. Keys are section.key from settings.defaults.ini; the harness applies them on top of the shipped defaults.",
+
+  "user23": {
+    "game.ai_difficulty": "3",
+    "game.career_prize_multiplier": "2x",
+    "game.enable_unused_cars": "true",
+    "graphics.window_mode": "borderless",
+    "graphics.race_frame_limit": "0",
+    "graphics.vsync": "false",
+    "graphics.resolution_multiplier": "2",
+    "graphics.hdr": "false",
+    "graphics.upscaler": "fsr",
+    "graphics.upscaler_mode": "ultra_performance"
+  },
+
+  "upstream-default": {
+    "graphics.window_mode": "windowed",
+    "graphics.race_frame_limit": "0",
+    "graphics.vsync": "false"
+  },
+
+  "original-look": {
+    "graphics.window_mode": "windowed",
+    "graphics.race_frame_limit": "0",
+    "graphics.vsync": "false",
+    "graphics.graphics_upgrades": "false",
+    "graphics.resolution_multiplier": "2",
+    "graphics.upscaler": "off"
+  }
+}
