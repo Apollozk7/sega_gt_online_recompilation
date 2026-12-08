@@ -427,6 +427,22 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     reset_xbox_clock();
     std::multimap<int64_t, uint32_t> timers;
     XboxVirtualMemory virtual_memory;
+    // Restore proper Class D (index 4) for Opel Astra Coupe Turbo (91) and Opel Speedster (92)
+    // in Sega's 0x410098 class lookup table so they no longer default to placeholder Class S (0).
+    if (const uint32_t orig_ptr = c.rd32(0x4100b8u); orig_ptr != 0u)
+    {
+        const uint32_t orig_count = c.rd32(0x4100bcu);
+        const uint32_t new_count = orig_count + 2u;
+        const uint32_t buf = virtual_memory.allocate_contiguous(c, new_count * 2u, 0u, 0xffffffffu, 16u);
+        if (buf != 0u)
+        {
+            std::memcpy(c.host(buf), c.host(orig_ptr), orig_count * 2u);
+            c.wr16(buf + orig_count * 2u, 91u);
+            c.wr16(buf + (orig_count + 1u) * 2u, 92u);
+            c.wr32(0x4100b8u, buf);
+            c.wr32(0x4100bcu, new_count);
+        }
+    }
     const bool greek_language = console_language == sgt::greek::console_language_id;
     const unsigned xbox_console_language = greek_language ? 1u : console_language;
     sgt::greek::set_enabled(greek_language);
@@ -3280,7 +3296,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
             c.rd32(0x5230d0) == 14 && c.rd32(c.r[1] + 0x498) == 2)
             graphics->draw_unused_catalog_name = true;
         if (input && (c.eip == 0x50650 || c.eip == 0x4bf80)) input->car_shop(c, log);
-        if (input && (c.eip == 0x7c6d0 || c.eip == 0x86e43)) input->car_shop_grid_draw(c, graphics);
+        if (input && (c.eip == 0x85ef0 || c.eip == 0x86e43)) input->car_shop_grid_draw(c, graphics);
         if (input && input->qol && c.eip == 0x69b64u)
         {
             const auto init_stock_car = [&](uint16_t model)
@@ -3334,7 +3350,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
              c.eip == 0x133dac || c.eip == 0x133dd6 || c.eip == 0x133e23 || c.eip == 0x133e35 || c.eip == 0x133e40 || c.eip == 0x133e4b ||
              c.eip == 0x135230 || c.eip == 0x1354a0 || c.eip == 0x136eab || c.eip == 0x137e18 ||
              c.eip == 0x1563a0))
-            input->qol->observe(c, input->is_unused_selected(), input->unused_showroom, log);
+            input->qol->observe(c, input->custom_brand_slot(), input->opel_showroom, input->unused_showroom, log);
         if (c.eip == 0xaff31u)
         {
             const uint32_t slot = c.rd32(c.r[4] + 8u);
@@ -3408,7 +3424,7 @@ void run_xbox(const std::filesystem::path& iso, std::ostream& log, const std::at
     for (uint32_t pc : {
         0x1461au, 0x15655u, 0x17657u, 0x2260bu, 0x22658u, 0x2cf90u, 0x2fa90u, 0x2fe10u, 0x2fe40u, 0x2fea4u, 0x32910u, 0x34140u, 0x343eau, 0x35f00u, 0x37510u, 0x376c0u, 0x39f8fu, 0x3be60u, 0x3efd0u, 0x3f0c0u,
         0x3fd90u, 0x40180u, 0x40600u, 0x408c0u, 0x411f0u, 0x416bau, 0x4bab0u, 0x4bb98u, 0x4bbcdu,
-        0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x69b64u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x7c6d0u, 0x86e43u, 0x880b8u, 0x895ddu, 0x8b5d1u, 0x8b631u, 0x8b6c6u, 0x8cd60u, 0x8d120u, 0x8d4c5u, 0x8d6ebu, 0x8e6fau, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
+        0x4bf80u, 0x4c7c0u, 0x4dd80u, 0x50420u, 0x50650u, 0x5c910u, 0x5afd0u, 0x677e0u, 0x69b64u, 0x6a3edu, 0x6f180u, 0x6fe80u, 0x71b40u, 0x85ef0u, 0x86e43u, 0x880b8u, 0x895ddu, 0x8b5d1u, 0x8b631u, 0x8b6c6u, 0x8cd60u, 0x8d120u, 0x8d4c5u, 0x8d6ebu, 0x8e6fau, 0x97ca0u, 0x97fc0u, 0x9852bu, 0x98552u,
         0xa46c0u, 0xa9c60u, 0xaad90u, 0xaae71u, 0xaaed4u, 0xaff31u, 0xb10f0u, 0xb2f00u, 0xb3322u, 0xb336cu, 0xb33a8u, 0xb354du, 0xb4980u, 0xb5a10u, 0xb5db0u, 0xb6260u, 0xb6e20u, 0xbcfe0u, 0xc0fc0u, 0xc40f0u, 0xc62d8u,
         0x10d578u, 0x112ee0u, 0x1149d0u, 0x114c90u, 0x114cf9u, 0x1151b0u, 0x116ba0u, 0x117e66u, 0x1192a1u, 0x1195bfu, 0x11f40cu, 0x1252b0u, 0x127760u, 0x128004u, 0x1284f0u, 0x128e40u, 0x133dacu, 0x133dd6u, 0x133e23u, 0x133e35u, 0x133e40u, 0x133e4bu, 0x135230u, 0x1354a0u, 0x136eabu, 0x137e18u, 0x149bb0u, 0x1563a0u, 0x16c600u, 0x16fa00u, 0x172b50u, 0x1794f0u, 0x17c9c2u, 0x180d40u, 0x181040u, 0x183cf0u, 0x183ee0u, 0x189beeu, 0x18baf2u
     }) fast_dispatch.add_tag(pc, 1);

@@ -45,6 +45,9 @@ void XboxQol::ensure_maker_table(Cpu& c)
                 model_makers[model] = uint8_t(maker);
         }
     }
+    // Restored Opel dealership models (Astra Coupe Turbo = 91, Speedster = 92).
+    model_makers[91] = 29u;
+    model_makers[92] = 29u;
     maker_table_built = true;
 }
 

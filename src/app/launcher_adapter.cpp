@@ -189,7 +189,7 @@ const Presentation presentation[]{
     {"game", "career_grid_size", mods_section, L"Career grid size", "Expand Career circuit races to 8-16 cars (excludes Drag, Circuit Battle, Winding Road)"},
     {"game", "career_prize_multiplier", mods_section, L"Career prize multiplier", "Multiply Career Official and Event race cash prizes (1x-3x)"},
     {"game", "custom_single_race_opponents", mods_section, L"Handpick opponents", "Choose opponent cars and cosmetics in Single Race"},
-    {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars in the shop"},
+    {"game", "enable_unused_cars", mods_section, L"Unreleased cars", "Unlock 11 cut cars: all appear under X except Opel, which has its own restored dealership"},
     {"game", "unrestricted_upgrades", mods_section, L"Unrestricted upgrades", "Remove per-car Parts Shop locks (Weight Reduction, Bolt-on Turbo, Bugatti Veyron)"},
     {"game", "custom_paint_studio", mods_section, L"Custom paint studio", "Repaint owned cars in the Garage with custom colors and PBR finishes ($1,500 per respray)"},
     {"game", "all_cars_buyable", mods_section, L"All cars buyable", "Make prize-only, stage-locked, Chronicle and Live cars buyable in their retail showrooms"},

@@ -350,13 +350,29 @@ std::vector<uint8_t> build_unused_hero_bgra(unsigned w, unsigned h, bool greek)
     }
 
     const char16_t* heading = greek ? u"ΑΚΥΚΛΟΦΟΡΗΤΑ & ΗΜΙΤΕΛΗ" : u"UNRELEASED & UNFINISHED";
-    const char16_t* subhead = greek ? u"11 ΚΟΜΜΕΝΑ ΑΥΘΕΝΤΙΚΑ ΜΟΝΤΕΛΑ" : u"11 CUT ORIGINAL MODELS";
+    const char16_t* subhead = greek ? u"9 ΚΟΜΜΕΝΑ ΑΥΘΕΝΤΙΚΑ ΜΟΝΤΕΛΑ" : u"9 CUT ORIGINAL MODELS";
     blit_centered_text(canvas, w, h, heading, cx, float(h) * 0.665f,
                        float(w) * 0.50f, float(h) * 0.056f, 244, 248, 255, 0.98f, true, true);
     blit_centered_text(canvas, w, h, subhead, cx, float(h) * 0.770f,
                        float(w) * 0.46f, float(h) * 0.040f, 174, 192, 218, 0.95f, false, true);
     return flip_vertical_bgra(canvas, w, h);
 }
+
+uint32_t resolve_loaded_sprite(const Cpu& c, uint32_t sprite_id)
+{
+    if ((c.rd32(0x5c351cu + sprite_id * 8u) & 7u) != 2u)
+        return 0u;
+    return c.rd32(0x5c3518u + sprite_id * 8u);
+}
+
+constexpr uint32_t k_opel_slot = 29u;
+constexpr uint32_t k_unused_slot = 30u;
+constexpr uint32_t k_expanded_maker_count = 31u;
+// Retail Sega GT Online pic_spr_maker.zip still ships all 3 Opel dealership sprites pre-registered in default.xbe:
+// 0x3b7d = new_cm_en_ope.dds (tile badge), 0x3ba7 = new_cm_ro_ope.dds (top banner), 0x3bca = pan_opel.dds (hero panel).
+constexpr uint32_t k_opel_badge_sprite_id = 0x3b7du;
+constexpr uint32_t k_opel_banner_sprite_id = 0x3ba7u;
+constexpr uint32_t k_opel_hero_sprite_id = 0x3bcau;
 } // namespace
 
 // The translated shop owns loading, paint selection, price, payment and ownership.
@@ -368,7 +384,10 @@ void XboxInput::car_shop(Cpu& c, std::ostream& log)
         const auto state = c.rd32(shop + 4u);
         const auto grid = c.rd32(shop + 0x24u);
         if (state == 0)
-            unused_return_pending = false;
+        {
+            custom_shop_slot = 0u;
+            custom_return_slot = 0u;
+        }
         if (!grid)
         {
             car_shop_grid = 0;
@@ -390,51 +409,58 @@ void XboxInput::car_shop(Cpu& c, std::ostream& log)
         const uint32_t grid_state = c.rd32(grid + 0xccu);
         if (enabled)
         {
-            // Expose the 30th maker tile (index 29, Row 7 Col 1 right beside VEMAC).
-            // Because maker_ids[29] overlaps count at grid + 0xb8, confirming slot 29
-            // naturally sets confirmed_maker_id (grid + 0xd0) to 30.
+            // Expose two extra maker tiles on Row 7 beside VEMAC (slot 28):
+            //   slot 29 (Col 1) = restored Opel dealership (Astra Coupe Turbo & Speedster)
+            //   slot 30 (Col 2) = X / Unreleased & unfinished (remaining 9 cut original models)
             if (grid_state >= 1u && grid_state <= 3u)
             {
-                if (c.rd32(grid + 0xb8u) != 30u)
-                    c.wr32(grid + 0xb8u, 30u);
-                if (new_grid && unused_return_pending && grid_state <= 2u)
+                if (c.rd32(grid + 0xb8u) != k_expanded_maker_count)
+                    c.wr32(grid + 0xb8u, k_expanded_maker_count);
+                if (new_grid && custom_return_slot != 0u && grid_state <= 2u)
                 {
-                    c.wr32(grid + 0x38u, 29u);
-                    c.wr32(grid + 0x3cu, 29u);
+                    c.wr32(grid + 0x38u, custom_return_slot);
+                    c.wr32(grid + 0x3cu, custom_return_slot);
                     c.wr32(grid + 0x40u, 4u);
-                    unused_return_pending = false;
+                    custom_return_slot = 0u;
                 }
             }
-            if (grid_state == 4u && (c.rd32(grid + 0xd0u) == 30u || c.rd32(grid + 0x38u) == 29u))
+            const uint32_t selected = c.rd32(grid + 0x38u);
+            if (grid_state == 4u && (selected == k_opel_slot || selected == k_unused_slot))
             {
                 // Maker zero supplies the ordinary showroom and purchase interface;
-                // 0x4bf80 replaces its private catalog with the 11 unused models.
+                // 0x4bf80 replaces its private catalog with either Opel or the 9 remaining cut models.
                 c.wr32(grid + 0xd0u, 0u);
-                unused_selected = true;
-                unused_return_pending = true;
+                custom_shop_slot = selected;
+                custom_return_slot = selected;
             }
         }
         else
         {
-            unused_return_pending = false;
+            custom_shop_slot = 0u;
+            custom_return_slot = 0u;
             if (c.rd32(grid + 0xb8u) > 29u)
                 c.wr32(grid + 0xb8u, 29u);
-            if (c.rd32(grid + 0x38u) == 29u)
+            const uint32_t sel = c.rd32(grid + 0x38u);
+            if (sel >= 29u && sel < 98u)
             {
                 c.wr32(grid + 0x38u, 28u);
                 c.wr32(grid + 0x3cu, 28u);
             }
-            if (c.rd32(grid + 0x3cu) == 29u)
+            const uint32_t prev = c.rd32(grid + 0x3cu);
+            if (prev >= 29u && prev < 98u)
                 c.wr32(grid + 0x3cu, 28u);
-            if (c.rd32(grid + 0xd4u) == 29u)
+            const uint32_t saved_row = c.rd32(grid + 0xd4u);
+            if (saved_row >= 29u && saved_row < 98u)
                 c.wr32(grid + 0xd4u, 28u);
         }
         shop_shortcut_down = false;
     }
     else if (c.rd32(c.r[4]) == 0x5038c)
     {
-        unused_showroom = unused_selected ? c.r[1] : 0;
-        if (!unused_selected)
+        const uint32_t active_custom = custom_shop_slot;
+        opel_showroom = (active_custom == k_opel_slot) ? c.r[1] : 0u;
+        unused_showroom = (active_custom == k_unused_slot) ? c.r[1] : 0u;
+        if (active_custom == 0u)
         {
             bool unlock_online = true;
             bool unlock_all = false;
@@ -512,31 +538,45 @@ void XboxInput::car_shop(Cpu& c, std::ostream& log)
         }
         // 0x4ffe0 built a private showroom catalog. Replace it before 0x4bf80
         // loads the first car, leaving every retail manufacturer table intact.
-        constexpr uint16_t models[]{91,92,100,110,131,137,138,139,140,172,173};
+        constexpr uint16_t opel_models[]{91, 92};
+        constexpr uint16_t unused_models[]{100, 110, 131, 137, 138, 139, 140, 172, 173};
+        const bool is_opel = (active_custom == k_opel_slot);
+        const uint16_t* models = is_opel ? opel_models : unused_models;
+        const size_t model_count = is_opel ? std::size(opel_models) : std::size(unused_models);
         const auto shop = c.r[1], list = c.rd32(shop + 0x324);
+        if (is_opel)
+            c.wr16(list + 4u, uint16_t(k_opel_badge_sprite_id));
         for (unsigned i = 0; i < 351; ++i)
         {
-            const unsigned model = i < std::size(models) ? models[i] : 0xffff;
-            c.wr16(list + 6 + 2*i, uint16_t(model));
-            c.wr16(list + 0x2c4 + 2*i, i < std::size(models) ? 1 : 0);
+            const unsigned model = i < model_count ? models[i] : 0xffff;
+            c.wr16(list + 6 + 2 * i, uint16_t(model));
+            c.wr16(list + 0x2c4 + 2 * i, i < model_count ? 1 : 0);
             unsigned count = 0;
-            if (i < std::size(models))
+            if (i < model_count)
                 for (unsigned j = 0; j < c.rd16(0x4e4488); ++j)
-                    count += c.rd16(0x4e4712 + 0x2a0*j) == model;
+                    count += c.rd16(0x4e4712 + 0x2a0 * j) == model;
             c.wr8(shop + 0x328 + i, uint8_t(count));
         }
-        unused_selected = false;
-        log << "Opened Unreleased & unfinished with 11 unused original models.\n" << std::flush;
+        custom_shop_slot = 0u;
+        if (is_opel)
+            log << "Opened restored Opel dealership with Astra Coupe Turbo and Speedster.\n" << std::flush;
+        else
+            log << "Opened Unreleased & unfinished with 9 unused original models.\n" << std::flush;
     }
 }
 
 void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
 {
-    if (c.eip == 0x7c6d0u)
+    if (c.eip == 0x85ef0u)
     {
-        if (car_shop_grid != 0 && c.r[1] == car_shop_grid && c.rd32(car_shop_grid + 0xb8u) == 30u)
+        if (car_shop_grid != 0 && c.r[1] == car_shop_grid && c.rd32(0x5230d0u) == 0xeu &&
+            c.rd32(car_shop_grid + 0xb8u) == k_expanded_maker_count)
         {
-            // Keep 0x7c6d0 within the 29 retail manufacturer slots (no OOB read on slot 29).
+            // Keep both 0x85ef0 (banner/hero panel) and its trailing 0x7c6d0 call (4x4 tile grid)
+            // within the 29 retail manufacturer slots:
+            // 0x85ef0 checks `selected < count` and `prev_selected < count` before indexing maker_ids[],
+            // so clamping count (+0xb8) to 29 prevents OOB reads on maker_ids[29] and maker_ids[30]
+            // (which would otherwise read garage_btn_state == 0 and draw Ford's banner & hero under X).
             c.wr32(car_shop_grid + 0xb8u, 29u);
             unused_grid_clamped = true;
         }
@@ -548,11 +588,11 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
     const uint32_t grid = car_shop_grid;
     if (!grid)
         return;
-    c.wr32(grid + 0xb8u, 30u);
+    c.wr32(grid + 0xb8u, k_expanded_maker_count);
     if (!graphics || !graphics->memory())
         return;
 
-    // Allocate persistent guest space for our 3 cloned sprite objects + D3DTexture headers + unique DMA offsets.
+    // Allocate persistent guest space for X's 3 cloned sprite objects + D3DTexture headers + unique DMA offsets.
     if (!unused_sprite_pool)
     {
         unused_sprite_pool = graphics->memory()->allocate_contiguous(c, 4096u, 0u, 0xffffffffu, 4096u);
@@ -568,10 +608,7 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
 
     for (unsigned slot = 0; slot < 3u; ++slot)
     {
-        const uint32_t id = template_ids[slot];
-        if ((c.rd32(0x5c351cu + id * 8u) & 7u) != 2u)
-            continue;
-        const uint32_t orig_sprite = c.rd32(0x5c3518u + id * 8u);
+        const uint32_t orig_sprite = resolve_loaded_sprite(c, template_ids[slot]);
         if (!orig_sprite)
             continue;
         const uint32_t hdr_off = ((c.rd32(orig_sprite + 12u) & 3u) == 1u) ? 0x114u : 0x38u;
@@ -614,6 +651,12 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
         cloned_sprites[slot] = clone_sprite;
     }
 
+    const uint32_t opel_sprites[3]{
+        resolve_loaded_sprite(c, k_opel_badge_sprite_id),
+        resolve_loaded_sprite(c, k_opel_banner_sprite_id),
+        resolve_loaded_sprite(c, k_opel_hero_sprite_id)
+    };
+
     const int32_t scroll_row = int32_t(c.rd32(grid + 0x40u));
     const int32_t selected = int32_t(c.rd32(grid + 0x38u));
     const int32_t prev_selected = int32_t(c.rd32(grid + 0x3cu));
@@ -621,36 +664,39 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
     const int16_t anim = int16_t(c.rd16(grid + 0x12u));
     const int16_t pulse = int16_t(c.rd16(grid + 0x14u));
     const int32_t pulse_tri = pulse < 30 ? pulse : 60 - pulse;
+    const float scale_x = rd_f32(c, 0x59cf7cu);
+    const bool has_shadow = (c.rd32(0x5e10c4u) & 7u) == 2u;
+    const bool has_glow = (c.rd32(0x5e10dcu) & 7u) == 2u;
+    const bool has_cursor = (c.rd32(0x5e117cu) & 7u) == 2u;
 
-    // 1. Draw tile 29 in the 4x4 maker grid (matches 0x7c6d0 coordinates, Z order, shadow, glow & cursor).
-    if (29 >= scroll_row * 4 && 29 < scroll_row * 4 + 16)
+    float scale_unselected = 1.f;
+    float scale_selected = 1.f;
+    if (grid_state == 3)
     {
-        float scale_unselected = 1.f;
-        float scale_selected = 1.f;
-        if (grid_state == 3)
-        {
-            scale_unselected = float(10 - anim) * 0.1f;
-            scale_selected = float(anim) * 0.1f;
-        }
-        else if (grid_state == 4 || grid_state == 5)
-        {
-            scale_unselected = 0.f;
-        }
+        scale_unselected = float(10 - anim) * 0.1f;
+        scale_selected = float(anim) * 0.1f;
+    }
+    else if (grid_state == 4 || grid_state == 5)
+    {
+        scale_unselected = 0.f;
+    }
 
-        const int32_t local_slot = 29 - scroll_row * 4;
+    // 1. Draw extra tiles (29 = Opel, 30 = X) in the 4x4 maker grid (matches 0x7c6d0 coordinates, Z order, shadow, glow & cursor).
+    const auto draw_extra_tile = [&](int32_t extra_slot, uint32_t badge_sprite)
+    {
+        if (extra_slot < scroll_row * 4 || extra_slot >= scroll_row * 4 + 16)
+            return;
+
+        const int32_t local_slot = extra_slot - scroll_row * 4;
         const int32_t row = local_slot / 4;
         const int32_t col = local_slot % 4;
         const float tile_x = float((col * 5 - row) * 12 + 112);
         const float tile_y = float(row * 42 + 164);
-        const float scale_x = rd_f32(c, 0x59cf7cu);
-        const bool has_shadow = (c.rd32(0x5e10c4u) & 7u) == 2u;
-        const bool has_glow = (c.rd32(0x5e10dcu) & 7u) == 2u;
-        const bool has_cursor = (c.rd32(0x5e117cu) & 7u) == 2u;
 
-        if (selected == 29)
+        if (selected == extra_slot)
         {
-            if (cloned_sprites[0])
-                enqueue_2d_sprite(c, cloned_sprites[0], tile_x - 1.f, tile_y - 1.f, 0.11f,
+            if (badge_sprite)
+                enqueue_2d_sprite(c, badge_sprite, tile_x - 1.f, tile_y - 1.f, 0.11f,
                                   scale_x, scale_selected, 1.f, 0x100au);
             if (has_shadow)
                 enqueue_2d_sprite(c, c.rd32(0x5e10c0u), tile_x + 4.f, tile_y + 4.f, 0.12f,
@@ -682,104 +728,114 @@ void XboxInput::car_shop_grid_draw(Cpu& c, XboxGraphics* graphics)
             if (has_shadow)
                 enqueue_2d_sprite(c, c.rd32(0x5e10c0u), tile_x + 3.f, tile_y + 3.f, 0.12f,
                                   scale_x, scale_unselected, 0.8f, 0x100au);
-            if (cloned_sprites[0])
-                enqueue_2d_sprite(c, cloned_sprites[0], tile_x, tile_y, 0.11f,
+            if (badge_sprite)
+                enqueue_2d_sprite(c, badge_sprite, tile_x, tile_y, 0.11f,
                                   scale_x, scale_unselected, 1.f, 0x100au);
         }
-    }
+    };
 
-    const int32_t cur_maker = selected < 30 ? (selected == 29 ? 30 : int32_t(c.rd32(grid + 0x44u + uint32_t(selected) * 4u))) : selected;
-    const int32_t prev_maker = prev_selected < 30 ? (prev_selected == 29 ? 30 : int32_t(c.rd32(grid + 0x44u + uint32_t(prev_selected) * 4u))) : prev_selected;
+    draw_extra_tile(int32_t(k_opel_slot), opel_sprites[0]);
+    draw_extra_tile(int32_t(k_unused_slot), cloned_sprites[0]);
 
-    // 2. Top brushed-metal banner title (matches 0x85ef0 case 2 at (320, 114), z = 0.19).
-    if (cloned_sprites[1] && (cur_maker == 30 || prev_maker == 30))
+    // 2 & 3. Top brushed-metal banner title (0x85ef0 case 2) and right-side hero panel (0x85ef0 case 0xfe).
+    const auto draw_extra_banner_and_hero = [&](int32_t extra_slot, uint32_t banner_sprite, uint32_t hero_sprite)
     {
-        const float cursor_lerp = rd_f32(c, grid + 0x28u);
-        if (cursor_lerp == 0.f)
-        {
-            if (cur_maker == 30)
-                enqueue_2d_sprite(c, cloned_sprites[1], 320.f, 114.f, 0.19f, 1.f, 1.f, 1.f, 10u);
-        }
-        else
-        {
-            if (cur_maker == 30)
-                enqueue_2d_sprite(c, cloned_sprites[1], 320.f + (1.f - cursor_lerp) * 200.f, 114.f,
-                                  0.19f, 1.f, 1.f, cursor_lerp, 10u);
-            if (prev_maker == 30)
-                enqueue_2d_sprite(c, cloned_sprites[1], 320.f - cursor_lerp * 200.f, 114.f,
-                                  0.19f, 1.f, 1.f, 1.f - cursor_lerp, 10u);
-        }
-    }
+        const bool is_cur = (selected == extra_slot);
+        const bool is_prev = (prev_selected == extra_slot);
+        if (!is_cur && !is_prev)
+            return;
 
-    // 3. Right-side hero panel (matches 0x85ef0 case 0xfe at (460, 280), z = 0.25).
-    if (cloned_sprites[2] && (cur_maker == 30 || prev_maker == 30))
-    {
-        const float t = rd_f32(c, grid + 0x24u);
-        const int32_t dir = int32_t(c.rd32(grid + 0x34u));
-        if (cur_maker == 30)
+        if (banner_sprite)
         {
-            float hx = 460.f, hy = 280.f;
-            bool valid_dir = true;
-            if (dir == 0x2000)      hx = (460.f - 488.f) + t * 488.f;
-            else if (dir == -1)     {}
-            else if (dir == 0x1000) hx = (460.f + 488.f) - t * 488.f;
-            else if (dir == 0x4000) hy = (280.f + 528.f) - t * 528.f;
-            else if (dir == 0x8000) hy = (280.f - 528.f) + t * 528.f;
-            else valid_dir = false;
-            if (valid_dir && t > 0.f)
+            const float cursor_lerp = rd_f32(c, grid + 0x28u);
+            if (cursor_lerp == 0.f)
             {
-                const float hscale = 5.f - t * 4.f;
-                enqueue_2d_sprite(c, cloned_sprites[2], hx, hy, 0.25f, hscale, hscale, t, 10u);
+                if (is_cur)
+                    enqueue_2d_sprite(c, banner_sprite, 320.f, 114.f, 0.19f, 1.f, 1.f, 1.f, 10u);
+            }
+            else
+            {
+                if (is_cur)
+                    enqueue_2d_sprite(c, banner_sprite, 320.f + (1.f - cursor_lerp) * 200.f, 114.f,
+                                      0.19f, 1.f, 1.f, cursor_lerp, 10u);
+                if (is_prev)
+                    enqueue_2d_sprite(c, banner_sprite, 320.f - cursor_lerp * 200.f, 114.f,
+                                      0.19f, 1.f, 1.f, 1.f - cursor_lerp, 10u);
             }
         }
-        if (prev_maker == 30)
+
+        if (hero_sprite)
         {
-            float alpha = 0.f;
-            float streak_alpha = 0.f;
-            float streak_x = 460.f, streak_y = 280.f;
-            int streak_id = -1;
-            if (dir == -1)
+            const float t = rd_f32(c, grid + 0x24u);
+            const int32_t dir = int32_t(c.rd32(grid + 0x34u));
+            if (is_cur)
             {
-                if (t == 0.f)
-                    alpha = 1.f;
-                if (selected == 0x62 || selected == 99)
+                float hx = 460.f, hy = 280.f;
+                bool valid_dir = true;
+                if (dir == 0x2000)      hx = (460.f - 488.f) + t * 488.f;
+                else if (dir == -1)     {}
+                else if (dir == 0x1000) hx = (460.f + 488.f) - t * 488.f;
+                else if (dir == 0x4000) hy = (280.f + 528.f) - t * 528.f;
+                else if (dir == 0x8000) hy = (280.f - 528.f) + t * 528.f;
+                else valid_dir = false;
+                if (valid_dir && t > 0.f)
+                {
+                    const float hscale = 5.f - t * 4.f;
+                    enqueue_2d_sprite(c, hero_sprite, hx, hy, 0.25f, hscale, hscale, t, 10u);
+                }
+            }
+            if (is_prev)
+            {
+                float alpha = 0.f;
+                float streak_alpha = 0.f;
+                float streak_x = 460.f, streak_y = 280.f;
+                int streak_id = -1;
+                if (dir == -1)
+                {
+                    if (t == 0.f)
+                        alpha = 1.f;
+                    if (selected == 0x62 || selected == 99)
+                        alpha = 1.f - t;
+                }
+                else if (dir == 0x2000 || dir == 0x1000 || dir == 0x4000 || dir == 0x8000)
+                {
                     alpha = 1.f - t;
-            }
-            else if (dir == 0x2000 || dir == 0x1000 || dir == 0x4000 || dir == 0x8000)
-            {
-                alpha = 1.f - t;
-                streak_alpha = t > 0.75f ? (1.f - t) * 4.f : 1.f;
-                if (dir == 0x2000)
-                {
-                    streak_x = (460.f - 244.f) + t * (5.f / 6.f) * 488.f;
-                    if (t != 0.f) streak_id = 0x3b63;
+                    streak_alpha = t > 0.75f ? (1.f - t) * 4.f : 1.f;
+                    if (dir == 0x2000)
+                    {
+                        streak_x = (460.f - 244.f) + t * (5.f / 6.f) * 488.f;
+                        if (t != 0.f) streak_id = 0x3b63;
+                    }
+                    else if (dir == 0x1000)
+                    {
+                        streak_x = (460.f + 244.f) - t * (5.f / 6.f) * 488.f;
+                        if (t != 0.f) streak_id = 0x3b63;
+                    }
+                    else if (dir == 0x4000)
+                    {
+                        streak_y = (280.f + 264.f) - t * (5.f / 6.f) * 528.f;
+                        if (t != 0.f) streak_id = 0x3b64;
+                    }
+                    else if (dir == 0x8000)
+                    {
+                        streak_y = (280.f - 264.f) + t * (5.f / 6.f) * 528.f;
+                        if (t != 0.f) streak_id = 0x3b64;
+                    }
                 }
-                else if (dir == 0x1000)
+                if (alpha > 0.f)
+                    enqueue_2d_sprite(c, hero_sprite, 460.f, 280.f, 0.25f, 1.f, 1.f, alpha, 10u);
+                if (streak_id >= 0 && (c.rd32(0x5c351cu + uint32_t(streak_id) * 8u) & 7u) == 2u)
                 {
-                    streak_x = (460.f + 244.f) - t * (5.f / 6.f) * 488.f;
-                    if (t != 0.f) streak_id = 0x3b63;
+                    const float sx = streak_id == 0x3b63 ? 0.5f : 1.25f;
+                    const float sy = streak_id == 0x3b63 ? 1.875f : 1.f;
+                    enqueue_2d_sprite(c, c.rd32(0x5c3518u + uint32_t(streak_id) * 8u),
+                                      streak_x, streak_y, 0.24f, sx, sy, streak_alpha * 0.5f, 10u);
                 }
-                else if (dir == 0x4000)
-                {
-                    streak_y = (280.f + 264.f) - t * (5.f / 6.f) * 528.f;
-                    if (t != 0.f) streak_id = 0x3b64;
-                }
-                else if (dir == 0x8000)
-                {
-                    streak_y = (280.f - 264.f) + t * (5.f / 6.f) * 528.f;
-                    if (t != 0.f) streak_id = 0x3b64;
-                }
-            }
-            if (alpha > 0.f)
-                enqueue_2d_sprite(c, cloned_sprites[2], 460.f, 280.f, 0.25f, 1.f, 1.f, alpha, 10u);
-            if (streak_id >= 0 && (c.rd32(0x5c351cu + uint32_t(streak_id) * 8u) & 7u) == 2u)
-            {
-                const float sx = streak_id == 0x3b63 ? 0.5f : 1.25f;
-                const float sy = streak_id == 0x3b63 ? 1.875f : 1.f;
-                enqueue_2d_sprite(c, c.rd32(0x5c3518u + uint32_t(streak_id) * 8u),
-                                  streak_x, streak_y, 0.24f, sx, sy, streak_alpha * 0.5f, 10u);
             }
         }
-    }
+    };
+
+    draw_extra_banner_and_hero(int32_t(k_opel_slot), opel_sprites[1], opel_sprites[2]);
+    draw_extra_banner_and_hero(int32_t(k_unused_slot), cloned_sprites[1], cloned_sprites[2]);
 }
 

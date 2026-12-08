@@ -110,7 +110,7 @@ public:
     void mask_guest_input(unsigned port, std::array<uint8_t, 18>& report);
 
     // Guest observer entry points (emulation thread).
-    void observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log);
+    void observe(Cpu& c, uint32_t custom_brand_slot, uint32_t opel_showroom, uint32_t unused_showroom, std::ostream& log);
     void on_new_career_initialized(Cpu& c, const std::function<void(uint16_t)>& init_stock_car, std::ostream& log);
 
     // Patch or restore Parts Shop / Garage tier names and descriptions in the Xbox UTF-16 message table (0x0045b6a8).
@@ -291,7 +291,7 @@ private:
     uint16_t last_saved_shop_model = UINT16_MAX;
     uint8_t last_saved_shop_paint = 0xff;
     bool shop_brand_saved_for_obj = false;
-    bool shop_brand_restore_unused = false;
+    uint32_t shop_brand_restore_slot = 0;
 
     // Transient prompts & overlay cache.
     uint64_t unused_prompt_ms = 0;

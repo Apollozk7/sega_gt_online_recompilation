@@ -33,8 +33,10 @@ class XboxInput
     bool wheel_ffb_available = false, wheel_ffb_active = false;
     bool prev_wheel_shift_up = false, prev_wheel_shift_down = false;
     sgt::host::WheelInput::State latest_wheel{};
-    bool unused_cars = false, online_prize_cars = true, all_cars_buyable = false, unused_selected = false, shop_shortcut_down = false;
-    bool unused_return_pending = false, unused_grid_clamped = false;
+    bool unused_cars = false, online_prize_cars = true, all_cars_buyable = false, shop_shortcut_down = false;
+    bool unused_grid_clamped = false;
+    uint32_t custom_shop_slot = 0;   // 29 = restored Opel dealership, 30 = X (Unreleased & unfinished)
+    uint32_t custom_return_slot = 0; // Restores maker grid cursor after exiting Opel (29) or X (30)
     uint32_t car_shop_grid = 0;
     uint32_t unused_sprite_pool = 0;
     std::array<uint32_t, 3> unused_template_sprite{};
@@ -89,8 +91,9 @@ public:
     std::pair<bool, bool> backup_controls();
     bool retried_results = false;
     void race_results(Cpu& cpu, std::ostream& log);
+    uint32_t opel_showroom = 0;
     uint32_t unused_showroom = 0;
-    bool is_unused_selected() const { return unused_selected; }
+    uint32_t custom_brand_slot() const { return custom_shop_slot; }
     void car_shop(Cpu& cpu, std::ostream& log);
     void car_shop_grid_draw(Cpu& cpu, XboxGraphics* graphics);
     void set_hood_camera(bool enabled)

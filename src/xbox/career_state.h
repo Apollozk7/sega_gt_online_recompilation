@@ -11,10 +11,12 @@ namespace sgt
 {
 
 // Ranking/car-shop class per stock model (0x410098 list; 0 when absent).
+// Models 91 (Opel Astra Coupe Turbo) and 92 (Opel Speedster) are restored to Class D (4)
+// alongside peers (Fiat Coupe 20V Turbo, Celica SS-II, Elise Type 72) in runtime.cpp as well.
 inline constexpr std::array<std::uint8_t, 175> car_classes = {
     3, 5, 5, 5, 5, 5, 2, 4, 3, 4, 1, 3, 3, 4, 2, 3, 4, 2, 4, 5, 5, 5, 4, 5, 4, 1, 1, 1, 3, 4, 4, 4,
     4, 3, 3, 3, 3, 4, 7, 4, 5, 1, 4, 4, 5, 3, 4, 2, 5, 5, 6, 5, 3, 3, 3, 3, 3, 5, 5, 3, 4, 4, 4, 4,
-    4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 4, 2, 4, 4, 3, 3, 5, 5, 4, 3, 4, 3, 3, 4, 3, 4, 1, 0, 0, 4, 5, 5,
+    4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 4, 2, 4, 4, 3, 3, 5, 5, 4, 3, 4, 3, 3, 4, 3, 4, 1, 4, 4, 4, 5, 5,
     5, 4, 6, 4, 0, 5, 3, 3, 3, 3, 3, 3, 3, 3, 0, 4, 5, 4, 6, 5, 4, 3, 4, 1, 3, 7, 5, 3, 3, 6, 5, 3,
     4, 4, 4, 0, 4, 4, 3, 2, 3, 0, 0, 0, 0, 4, 3, 3, 4, 2, 6, 2, 5, 7, 5, 5, 4, 3, 6, 4, 4, 2, 4, 4,
     3, 4, 6, 4, 4, 4, 4, 4, 4, 3, 6, 4, 0, 0, 1};

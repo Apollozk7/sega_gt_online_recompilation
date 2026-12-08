@@ -587,7 +587,7 @@ void XboxQol::refresh_overlay_locked(uint64_t now)
 }
 
 
-void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, std::ostream& log)
+void XboxQol::observe(Cpu& c, uint32_t custom_brand_slot, uint32_t opel_showroom, uint32_t unused_showroom, std::ostream& log)
 {
     const uint64_t now = SDL_GetTicks();
 
@@ -786,7 +786,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         {
             last_shop_grid_obj = shop;
             shop_brand_saved_for_obj = false;
-            shop_brand_restore_unused = remember && saved_brand == 29 && state <= 2;
+            shop_brand_restore_slot = (remember && (saved_brand == 29u || saved_brand == 30u) && state <= 2) ? saved_brand : 0u;
             if (remember && saved_brand < 29 && state <= 2)
                 c.wr32(shop + 0x1cu, saved_brand);
         }
@@ -800,21 +800,22 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
                 showroom_room_ms = 0;
             }
             const uint32_t grid = c.rd32(shop + 0x24u);
-            if (grid && shop_brand_restore_unused && c.rd32(grid + 0xccu) <= 2)
+            if (grid && shop_brand_restore_slot && c.rd32(grid + 0xccu) <= 2)
             {
-                shop_brand_restore_unused = false;
-                if (c.rd32(grid + 0xb8u) == 30u)
+                const uint32_t target_slot = shop_brand_restore_slot;
+                shop_brand_restore_slot = 0u;
+                if (c.rd32(grid + 0xb8u) > target_slot)
                 {
-                    c.wr32(grid + 0x38u, 29u);
-                    c.wr32(grid + 0x3cu, 29u);
+                    c.wr32(grid + 0x38u, target_slot);
+                    c.wr32(grid + 0x3cu, target_slot);
                     c.wr32(grid + 0x40u, 4u);
                 }
             }
             if (grid && c.rd32(grid + 0xccu) == 4 && !shop_brand_saved_for_obj)
             {
-                const uint32_t chosen = unused_selected ? 29u : c.rd32(grid + 0xd0u);
+                const uint32_t chosen = custom_brand_slot ? custom_brand_slot : c.rd32(grid + 0xd0u);
                 shop_brand_saved_for_obj = true;
-                if (remember && chosen < 30u)
+                if (remember && chosen <= 30u)
                 {
                     std::lock_guard guard(lock);
                     if (prefs.shop_brand != chosen)
@@ -844,7 +845,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         bool remember = false;
         ShopCarChoice saved{};
         bool found = false;
-        const uint32_t maker = c.rd32(shop + 0x2e0u);
+        const uint32_t maker = (opel_showroom == shop) ? 29u : c.rd32(shop + 0x2e0u);
         {
             std::lock_guard guard(lock);
             remember = settings.remember_menus;
@@ -892,7 +893,7 @@ void XboxQol::observe(Cpu& c, bool unused_selected, uint32_t unused_showroom, st
         const uint32_t phase = c.rd32(shop + 0x498u);
         if (phase >= 1 && phase <= 7)
         {
-            const uint32_t maker = c.rd32(shop + 0x2e0u);
+            const uint32_t maker = (opel_showroom == shop) ? 29u : c.rd32(shop + 0x2e0u);
             const uint32_t catalog = c.rd32(shop + 0x324u);
             const uint32_t idx = c.rd32(shop + 0x2e4u);
             const uint16_t model = (catalog && idx < 351) ? c.rd16(catalog + 6u + idx * 2u) : 0xffffu;
